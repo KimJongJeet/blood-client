@@ -1,0 +1,1142 @@
+/// Comprehensive tests for `svm/full_replay.blood`:
+///   - `case.json` parser (`read_case_meta`)
+///   - `accounts.bin` reader (`read_accounts_bin`)
+///   - `blocks.bin` (`BRB1`) reader (`read_blocks_bin`) + Agave 4.5.2 block component parser (`parse_block_parts`)
+///   - Answer-sheet Store diff engine (`diff_store_against_accounts`)
+///   - End-to-end synthetic multi-block full-replay tests:
+///     1. Valid multi-block chain (with hard fork + accounts.bin + from.tar.zst) -> all blocks match `ok`!
+///     2. Intentional 1-lamport / 1-byte divergence -> stops at first diverging block, runs answer-sheet
+///        mode to slot T, and names the exact first differing account (both in-memory AND via filesystem)!
+namespace svm
+
+priv const FRT_SOL: u64 = 1_000_000_000
+
+priv fn frt_key(tag: u8, n: u8) -> Key {
+    Key { bytes: std.crypto.sha256([0xf6, tag, n, 0x3c]) }
+}
+
+priv fn frt_hash(tag: u8, slot: u64) -> Key {
+    let buf: [u8; 10] = [0u8; 10]
+    buf[0] = 0xa7
+    buf[1] = tag
+    std.bytes.store_u64_le_slice(mut buf, 2, slot)
+    Key { bytes: std.crypto.sha256(buf) }
+}
+
+priv fn frt_contains(hay: str, needle: str) -> bool {
+    (try hay.find(needle)) is .Ok(_)
+}
+
+priv fn frt_has_diff(diffs: [ReplayAccountDiff], target: Key, want_kind: str) -> bool {
+    for d in diffs {
+        if d.key == target { return d.kind == want_kind }
+    }
+    false
+}
+
+priv fn frt_encode_account_bin_record(key: Key, acc: Option<Account>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(key.bytes)
+    match acc {
+        .Some(a) => {
+            out.push_bytes(a.owner.bytes)
+            out.push_u64_le(a.lamports)
+            out.push(if a.executable { 1u8 } else { 0u8 })
+            out.push(1u8) // there = 1
+            out.push_u32_le(a.data.len().to_u32())
+            out.push_bytes(a.data)
+        },
+        .None => {
+            out.push_bytes([0u8; 32])
+            out.push_u64_le(0u64)
+            out.push(0u8)
+            out.push(0u8) // there = 0
+            out.push_u32_le(0u32)
+        },
+    }
+    out
+}
+
+priv fn frt_encode_header_part(parent_slot: u64, parent_block_id: Key) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(0u64) // entry_count = 0 -> BlockMarker
+    out.push_u16_le(1u16) // VersionedBlockMarker::V1
+    out.push(1u8) // BlockMarkerV1::BlockHeader
+    out.push_u16_le(41u16) // LengthPrefixed: version(1) + slot(8) + block_id(32)
+    out.push(1u8) // VersionedBlockHeader::V1
+    out.push_u64_le(parent_slot)
+    out.push_bytes(parent_block_id.bytes)
+    out
+}
+
+priv fn frt_encode_update_parent_part(new_parent_slot: u64, new_parent_block_id: Key) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(0u64)
+    out.push_u16_le(1u16)
+    out.push(2u8) // BlockMarkerV1::UpdateParent
+    out.push_u16_le(41u16)
+    out.push(1u8)
+    out.push_u64_le(new_parent_slot)
+    out.push_bytes(new_parent_block_id.bytes)
+    out
+}
+
+priv fn frt_encode_footer_part(bank_hash: [u8; 32], time_nanos: u64, user_agent: [u8], extra_certs: [u8]) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push(1u8) // VersionedBlockFooter::V1
+    payload.push_bytes(bank_hash)
+    payload.push_u64_le(time_nanos)
+    payload.push(user_agent.len().to_u8())
+    payload.push_bytes(user_agent)
+    payload.push_bytes(extra_certs)
+
+    let out: Vec<u8> = []
+    out.push_u64_le(0u64)
+    out.push_u16_le(1u16)
+    out.push(0u8) // BlockMarkerV1::BlockFooter
+    out.push_u16_le(payload.len().to_u16())
+    out.push_bytes(payload)
+    out
+}
+
+priv fn frt_encode_entries_part(entries: [(u64, Key, Vec<Vec<u8>>)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(entries.len())
+    for e in entries {
+        out.push_u64_le(e.0) // num_hashes
+        out.push_bytes(e.1.bytes) // hash
+        out.push_u64_le(e.2.len()) // tx_count
+        for tx in e.2 {
+            out.push_bytes(tx)
+        }
+    }
+    out
+}
+
+priv fn frt_encode_brb1_block(blk: view CaseBlock) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"BRB1")
+    out.push_u64_le(blk.slot)
+    out.push_u64_le(blk.parent)
+    out.push_u64_le(blk.made_ms)
+    out.push_u64_le(blk.signatures)
+    out.push_bytes(blk.leader.bytes)
+    out.push_bytes(blk.block_id.bytes)
+    out.push_bytes(blk.bank_hash)
+    out.push_bytes(blk.last_blockhash.bytes)
+    out.push_u32_le(blk.parts.len().to_u32())
+    for p in blk.parts {
+        out.push_u32_le(p.len().to_u32())
+        out.push_bytes(p)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. `case.json`, `accounts.bin`, `blocks.bin`, and `parse_block_parts` Tests
+// ---------------------------------------------------------------------------
+
+test "read_case_meta parses flexible case.json field names and rejects missing from_slot" {
+    let j1 = std.bytes.of_str("{\"from\":488011011,\"to\":488012011,\"base\":488000000,\"blocks\":1000,\"accounts\":45000}")
+    let .Ok(m1) = read_case_meta(j1) else { assert false; return }
+    assert m1.from_slot == 488_011_011
+    assert m1.to_slot == 488_012_011
+    assert m1.base_slot == 488_000_000
+    assert m1.blocks == 1000
+    assert m1.accounts == 45_000
+
+    let j2 = std.bytes.of_str("{\"S\":100,\"T\":200,\"base_slot\":50,\"missing\":null}")
+    let .Ok(m2) = read_case_meta(j2) else { assert false; return }
+    assert m2.from_slot == 100 && m2.to_slot == 200 && m2.base_slot == 50 && m2.blocks == 0 && m2.accounts == 0
+
+    let j3 = std.bytes.of_str("{\"from_slot\":777,\"to_slot\":null}")
+    let .Ok(m3) = read_case_meta(j3) else { assert false; return }
+    assert m3.from_slot == 777 && m3.to_slot == 0
+
+    assert read_case_meta(std.bytes.of_str("{\"to\":200}")) is .Err(_)
+    assert read_case_meta(std.bytes.of_str("[1, 2, 3]")) is .Err(_)
+    assert read_case_meta(std.bytes.of_str("{bad")) is .Err(_)
+}
+
+test "read_accounts_bin decodes live, executable, and there==0 absent records" {
+    let k1 = frt_key(1, 1)
+    let k2 = frt_key(1, 2)
+    let k3 = frt_key(1, 3)
+
+    let buf: Vec<u8> = []
+    buf.push_bytes(frt_encode_account_bin_record(k1, .Some(Account { owner: SYSTEM, lamports: 5 * FRT_SOL, data: b"hello".to_vec(), executable: false })))
+    buf.push_bytes(frt_encode_account_bin_record(k2, .None))
+    buf.push_bytes(frt_encode_account_bin_record(k3, .Some(Account { owner: THIRD_LOADER, lamports: 1_000_000, data: [1u8, 2u8, 3u8], executable: true })))
+
+    let .Ok(records) = read_accounts_bin(buf) else { assert false; return }
+    assert records.len() == 3
+    assert records[0].0 == k1
+    let .Some(a0) = records[0].1 else { assert false; return }
+    assert a0.owner == SYSTEM && a0.lamports == 5 * FRT_SOL && !a0.executable && std.bytes.eq(a0.data, b"hello")
+
+    assert records[1].0 == k2
+    assert records[1].1 is .None
+
+    assert records[2].0 == k3
+    let .Some(a2) = records[2].1 else { assert false; return }
+    assert a2.owner == THIRD_LOADER && a2.lamports == 1_000_000 && a2.executable && a2.data.len() == 3
+
+    // Truncated trailing bytes must fail cleanly.
+    buf.push_bytes([1u8, 2u8, 3u8])
+    assert read_accounts_bin(buf) is .Err(_)
+}
+
+test "read_blocks_bin and parse_block_parts decode BRB1 blocks, markers, legacy/v0/v1 txs, footer payload, and final tick" {
+    let w1 = frt_key(2, 1)
+    let w2 = frt_key(2, 2)
+    let alt = frt_key(2, 9)
+    let bh = frt_hash(2, 100)
+    let tick_h = frt_hash(2, 101)
+    let footer_bh: [u8; 32] = [0x99u8; 32]
+
+    let tx_legacy = draft(w1, [sending(w1, w2, FRT_SOL)], bh)
+    // Minimal v0 transaction with one ALT entry.
+    let tx_v0: Vec<u8> = [1u8]
+    tx_v0.resize_u8(65, 0)
+    tx_v0.push_bytes([0x80, 1, 0, 1, 2])
+    tx_v0.push_bytes(w1.bytes)
+    tx_v0.push_bytes(SYSTEM.bytes)
+    tx_v0.push_bytes(bh.bytes)
+    tx_v0.push_bytes([1, 1, 2, 0, 2, 12, 2, 0, 0, 0])
+    tx_v0.push_u64_le(1234u64)
+    tx_v0.push(1u8)
+    tx_v0.push_bytes(alt.bytes)
+    tx_v0.push_bytes([1u8, 0u8, 0u8])
+
+    // Minimal SIMD-0385 Transaction v1 (`0x81`).
+    let tx_v1: Vec<u8> = [0x81, 1, 0, 1]
+    tx_v1.push_u32_le(0u32) // settings = 0
+    tx_v1.push_bytes(bh.bytes)
+    tx_v1.push(1u8) // 1 instruction
+    tx_v1.push(2u8) // 2 keys
+    tx_v1.push_bytes(w1.bytes)
+    tx_v1.push_bytes(SYSTEM.bytes)
+    tx_v1.push_bytes([1u8, 1u8, 4u8, 0u8]) // ix head: prog=1, accts=1, dlen=4
+    tx_v1.push(0u8) // account idx 0
+    tx_v1.push_bytes([0xde, 0xad, 0xbe, 0xef])
+    tx_v1.push_bytes(Vec.filled<u8>(64, 0x55)) // trailing signature
+
+    let extra_certs: [u8; 6] = [0u8, 0u8, 0u8, 0xaa, 0xbb, 0xcc]
+    let p_hdr = frt_encode_header_part(100, frt_hash(1, 100))
+    let p_upd = frt_encode_update_parent_part(100, frt_hash(3, 100))
+    let p_ent = frt_encode_entries_part([(1u64, frt_hash(4, 101), [tx_legacy.clone(), tx_v0.clone(), tx_v1.clone()])])
+    let p_ftr = frt_encode_footer_part(footer_bh, 1_780_000_001_234_567_890u64, b"agave-4.5.2", extra_certs)
+    let p_tck = frt_encode_entries_part([(1u64, tick_h, [])])
+
+    let blk = CaseBlock {
+        slot: 101,
+        parent: 100,
+        made_ms: 1_780_000_001_234,
+        signatures: 3,
+        leader: frt_key(2, 50),
+        block_id: frt_hash(5, 101),
+        bank_hash: footer_bh,
+        last_blockhash: tick_h,
+        parts: [move p_hdr, move p_upd, move p_ent, move p_ftr, move p_tck],
+    }
+
+    let raw_blocks = frt_encode_brb1_block(blk)
+    let .Ok(decoded) = read_blocks_bin(raw_blocks) else { assert false; return }
+    assert decoded.len() == 1
+    assert decoded[0].slot == 101 && decoded[0].parent == 100 && decoded[0].signatures == 3
+    assert decoded[0].leader == frt_key(2, 50)
+    assert decoded[0].parts.len() == 5
+
+    let .Ok(parsed) = parse_block_parts(decoded[0].parts) else { assert false; return }
+    assert parsed.parent_slot == .Some(100)
+    assert parsed.parent_block_id == .Some(frt_hash(1, 100))
+    assert parsed.update_parent_slot == .Some(100)
+    assert parsed.update_parent_block_id == .Some(frt_hash(3, 100))
+    assert parsed.footer_bank_hash == .Some(footer_bh)
+    assert parsed.footer_time_nanos == .Some(1_780_000_001_234_567_890u64)
+    let .Some(fp) = parsed.footer_payload else { assert false; return }
+    assert fp[0] == 1u8
+    assert std.bytes.eq(fp.view_of()[1..33], footer_bh)
+    assert std.bytes.eq(fp.view_of()[fp.len() - 6..], extra_certs)
+    assert parsed.last_tick_hash == .Some(tick_h)
+    assert parsed.entry_count == 2 && parsed.tick_count == 1
+    assert parsed.txs.len() == 3
+    assert std.bytes.eq(parsed.txs[0], tx_legacy)
+    assert std.bytes.eq(parsed.txs[1], tx_v0)
+    assert std.bytes.eq(parsed.txs[2], tx_v1)
+
+    // Bad magic rejected.
+    raw_blocks[0] = 'X'
+    assert read_blocks_bin(raw_blocks) is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Answer-Sheet Diff Tests
+// ---------------------------------------------------------------------------
+
+test "diff_store_against_accounts classifies lamports, owner, executable, data_len, data byte offset, missing, unexpected, and tombstones" {
+    let store = Store.new(std.crypto.SipKey.from_bytes([0x31; 16]))
+    let k_ok = frt_key(3, 1)
+    let k_lam = frt_key(3, 2)
+    let k_own = frt_key(3, 3)
+    let k_exe = frt_key(3, 4)
+    let k_len = frt_key(3, 5)
+    let k_dat = frt_key(3, 6)
+    let k_miss = frt_key(3, 7)
+    let k_unexp = frt_key(3, 8)
+    let k_tomb = frt_key(3, 9)
+
+    store.put(k_ok, Account { owner: SYSTEM, lamports: 100, data: [1u8, 2u8], executable: false })
+    store.put(k_lam, Account { owner: SYSTEM, lamports: 100, data: [], executable: false })
+    store.put(k_own, Account { owner: SYSTEM, lamports: 100, data: [], executable: false })
+    store.put(k_exe, Account { owner: THIRD_LOADER, lamports: 100, data: [1u8], executable: false })
+    store.put(k_len, Account { owner: TOKEN, lamports: 100, data: [1u8, 2u8], executable: false })
+    store.put(k_dat, Account { owner: TOKEN, lamports: 100, data: [10u8, 20u8, 30u8, 40u8], executable: false })
+    store.put(k_unexp, Account { owner: SYSTEM, lamports: 500, data: [], executable: false })
+
+    let expected: Vec<(Key, Account)> = [
+        (k_ok, Account { owner: SYSTEM, lamports: 100, data: [1u8, 2u8], executable: false }),
+        (k_lam, Account { owner: SYSTEM, lamports: 101, data: [], executable: false }),
+        (k_own, Account { owner: TOKEN, lamports: 100, data: [], executable: false }),
+        (k_exe, Account { owner: THIRD_LOADER, lamports: 100, data: [1u8], executable: true }),
+        (k_len, Account { owner: TOKEN, lamports: 100, data: [1u8, 2u8, 3u8], executable: false }),
+        (k_dat, Account { owner: TOKEN, lamports: 100, data: [10u8, 20u8, 99u8, 40u8], executable: false }),
+        (k_miss, Account { owner: SYSTEM, lamports: 250, data: [], executable: false }),
+        (k_unexp, Account { owner: SYSTEM, lamports: 0, data: [], executable: false }),
+        (k_tomb, Account { owner: SYSTEM, lamports: 0, data: [], executable: false }),
+    ]
+
+    let diffs = diff_store_against_accounts(store, expected)
+    assert diffs.len() == 7
+    assert frt_has_diff(diffs, k_lam, "lamports")
+    assert frt_has_diff(diffs, k_own, "owner")
+    assert frt_has_diff(diffs, k_exe, "executable")
+    assert frt_has_diff(diffs, k_len, "data_len")
+    assert frt_has_diff(diffs, k_dat, "data")
+    assert frt_has_diff(diffs, k_miss, "missing")
+    assert frt_has_diff(diffs, k_unexp, "unexpected")
+    // Verify exact first differing byte index (byte 2) in detail!
+    for d in diffs {
+        if d.key == k_dat {
+            assert frt_contains(d.detail, "byte 2")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. End-to-End Multi-Block Full-Replay Tests (Match + Divergence + Disk CLI)
+// ---------------------------------------------------------------------------
+
+/// Helper creating a grounded 3-block synthetic case (slots S+1, S+2, S+3) where every expected
+/// bank hash is computed by executing the exact transactions on an independent reference `Bank`.
+priv struct FrtFixture {
+    from_slot: u64
+    to_slot: u64
+    from_tar_zst: Vec<u8>
+    to_tar_zst_exact: Vec<u8>
+    to_tar_zst_tampered: Vec<u8>
+    accounts_bin: Vec<u8>
+    blocks_bin_ok: Vec<u8>
+    blocks_bin_diverged: Vec<u8>
+    case_json: Vec<u8>
+    tampered_key: Key
+}
+
+priv fn frt_make_case_block(
+    slot: u64,
+    parent: u64,
+    ns: u64,
+    leader: Key,
+    bh: [u8; 32],
+    poh: Key,
+    move txs: Vec<Vec<u8>>,
+) -> CaseBlock {
+    let sigs = txs.len()
+    let p_hdr = frt_encode_header_part(parent, frt_hash(8, parent))
+    let p_ent = frt_encode_entries_part([(1u64, frt_hash(9, slot), move txs)])
+    let p_ftr = frt_encode_footer_part(bh, ns, b"agave-4.5.2", [0u8, 0u8, 0u8])
+    let p_tck = frt_encode_entries_part([(1u64, poh, [])])
+    CaseBlock {
+        slot,
+        parent,
+        made_ms: ns / 1_000_000,
+        signatures: sigs,
+        leader,
+        block_id: frt_hash(8, slot),
+        bank_hash: bh,
+        last_blockhash: poh,
+        parts: [move p_hdr, move p_ent, move p_ftr, move p_tck],
+    }
+}
+
+priv fn frt_build_to_zst(
+    ref_bank: Bank,
+    s3: u64,
+    s2: u64,
+    bh3: [u8; 32],
+    bh2: [u8; 32],
+    poh3: Key,
+    hard_forks: [(u64, u64)],
+    vote_pk: Key,
+    leader: Key,
+    w1: Key,
+    w2: Key,
+    w3: Key,
+    tamper_w2: bool,
+) -> Vec<u8> {
+    let av_to: Vec<u8> = []
+    let keys_to_dump: [Key; 5] = [w1, w2, w3, leader, CLOCK]
+    let ver: u64 = 1
+    for k in keys_to_dump {
+        if ref_bank.store.account(k) is .Some(a) {
+            let lam = if tamper_w2 && k == w2 { a.lamports + 1 } else { a.lamports }
+            av_to.push_bytes(mft_encode_appendvec_record(ver, k, lam, 0, a.owner, a.executable, a.data))
+            ver += 1
+        }
+    }
+    let votes_to: Vec<MftVoteSpec> = [
+        MftVoteSpec {
+            vote_pubkey: vote_pk,
+            node_pubkey: leader,
+            stake: 80_000_000_000,
+            data: mft_make_vote_v4(leader, vote_pk, leader, 500, 10_000, .None, 256),
+        },
+    ]
+    let mf_to = mft_encode_agave452_manifest(
+        s3,
+        s2,
+        1130,
+        bh3,
+        bh2,
+        poh3,
+        hard_forks,
+        move votes_to,
+        .Some(LtHash { limbs: ref_bank.store.lthash.limbs }),
+    )
+    let tbuf: Vec<u8> = []
+    mft_tar_append(mut tbuf, "version", '0', b"1.2.0")
+    mft_tar_append(mut tbuf, "snapshots/$s3/$s3", '0', mf_to)
+    mft_tar_append(mut tbuf, "accounts/$s3.1", '0', av_to)
+    mft_tar_finish(mut tbuf)
+    std.compress.zstd.compress(tbuf)
+}
+
+priv fn frt_build_synthetic_case() -> FrtFixture {
+    let es = EpochSchedule.mainnet()
+    let from_slot = es.get_first_slot_in_epoch(1130) + 10
+    let s1 = from_slot + 1
+    let s2 = from_slot + 2
+    let s3 = from_slot + 3
+    let init_ts: i64 = 1_790_000_000
+    let init_ns: u64 = 1_790_000_000_000_000_000
+
+    let w1 = frt_key(4, 1)
+    let w2 = frt_key(4, 2)
+    let w3 = frt_key(4, 3)
+    let ghost = frt_key(4, 4)
+    let leader = frt_key(4, 10)
+    let vote_pk = frt_key(4, 11)
+
+    let from_bank_hash = frt_hash(40, from_slot).bytes
+    let parent_bank_hash = frt_hash(40, from_slot - 1).bytes
+    let poh0 = frt_hash(41, from_slot)
+    let poh1 = frt_hash(41, s1)
+    let poh2 = frt_hash(41, s2)
+    let poh3 = frt_hash(41, s3)
+
+    // Construct initial sysvars at slot `from_slot`.
+    let rent_bytes = encode_rent(RentSysvar.mainnet())
+    let sched_bytes = encode_epoch_schedule(es)
+    let clock_bytes = encode_clock(ClockSysvar {
+        slot: from_slot,
+        epoch_start_timestamp: init_ts,
+        epoch: 1130,
+        leader_schedule_epoch: 1131,
+        unix_timestamp: init_ts,
+    })
+    let sh_bytes = slot_history_empty()
+    let _ = slot_history_add(mut sh_bytes, from_slot)
+    let hashes_bytes = Vec.zeroed_u8(48)
+    hashes_bytes.put_u64_le(0, 1u64)
+    let slot_hashes_bytes = Vec.zeroed_u8(8)
+
+    // Build initial Store to compute exact anchor LtHash (including an external-accounts salt!).
+    let ref_store = Store.new(std.crypto.SipKey.from_bytes([0x51; 16]))
+    ref_store.full = std.u64.MAX / 4
+    ref_store.heavy = std.u64.MAX / 4
+    ref_store.put(RENT, Account { owner: SYSVAR, lamports: FRT_SOL, data: rent_bytes.clone(), executable: false })
+    ref_store.put(SCHEDULE, Account { owner: SYSVAR, lamports: FRT_SOL, data: sched_bytes.clone(), executable: false })
+    ref_store.put(CLOCK, Account { owner: SYSVAR, lamports: FRT_SOL, data: clock_bytes.clone(), executable: false })
+    ref_store.put(BLOCKHASHES, Account { owner: SYSVAR, lamports: FRT_SOL, data: hashes_bytes.clone(), executable: false })
+    ref_store.put(SLOT_HASHES, Account { owner: SYSVAR, lamports: FRT_SOL, data: slot_hashes_bytes.clone(), executable: false })
+    ref_store.put(SLOT_HISTORY, Account { owner: SYSVAR, lamports: 913_326_000, data: sh_bytes.clone(), executable: false })
+    ref_store.put(w1, Account { owner: SYSTEM, lamports: 20 * FRT_SOL, data: [], executable: false })
+    ref_store.put(w2, Account { owner: SYSTEM, lamports: 10 * FRT_SOL, data: [], executable: false })
+    ref_store.put(w3, Account { owner: SYSTEM, lamports: 10 * FRT_SOL, data: [], executable: false })
+    ref_store.put(leader, Account { owner: SYSTEM, lamports: 5 * FRT_SOL, data: [], executable: false })
+    ref_store.slot = from_slot
+    ref_store.settle()
+
+    let external_salt = LtHash.hash_account(frt_key(99, 99), SYSTEM, 42_000_000, false, b"untouched-billion-accounts")
+    let anchor_lt = ref_store.recompute_lthash()
+    anchor_lt.mix_in(external_salt)
+
+    // Schedule a hard fork on slot `s3` to also test hard-fork bank-hash folding!
+    let hard_forks: Vec<(u64, u64)> = [(s3, 1u64)]
+
+    // Split initial accounts between `from.tar.zst` (sysvars + w1 + leader) and `accounts.bin` (w2 + w3 + ghost `there=0`).
+    let av_from: Vec<u8> = []
+    av_from.push_bytes(mft_encode_appendvec_record(1, RENT, FRT_SOL, 0, SYSVAR, false, rent_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(2, SCHEDULE, FRT_SOL, 0, SYSVAR, false, sched_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(3, CLOCK, FRT_SOL, 0, SYSVAR, false, clock_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(4, BLOCKHASHES, FRT_SOL, 0, SYSVAR, false, hashes_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(5, SLOT_HASHES, FRT_SOL, 0, SYSVAR, false, slot_hashes_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(6, SLOT_HISTORY, 913_326_000, 0, SYSVAR, false, sh_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(7, w1, 20 * FRT_SOL, 0, SYSTEM, false, b""))
+    av_from.push_bytes(mft_encode_appendvec_record(8, leader, 5 * FRT_SOL, 0, SYSTEM, false, b""))
+
+    let accounts_bin: Vec<u8> = []
+    accounts_bin.push_bytes(frt_encode_account_bin_record(w2, .Some(Account { owner: SYSTEM, lamports: 10 * FRT_SOL, data: [], executable: false })))
+    accounts_bin.push_bytes(frt_encode_account_bin_record(w3, .Some(Account { owner: SYSTEM, lamports: 10 * FRT_SOL, data: [], executable: false })))
+    accounts_bin.push_bytes(frt_encode_account_bin_record(ghost, .None))
+
+    let votes_from: Vec<MftVoteSpec> = [
+        MftVoteSpec {
+            vote_pubkey: vote_pk,
+            node_pubkey: leader,
+            stake: 80_000_000_000,
+            data: mft_make_vote_v4(leader, vote_pk, leader, 500, 10_000, .None, 256),
+        },
+    ]
+    let mf_from = mft_encode_agave452_manifest(
+        from_slot,
+        from_slot - 1,
+        1130,
+        from_bank_hash,
+        parent_bank_hash,
+        poh0,
+        hard_forks,
+        move votes_from,
+        .Some(LtHash { limbs: anchor_lt.limbs }),
+    )
+    let from_tar: Vec<u8> = []
+    mft_tar_append(mut from_tar, "version", '0', b"1.2.0")
+    mft_tar_append(mut from_tar, "snapshots/$from_slot/$from_slot", '0', mf_from)
+    mft_tar_append(mut from_tar, "accounts/$from_slot.1", '0', av_from)
+    mft_tar_finish(mut from_tar)
+    let from_tar_zst = std.compress.zstd.compress(from_tar)
+
+    // Execute 3 blocks on reference `Bank` using exact Agave 4.5.2 Alpenglow pipeline
+    // to obtain ground-truth bank hashes (raw 2,048B LtHash) and final accounts.
+    let ref_bank = Bank.new(move ref_store, [])
+    ref_bank.anchor_bank_hash(from_slot, from_bank_hash, LtHash { limbs: anchor_lt.limbs })
+    ref_bank.tell_hash(from_slot, from_bank_hash)
+    ref_bank.generous = false
+    ref_bank.patience = 0
+
+    let ns1 = init_ns + 1_000_000_000
+    let ns2 = init_ns + 2_000_000_000
+    let ns3 = init_ns + 3_000_000_000
+    let ref_bhq: Vec<(Key, u64)> = [(poh0, 5000u64)]
+    let ref_feats = tx_features_mainnet()
+
+    let tx1_a = draft(w1, [sending(w1, w2, 2 * FRT_SOL)], poh0)
+    let tx1_b = draft(w2, [sending(w2, w3, FRT_SOL)], poh0)
+    ref_bank.store.slot = s1
+    ref_bank.tracker.sig_count = 0
+    ref_bank.tracker.slot_base_fees = 0
+    ref_bank.tracker.slot_priority_fees = 0
+    update_clock_slot_for_alpenglow(mut ref_bank.store, s1, 1130, 0)
+    fr_roll_slot_hashes_direct(mut ref_bank, from_slot, from_bank_hash)
+    let cfg1 = TxExecConfig { features: ref_feats.clone(), blockhash_queue: ref_bhq.clone(), rbh_lamports_per_signature: 5000, lamports_per_signature: 5000, total_epoch_stake: 80_000_000_000, commit_to_store: true, verify_signatures: false }
+    let r1a = ref_bank.execute_tx_strict(tx1_a, cfg1)
+    assert r1a.executed && r1a.txn_error == 0
+    let r1b = ref_bank.execute_tx_strict(tx1_b, cfg1)
+    assert r1b.executed && r1b.txn_error == 0
+    ref_bhq.push((poh1, 5000u64))
+    fr_roll_rbh_sysvar(mut ref_bank, poh1, 5000)
+    let _ = update_clock_from_footer(mut ref_bank.store, s1, 1130, ns1.to_i64(), 0)
+    let _ = distribute_block_fees_agave(mut ref_bank.store, s1, ref_bank.tracker.slot_base_fees, ref_bank.tracker.slot_priority_fees, leader, vote_pk, leader, 10_000u16, true, false, true, 50u8)
+    let _ = ref_bank.update_slot_history(from_slot, s1)
+    ref_bank.sync_tracker_lthash()
+    let bh1 = bank_hash_agave(from_bank_hash, ref_bank.tracker.sig_count, poh1.bytes, ref_bank.store.lthash, 0)
+
+    let tx2_a = draft(w3, [sending(w3, w1, 500_000_000)], poh1)
+    let tx2_fail = draft(w2, [sending(w2, w1, 999 * FRT_SOL)], poh1) // fails, still pays fee!
+    ref_bank.store.slot = s2
+    ref_bank.tracker.sig_count = 0
+    ref_bank.tracker.slot_base_fees = 0
+    ref_bank.tracker.slot_priority_fees = 0
+    update_clock_slot_for_alpenglow(mut ref_bank.store, s2, 1130, 0)
+    fr_roll_slot_hashes_direct(mut ref_bank, s1, bh1)
+    let cfg2 = TxExecConfig { features: ref_feats.clone(), blockhash_queue: ref_bhq.clone(), rbh_lamports_per_signature: 5000, lamports_per_signature: 5000, total_epoch_stake: 80_000_000_000, commit_to_store: true, verify_signatures: false }
+    let r2a = ref_bank.execute_tx_strict(tx2_a, cfg2)
+    assert r2a.executed && r2a.txn_error == 0
+    let r2f = ref_bank.execute_tx_strict(tx2_fail, cfg2)
+    assert r2f.executed && r2f.txn_error != 0
+    ref_bhq.push((poh2, 5000u64))
+    fr_roll_rbh_sysvar(mut ref_bank, poh2, 5000)
+    let _ = update_clock_from_footer(mut ref_bank.store, s2, 1130, ns2.to_i64(), 0)
+    let _ = distribute_block_fees_agave(mut ref_bank.store, s2, ref_bank.tracker.slot_base_fees, ref_bank.tracker.slot_priority_fees, leader, vote_pk, leader, 10_000u16, true, false, true, 50u8)
+    let _ = ref_bank.update_slot_history(s1, s2)
+    ref_bank.sync_tracker_lthash()
+    let bh2 = bank_hash_agave(bh1, ref_bank.tracker.sig_count, poh2.bytes, ref_bank.store.lthash, 0)
+
+    let tx3_a = draft(w1, [sending(w1, w3, 250_000_000)], poh2)
+    ref_bank.store.slot = s3
+    ref_bank.tracker.sig_count = 0
+    ref_bank.tracker.slot_base_fees = 0
+    ref_bank.tracker.slot_priority_fees = 0
+    update_clock_slot_for_alpenglow(mut ref_bank.store, s3, 1130, 0)
+    fr_roll_slot_hashes_direct(mut ref_bank, s2, bh2)
+    let cfg3 = TxExecConfig { features: ref_feats.clone(), blockhash_queue: ref_bhq.clone(), rbh_lamports_per_signature: 5000, lamports_per_signature: 5000, total_epoch_stake: 80_000_000_000, commit_to_store: true, verify_signatures: false }
+    let r3a = ref_bank.execute_tx_strict(tx3_a, cfg3)
+    assert r3a.executed && r3a.txn_error == 0
+    ref_bhq.push((poh3, 5000u64))
+    fr_roll_rbh_sysvar(mut ref_bank, poh3, 5000)
+    let _ = update_clock_from_footer(mut ref_bank.store, s3, 1130, ns3.to_i64(), 0)
+    let _ = distribute_block_fees_agave(mut ref_bank.store, s3, ref_bank.tracker.slot_base_fees, ref_bank.tracker.slot_priority_fees, leader, vote_pk, leader, 10_000u16, true, false, true, 50u8)
+    let _ = ref_bank.update_slot_history(s2, s3)
+    ref_bank.sync_tracker_lthash()
+    let bh3 = bank_hash_agave(bh2, ref_bank.tracker.sig_count, poh3.bytes, ref_bank.store.lthash, 1)
+
+    // Build BRB1 block records (both matching and diverged-at-s2 versions).
+    let b1 = frt_make_case_block(s1, from_slot, ns1, leader, bh1, poh1, [tx1_a.clone(), tx1_b.clone()])
+    let b2_ok = frt_make_case_block(s2, s1, ns2, leader, bh2, poh2, [tx2_a.clone(), tx2_fail.clone()])
+    let bad_bh2 = bh2
+    bad_bh2[0] = bad_bh2[0] ^ 0xff
+    let b2_bad = frt_make_case_block(s2, s1, ns2, leader, bad_bh2, poh2, [tx2_a.clone(), tx2_fail.clone()])
+    let b3 = frt_make_case_block(s3, s2, ns3, leader, bh3, poh3, [tx3_a.clone()])
+
+    let blocks_bin_ok: Vec<u8> = []
+    blocks_bin_ok.push_bytes(frt_encode_brb1_block(b1))
+    blocks_bin_ok.push_bytes(frt_encode_brb1_block(b2_ok))
+    blocks_bin_ok.push_bytes(frt_encode_brb1_block(b3))
+
+    let blocks_bin_diverged: Vec<u8> = []
+    blocks_bin_diverged.push_bytes(frt_encode_brb1_block(b1))
+    blocks_bin_diverged.push_bytes(frt_encode_brb1_block(b2_bad))
+    blocks_bin_diverged.push_bytes(frt_encode_brb1_block(b3))
+
+    let to_exact = frt_build_to_zst(ref_bank, s3, s2, bh3, bh2, poh3, hard_forks, vote_pk, leader, w1, w2, w3, false)
+    let to_tampered = frt_build_to_zst(ref_bank, s3, s2, bh3, bh2, poh3, hard_forks, vote_pk, leader, w1, w2, w3, true)
+
+    let case_json = std.bytes.of_str("{\"from\":$from_slot,\"to\":$s3,\"base\":${from_slot - 100},\"blocks\":3,\"accounts\":3}")
+
+    FrtFixture {
+        from_slot,
+        to_slot: s3,
+        from_tar_zst: move from_tar_zst,
+        to_tar_zst_exact: move to_exact,
+        to_tar_zst_tampered: move to_tampered,
+        accounts_bin: move accounts_bin,
+        blocks_bin_ok: move blocks_bin_ok,
+        blocks_bin_diverged: move blocks_bin_diverged,
+        case_json: move case_json,
+        tampered_key: w2,
+    }
+}
+
+test "replay_case_in_memory matches valid multi-block chain including hard fork and prints an ok line for every block" {
+    let fx = frt_build_synthetic_case()
+    let .Ok(meta) = read_case_meta(fx.case_json) else { assert false; return }
+    let .Ok(from_arc) = read_snapshot_tar_zst_bytes(fx.from_tar_zst) else { assert false; return }
+    let .Ok(extra) = read_accounts_bin(fx.accounts_bin) else { assert false; return }
+    let .Ok(blocks) = read_blocks_bin(fx.blocks_bin_ok) else { assert false; return }
+    let .Ok(to_arc) = read_snapshot_tar_zst_bytes(fx.to_tar_zst_exact) else { assert false; return }
+
+    let .Ok(summary) = replay_case_in_memory(meta, from_arc, extra, blocks, .Some(move to_arc)) else { assert false; return }
+    assert summary.from_slot == fx.from_slot
+    assert summary.to_slot == fx.to_slot
+    assert summary.blocks_replayed == 3
+    assert summary.blocks_matched == 3
+    assert summary.first_diverged_slot is .None
+    assert summary.first_account_diff is .None
+    assert summary.total_account_diffs == 0
+    assert summary.lines.len() == 3
+
+    // The printed line of each of the 3 blocks.
+    for ln in summary.lines {
+        assert ln.matched
+        assert ln.accounts_changed > 0
+        assert frt_contains(ln.line, " ok      ")
+        assert frt_contains(ln.line, " transactions  ")
+        assert frt_contains(ln.line, " accounts changed  bank ")
+        assert frt_contains(ln.line, " ms")
+    }
+    assert summary.lines[0].tx_count == 2
+    assert summary.lines[1].tx_count == 2
+    assert summary.lines[2].tx_count == 1
+}
+
+test "replay_case_in_memory stops at first diverging block and identifies exact first differing account via to.tar.zst" {
+    let fx = frt_build_synthetic_case()
+    let .Ok(meta) = read_case_meta(fx.case_json) else { assert false; return }
+    let .Ok(from_arc) = read_snapshot_tar_zst_bytes(fx.from_tar_zst) else { assert false; return }
+    let .Ok(extra) = read_accounts_bin(fx.accounts_bin) else { assert false; return }
+    let .Ok(blocks) = read_blocks_bin(fx.blocks_bin_diverged) else { assert false; return }
+    let .Ok(to_arc) = read_snapshot_tar_zst_bytes(fx.to_tar_zst_tampered) else { assert false; return }
+
+    let .Ok(summary) = replay_case_in_memory(meta, from_arc, extra, blocks, .Some(move to_arc)) else { assert false; return }
+    assert summary.blocks_replayed == 2
+    assert summary.blocks_matched == 1
+    assert summary.first_diverged_slot == .Some(fx.from_slot + 2)
+    assert summary.total_account_diffs == 1
+    assert summary.lines.len() == 2
+    assert summary.lines[0].matched
+    assert !summary.lines[1].matched
+
+    let .Some(diff) = summary.first_account_diff else { assert false; return }
+    assert diff.key == fx.tampered_key
+    assert diff.kind == "lamports"
+    assert frt_contains(summary.lines[1].line, " DIFFERS ours ")
+    assert frt_contains(summary.lines[1].line, "  chain ")
+    assert frt_contains(summary.lines[1].line, "first account that differs: ")
+    assert frt_contains(summary.lines[1].line, fx.tampered_key.text())
+}
+
+test "run_full_replay_case streams from.tar.zst and to.tar.zst from disk and prints a line for every block" {
+    let fx = frt_build_synthetic_case()
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = "/tmp/blood-full-replay-test-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        std.sys.Fs.write("$dir/case.json", fx.case_json.clone())?
+        std.sys.Fs.write("$dir/from.tar.zst", fx.from_tar_zst.clone())?
+        std.sys.Fs.write("$dir/accounts.bin", fx.accounts_bin.clone())?
+        std.sys.Fs.write("$dir/blocks.bin", fx.blocks_bin_ok.clone())?
+        std.sys.Fs.write("$dir/to.tar.zst", fx.to_tar_zst_exact.clone())?
+
+        provide { std.sys.Stdio.Capture } {
+            let .Ok(ok_sum) = run_full_replay_case(dir) else { assert false; return }
+            assert ok_sum.blocks_matched == 3 && ok_sum.first_diverged_slot is .None
+            let printed = std.sys.Stdio.Capture.stdout_text()?
+            assert frt_contains(printed, "${fx.from_slot + 1} ok      ")
+            assert frt_contains(printed, "${fx.from_slot + 3} ok      ")
+        }
+
+        // Now overwrite blocks.bin + to.tar.zst with the diverged case and verify CLI output!
+        std.sys.Fs.write("$dir/blocks.bin", fx.blocks_bin_diverged.clone())?
+        std.sys.Fs.write("$dir/to.tar.zst", fx.to_tar_zst_tampered.clone())?
+
+        provide { std.sys.Stdio.Capture } {
+            let .Ok(div_sum) = run_full_replay_case(dir) else { assert false; return }
+            assert div_sum.blocks_matched == 1
+            assert div_sum.first_diverged_slot == .Some(fx.from_slot + 2)
+            let .Some(diff) = div_sum.first_account_diff else { assert false; return }
+            assert diff.key == fx.tampered_key && diff.kind == "lamports"
+            let printed = std.sys.Stdio.Capture.stdout_text()?
+            assert frt_contains(printed, "${fx.from_slot + 2} DIFFERS ours ")
+            assert frt_contains(printed, fx.tampered_key.text())
+        }
+    }
+}
+
+test "replay_case_in_memory reports 1-byte data diff and handles missing to.tar.zst cleanly" {
+    let fx = frt_build_synthetic_case()
+    let .Ok(meta) = read_case_meta(fx.case_json) else { assert false; return }
+    let .Ok(from_arc) = read_snapshot_tar_zst_bytes(fx.from_tar_zst) else { assert false; return }
+    let .Ok(extra) = read_accounts_bin(fx.accounts_bin) else { assert false; return }
+    let .Ok(blocks) = read_blocks_bin(fx.blocks_bin_diverged) else { assert false; return }
+
+    // 1. Missing to.tar.zst -> stops at first diverging block with clean fallback message!
+    let .Ok(no_to) = replay_case_in_memory(meta, from_arc, extra, blocks, .None) else { assert false; return }
+    assert no_to.blocks_replayed == 2 && no_to.blocks_matched == 1
+    assert no_to.first_diverged_slot == .Some(fx.from_slot + 2)
+    assert no_to.first_account_diff is .None
+    assert frt_contains(no_to.lines[1].line, "no to.tar.zst answer sheet")
+
+    // 2. Tamper 1 single byte in CLOCK account data (byte 19) inside to_arc -> reports exact byte offset!
+    let .Ok(to_arc) = read_snapshot_tar_zst_bytes(fx.to_tar_zst_exact) else { assert false; return }
+    let patched = false
+    let i: u64 = 0
+    while i < to_arc.accounts.len() {
+        if to_arc.accounts[i].0 == CLOCK && to_arc.accounts[i].1.data.len() > 19 {
+            to_arc.accounts[i].1.data[19] = to_arc.accounts[i].1.data[19] ^ 0x01
+            patched = true
+        }
+        i += 1
+    }
+    assert patched
+
+    let .Ok(byte_div) = replay_case_in_memory(meta, from_arc, extra, blocks, .Some(move to_arc)) else { assert false; return }
+    assert byte_div.first_diverged_slot == .Some(fx.from_slot + 2)
+    let .Some(diff) = byte_div.first_account_diff else { assert false; return }
+    assert diff.key == CLOCK
+    assert diff.kind == "data"
+    assert frt_contains(diff.detail, "byte 19")
+    assert frt_contains(byte_div.lines[1].line, CLOCK.text())
+}
+
+// ---------------------------------------------------------------------------
+// 4. Parallel Sealevel + Deferred LtHash Equivalence Tests
+// ---------------------------------------------------------------------------
+
+test "replay_case_in_memory_threaded matches bit-for-bit between 1, 4, and 16 OS worker threads" {
+    let fx = frt_build_synthetic_case()
+    let .Ok(meta) = read_case_meta(fx.case_json) else { assert false; return }
+    let .Ok(from_arc1) = read_snapshot_tar_zst_bytes(fx.from_tar_zst) else { assert false; return }
+    let .Ok(from_arc4) = read_snapshot_tar_zst_bytes(fx.from_tar_zst) else { assert false; return }
+    let .Ok(from_arc16) = read_snapshot_tar_zst_bytes(fx.from_tar_zst) else { assert false; return }
+    let .Ok(extra) = read_accounts_bin(fx.accounts_bin) else { assert false; return }
+    let .Ok(blocks) = read_blocks_bin(fx.blocks_bin_ok) else { assert false; return }
+
+    provide { std.sys.Threads.Live } {
+        let .Ok(s1) = replay_case_in_memory_threaded(meta, from_arc1, extra, blocks, .None, 1u64) else { assert false; return }
+        let .Ok(s4) = replay_case_in_memory_threaded(meta, from_arc4, extra, blocks, .None, 4u64) else { assert false; return }
+        let .Ok(s16) = replay_case_in_memory_threaded(meta, from_arc16, extra, blocks, .None, 16u64) else { assert false; return }
+
+        assert s1.blocks_matched == 3 && s4.blocks_matched == 3 && s16.blocks_matched == 3
+        assert s1.lines.len() == 3 && s4.lines.len() == 3 && s16.lines.len() == 3
+        for i in 0..3 {
+            assert std.bytes.eq(s1.lines[i].ours, s4.lines[i].ours)
+            assert std.bytes.eq(s1.lines[i].ours, s16.lines[i].ours)
+            assert s1.lines[i].tx_count == s16.lines[i].tx_count
+        }
+    }
+}
+
+test "parallel strict Sealevel waves + deferred parallel LtHash match sequential bit-for-bit on wide mixed block" {
+    let es = EpochSchedule.mainnet()
+    let from_slot = es.get_first_slot_in_epoch(1130) + 50
+    let s1 = from_slot + 1
+    let init_ts: i64 = 1_790_005_000
+    let init_ns: u64 = 1_790_005_000_000_000_000
+
+    let leader = frt_key(7, 100)
+    let vote_pk = frt_key(7, 101)
+    let from_bh = frt_hash(70, from_slot).bytes
+    let parent_bh = frt_hash(70, from_slot - 1).bytes
+    let poh0 = frt_hash(71, from_slot)
+    let poh1 = frt_hash(71, s1)
+
+    let wallets: Vec<Key> = []
+    for i in 0..32 {
+        wallets.push(frt_key(7, (i + 1).to_u8()))
+    }
+
+    let rent_bytes = encode_rent(RentSysvar.mainnet())
+    let sched_bytes = encode_epoch_schedule(es)
+    let clock_bytes = encode_clock(ClockSysvar {
+        slot: from_slot,
+        epoch_start_timestamp: init_ts,
+        epoch: 1130,
+        leader_schedule_epoch: 1131,
+        unix_timestamp: init_ts,
+    })
+    let sh_bytes = slot_history_empty()
+    let _ = slot_history_add(mut sh_bytes, from_slot)
+    let hashes_bytes = Vec.zeroed_u8(48)
+    hashes_bytes.put_u64_le(0, 1u64)
+    let slot_hashes_bytes = Vec.zeroed_u8(8)
+
+    let ref_store = Store.new(std.crypto.SipKey.from_bytes([0x77; 16]))
+    ref_store.full = std.u64.MAX / 4
+    ref_store.heavy = std.u64.MAX / 4
+    ref_store.put(RENT, Account { owner: SYSVAR, lamports: FRT_SOL, data: rent_bytes.clone(), executable: false })
+    ref_store.put(SCHEDULE, Account { owner: SYSVAR, lamports: FRT_SOL, data: sched_bytes.clone(), executable: false })
+    ref_store.put(CLOCK, Account { owner: SYSVAR, lamports: FRT_SOL, data: clock_bytes.clone(), executable: false })
+    ref_store.put(BLOCKHASHES, Account { owner: SYSVAR, lamports: FRT_SOL, data: hashes_bytes.clone(), executable: false })
+    ref_store.put(SLOT_HASHES, Account { owner: SYSVAR, lamports: FRT_SOL, data: slot_hashes_bytes.clone(), executable: false })
+    ref_store.put(SLOT_HISTORY, Account { owner: SYSVAR, lamports: 913_326_000, data: sh_bytes.clone(), executable: false })
+    ref_store.put(leader, Account { owner: SYSTEM, lamports: 5 * FRT_SOL, data: [], executable: false })
+    for w in wallets {
+        ref_store.put(w, Account { owner: SYSTEM, lamports: 20 * FRT_SOL, data: [], executable: false })
+    }
+    ref_store.slot = from_slot
+    ref_store.settle()
+    let anchor_lt = ref_store.recompute_lthash()
+
+    // Build 24 mixed transactions:
+    // - 16 completely disjoint transfers (wallets[0]->wallets[16], ..., wallets[15]->wallets[31]) -> Wave 0 width >= 16!
+    // - 4 chained conflicting transfers on wallets[0] -> wallets[1] -> wallets[2] -> wallets[3] -> Waves 1..4!
+    // - 2 failing transfers (insufficient funds -> still pay fees via RollbackAccounts)!
+    // - 2 transfers touching INCINERATOR!
+    let txs: Vec<Vec<u8>> = []
+    for i in 0..16 {
+        txs.push(draft(wallets[i], [sending(wallets[i], wallets[16 + i], (i + 1) * 100_000)], poh0))
+    }
+    txs.push(draft(wallets[0], [sending(wallets[0], wallets[1], 50_000)], poh0))
+    txs.push(draft(wallets[1], [sending(wallets[1], wallets[2], 60_000)], poh0))
+    txs.push(draft(wallets[2], [sending(wallets[2], wallets[3], 70_000)], poh0))
+    txs.push(draft(wallets[3], [sending(wallets[3], wallets[0], 80_000)], poh0))
+    txs.push(draft(wallets[4], [sending(wallets[4], wallets[5], 999 * FRT_SOL)], poh0))
+    txs.push(draft(wallets[6], [sending(wallets[6], wallets[7], 999 * FRT_SOL)], poh0))
+    txs.push(draft(wallets[8], [sending(wallets[8], INCINERATOR, 123_456)], poh0))
+    txs.push(draft(wallets[9], [sending(wallets[9], INCINERATOR, 654_321)], poh0))
+
+    // Verify parallel Sealevel plan has real width (>= 16) and multi-wave depth (>= 3).
+    let plan = build_strict_sealevel_plan_inline(ref_store, txs)
+    assert plan.max_wave_width >= 16
+    assert plan.waves.len() >= 3
+
+    // Build snapshot archive + BRB1 block, run sequential (1 worker) to obtain exact ground-truth hash,
+    // then run 16-worker parallel replay and verify 100% bit-for-bit equality!
+    let av_from: Vec<u8> = []
+    av_from.push_bytes(mft_encode_appendvec_record(1, RENT, FRT_SOL, 0, SYSVAR, false, rent_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(2, SCHEDULE, FRT_SOL, 0, SYSVAR, false, sched_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(3, CLOCK, FRT_SOL, 0, SYSVAR, false, clock_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(4, BLOCKHASHES, FRT_SOL, 0, SYSVAR, false, hashes_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(5, SLOT_HASHES, FRT_SOL, 0, SYSVAR, false, slot_hashes_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(6, SLOT_HISTORY, 913_326_000, 0, SYSVAR, false, sh_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(7, leader, 5 * FRT_SOL, 0, SYSTEM, false, b""))
+    let ver: u64 = 8
+    for w in wallets {
+        av_from.push_bytes(mft_encode_appendvec_record(ver, w, 20 * FRT_SOL, 0, SYSTEM, false, b""))
+        ver += 1
+    }
+
+    let votes_from: Vec<MftVoteSpec> = [
+        MftVoteSpec {
+            vote_pubkey: vote_pk,
+            node_pubkey: leader,
+            stake: 80_000_000_000,
+            data: mft_make_vote_v4(leader, vote_pk, leader, 500, 10_000, .None, 256),
+        },
+    ]
+    let mf_from = mft_encode_agave452_manifest(
+        from_slot,
+        from_slot - 1,
+        1130,
+        from_bh,
+        parent_bh,
+        poh0,
+        [],
+        move votes_from,
+        .Some(LtHash { limbs: anchor_lt.limbs }),
+    )
+    let from_tar: Vec<u8> = []
+    mft_tar_append(mut from_tar, "version", '0', b"1.2.0")
+    mft_tar_append(mut from_tar, "snapshots/$from_slot/$from_slot", '0', mf_from)
+    mft_tar_append(mut from_tar, "accounts/$from_slot.1", '0', av_from)
+    mft_tar_finish(mut from_tar)
+
+    let .Ok(arc_seq) = read_snapshot_tar_bytes(from_tar) else { assert false; return }
+    let .Ok(arc_par) = read_snapshot_tar_bytes(from_tar) else { assert false; return }
+
+    let ns1 = init_ns + 1_000_000_000
+    let blk_dummy = frt_make_case_block(s1, from_slot, ns1, leader, [0u8; 32], poh1, txs.clone())
+
+    // Run 1-worker sequential replay on bank_seq and 16-worker parallel replay on bank_par.
+    let bank_seq = fr_seed_bank(from_slot, arc_seq, [])
+    let rstate_seq = fr_init_replay_state(arc_seq, bank_seq)
+    let bank_par = fr_seed_bank(from_slot, arc_par, [])
+    let rstate_par = fr_init_replay_state(arc_par, bank_par)
+    let sip = fr_sip_key()
+
+    provide { std.sys.Threads.Live } {
+        let pool_seq = StrictWorkerPool.start_inline()
+        defer { pool_seq.shutdown() }
+        let pool_par = StrictWorkerPool.start(16u64)
+        defer { pool_par.shutdown() }
+        assert pool_par.worker_count() == 16u64
+
+        let .Ok(res_seq) = fr_replay_one_block(
+            mut bank_seq,
+            mut rstate_seq,
+            mut pool_seq,
+            blk_dummy,
+            arc_seq.manifest.header.hard_forks,
+            false,
+            sip,
+            false,
+        ) else { assert false; return }
+
+        let .Ok(res_par) = fr_replay_one_block(
+            mut bank_par,
+            mut rstate_par,
+            mut pool_par,
+            blk_dummy,
+            arc_par.manifest.header.hard_forks,
+            false,
+            sip,
+            true,
+        ) else { assert false; return }
+
+        assert res_seq.tx_count == 24 && res_par.tx_count == 24
+        assert std.bytes.eq(res_seq.ours, res_par.ours)
+        assert bank_seq.store.lthash == bank_par.store.lthash
+        // Verify deferred parallel LtHash equals full scratch recomputation!
+        let recomputed = bank_par.store.recompute_lthash()
+        assert bank_seq.store.lthash == recomputed
+        // Verify INCINERATOR was swept to 0 lamports in both!
+        assert bank_seq.store.balance(INCINERATOR) == 0
+        assert bank_par.store.balance(INCINERATOR) == 0
+        // Verify every wallet balance matches bit-for-bit!
+        for w in wallets {
+            assert bank_seq.store.balance(w) == bank_par.store.balance(w)
+        }
+        assert bank_seq.store.balance(leader) == bank_par.store.balance(leader)
+    }
+}
+
+test "wave-free DAG overlay creation/drain/recreation + LPT large-account LtHash match sequential bit-for-bit" {
+    let es = EpochSchedule.mainnet()
+    let from_slot = es.get_first_slot_in_epoch(1130) + 90
+    let s1 = from_slot + 1
+    let init_ts: i64 = 1_790_009_000
+    let init_ns: u64 = 1_790_009_000_000_000_000
+
+    let leader = frt_key(9, 100)
+    let vote_pk = frt_key(9, 101)
+    let from_bh = frt_hash(90, from_slot).bytes
+    let parent_bh = frt_hash(90, from_slot - 1).bytes
+    let poh0 = frt_hash(91, from_slot)
+    let poh1 = frt_hash(91, s1)
+
+    let funder = frt_key(9, 1)
+    let fresh_acc = frt_key(9, 2)
+    let sink = frt_key(9, 3)
+    let big_acc = frt_key(9, 4)
+
+    let rent_bytes = encode_rent(RentSysvar.mainnet())
+    let sched_bytes = encode_epoch_schedule(es)
+    let clock_bytes = encode_clock(ClockSysvar {
+        slot: from_slot,
+        epoch_start_timestamp: init_ts,
+        epoch: 1130,
+        leader_schedule_epoch: 1131,
+        unix_timestamp: init_ts,
+    })
+    let sh_bytes = slot_history_empty()
+    let _ = slot_history_add(mut sh_bytes, from_slot)
+    let hashes_bytes = Vec.zeroed_u8(48)
+    hashes_bytes.put_u64_le(0, 1u64)
+    let slot_hashes_bytes = Vec.zeroed_u8(8)
+    // 64 KB account exercises LPT split pre/post `large_tasks` hashing in `StrictWorkerPool.finalize_lthash`.
+    let big_data = Vec.zeroed_u8(65_536)
+    big_data[0] = 0xAB
+    big_data[65_535] = 0xCD
+
+    let ref_store = Store.new(std.crypto.SipKey.from_bytes([0x99; 16]))
+    ref_store.full = std.u64.MAX / 4
+    ref_store.heavy = std.u64.MAX / 4
+    ref_store.put(RENT, Account { owner: SYSVAR, lamports: FRT_SOL, data: rent_bytes.clone(), executable: false })
+    ref_store.put(SCHEDULE, Account { owner: SYSVAR, lamports: FRT_SOL, data: sched_bytes.clone(), executable: false })
+    ref_store.put(CLOCK, Account { owner: SYSVAR, lamports: FRT_SOL, data: clock_bytes.clone(), executable: false })
+    ref_store.put(BLOCKHASHES, Account { owner: SYSVAR, lamports: FRT_SOL, data: hashes_bytes.clone(), executable: false })
+    ref_store.put(SLOT_HASHES, Account { owner: SYSVAR, lamports: FRT_SOL, data: slot_hashes_bytes.clone(), executable: false })
+    ref_store.put(SLOT_HISTORY, Account { owner: SYSVAR, lamports: 913_326_000, data: sh_bytes.clone(), executable: false })
+    ref_store.put(leader, Account { owner: SYSTEM, lamports: 5 * FRT_SOL, data: [], executable: false })
+    ref_store.put(funder, Account { owner: SYSTEM, lamports: 50 * FRT_SOL, data: [], executable: false })
+    ref_store.put(sink, Account { owner: SYSTEM, lamports: 10 * FRT_SOL, data: [], executable: false })
+    ref_store.put(big_acc, Account { owner: frt_key(9, 200), lamports: 20 * FRT_SOL, data: big_data.clone(), executable: false })
+    ref_store.slot = from_slot
+    ref_store.settle()
+    let anchor_lt = ref_store.recompute_lthash()
+
+    // Multi-hop overlay lifecycle within a single wave-free DAG segment:
+    // tx0: funder creates `fresh_acc` (did not exist in pre-block store!) with 2 SOL
+    // tx1: `fresh_acc` (paying fee from its newly created overlay balance!) drains all remaining lamports to `sink` -> closed to 0!
+    // tx2: `fresh_acc` tries to spend while closed -> fails InvalidAccountForFee
+    // tx3: funder re-creates `fresh_acc` with 3 SOL
+    // tx4: funder transfers 1000 lamports into 64 KB `big_acc` -> exercises LPT split pre/post large-account hashing!
+    let txs: Vec<Vec<u8>> = [
+        draft(funder, [sending(funder, fresh_acc, 2 * FRT_SOL)], poh0),
+        draft(fresh_acc, [sending(fresh_acc, sink, 2 * FRT_SOL - 5_000)], poh0),
+        draft(fresh_acc, [sending(fresh_acc, sink, 1_000)], poh0),
+        draft(funder, [sending(funder, fresh_acc, 3 * FRT_SOL)], poh0),
+        draft(funder, [sending(funder, big_acc, 1_000)], poh0),
+    ]
+
+    let av_from: Vec<u8> = []
+    av_from.push_bytes(mft_encode_appendvec_record(1, RENT, FRT_SOL, 0, SYSVAR, false, rent_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(2, SCHEDULE, FRT_SOL, 0, SYSVAR, false, sched_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(3, CLOCK, FRT_SOL, 0, SYSVAR, false, clock_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(4, BLOCKHASHES, FRT_SOL, 0, SYSVAR, false, hashes_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(5, SLOT_HASHES, FRT_SOL, 0, SYSVAR, false, slot_hashes_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(6, SLOT_HISTORY, 913_326_000, 0, SYSVAR, false, sh_bytes))
+    av_from.push_bytes(mft_encode_appendvec_record(7, leader, 5 * FRT_SOL, 0, SYSTEM, false, b""))
+    av_from.push_bytes(mft_encode_appendvec_record(8, funder, 50 * FRT_SOL, 0, SYSTEM, false, b""))
+    av_from.push_bytes(mft_encode_appendvec_record(9, sink, 10 * FRT_SOL, 0, SYSTEM, false, b""))
+    av_from.push_bytes(mft_encode_appendvec_record(10, big_acc, 20 * FRT_SOL, 0, frt_key(9, 200), false, big_data))
+
+    let votes_from: Vec<MftVoteSpec> = [
+        MftVoteSpec {
+            vote_pubkey: vote_pk,
+            node_pubkey: leader,
+            stake: 80_000_000_000,
+            data: mft_make_vote_v4(leader, vote_pk, leader, 500, 10_000, .None, 256),
+        },
+    ]
+    let mf_from = mft_encode_agave452_manifest(
+        from_slot,
+        from_slot - 1,
+        1130,
+        from_bh,
+        parent_bh,
+        poh0,
+        [],
+        move votes_from,
+        .Some(LtHash { limbs: anchor_lt.limbs }),
+    )
+    let from_tar: Vec<u8> = []
+    mft_tar_append(mut from_tar, "version", '0', b"1.2.0")
+    mft_tar_append(mut from_tar, "snapshots/$from_slot/$from_slot", '0', mf_from)
+    mft_tar_append(mut from_tar, "accounts/$from_slot.1", '0', av_from)
+    mft_tar_finish(mut from_tar)
+
+    let .Ok(arc_seq) = read_snapshot_tar_bytes(from_tar) else { assert false; return }
+    let .Ok(arc_par) = read_snapshot_tar_bytes(from_tar) else { assert false; return }
+
+    let blk = frt_make_case_block(s1, from_slot, init_ns + 1_000_000_000, leader, [0u8; 32], poh1, move txs)
+
+    let bank_seq = fr_seed_bank(from_slot, arc_seq, [])
+    let rstate_seq = fr_init_replay_state(arc_seq, bank_seq)
+    let bank_par = fr_seed_bank(from_slot, arc_par, [])
+    let rstate_par = fr_init_replay_state(arc_par, bank_par)
+    let sip = fr_sip_key()
+
+    provide { std.sys.Threads.Live } {
+        let pool_seq = StrictWorkerPool.start_inline()
+        defer { pool_seq.shutdown() }
+        let pool_par = StrictWorkerPool.start(16u64)
+        defer { pool_par.shutdown() }
+
+        let .Ok(res_seq) = fr_replay_one_block(
+            mut bank_seq,
+            mut rstate_seq,
+            mut pool_seq,
+            blk,
+            arc_seq.manifest.header.hard_forks,
+            false,
+            sip,
+            false,
+        ) else { assert false; return }
+
+        let .Ok(res_par) = fr_replay_one_block(
+            mut bank_par,
+            mut rstate_par,
+            mut pool_par,
+            blk,
+            arc_par.manifest.header.hard_forks,
+            false,
+            sip,
+            true,
+        ) else { assert false; return }
+
+        assert std.bytes.eq(res_seq.ours, res_par.ours)
+        assert bank_seq.store.lthash == bank_par.store.lthash
+        let recomputed = bank_par.store.recompute_lthash()
+        assert bank_par.store.lthash == recomputed
+        assert bank_par.store.balance(fresh_acc) == 3 * FRT_SOL
+        assert bank_par.store.balance(sink) == 10 * FRT_SOL + (2 * FRT_SOL - 5_000)
+        assert bank_par.store.balance(big_acc) == 20 * FRT_SOL + 1_000
+        assert bank_seq.store.balance(funder) == bank_par.store.balance(funder)
+        assert bank_seq.store.balance(leader) == bank_par.store.balance(leader)
+    }
+}
+
+// A case holds only the accounts that its blocks name, so none has this one. Beside the live chain the store gets it, and a
+// slot read from the wrong place is far in the future: every reward certificate is then refused, and no vote is counted.
+test "fr_detect_migration_slot reads the slot where mainnet has it" {
+    let store = Store.new(fr_sip_key())
+    assert fr_detect_migration_slot(store) == 0u64
+    // The first 16 of the 327 bytes of the account on mainnet.
+    let data: Vec<u8> = Vec.filled<u8>(327u64, 0u8)
+    data.put_u64_le(0, 0x0000_0000_1b65_bf87u64)
+    data.put_u64_le(8, 0x9838_9f9a_5e70_df38u64)
+    store.put(GENESIS_CERTIFICATE_ACCOUNT, Account { owner: SYSTEM, lamports: 3_166_800, data: move data, executable: false })
+    assert fr_detect_migration_slot(store) == 459_652_999u64
+}

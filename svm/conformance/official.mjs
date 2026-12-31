@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * Runs Firedancer's official test vectors for system calls and for the loader on Blood Client's virtual machine.
+ * Runs Firedancer's official test vectors (`elf_loader`, `syscall`, `instr`, `txn`, `block`) on Blood Client's virtual machine.
  *
- *   node svm/conformance/official.mjs                       all 9,531 of them
- *   node svm/conformance/official.mjs syscall/sha256 ...    only these folders
+ *   node svm/conformance/official.mjs                       all 5 harnesses
+ *   node svm/conformance/official.mjs syscall/sha256 ...    exact folder or harness prefix (`syscall`, `instr`, `instr/vote`, `txn`, `block`)
  *
  * The vectors are those of github.com/firedancer-io/test-vectors at one commit. They are fetched from there, into
- * $TEST_VECTORS or ~/.cache/blood-svm/test-vectors (700 MB), and stay there for the next time.
+ * $TEST_VECTORS or ~/.cache/blood-svm/test-vectors, and stay there for the next time.
  *
  * Then the virtual machine is built out of `svm/*.blood` as it is and gets the input of every vector. What comes out is
  * compared with all that the vector expects (`compareCase` in runner.mjs). A line for each folder says how many agree, and
@@ -20,18 +20,18 @@
 import { execFileSync, fork } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { availableParallelism, homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { decodeFixture } from "./proto.mjs";
 import { compareCase, ensureBloodBinary, executeCasesBatch } from "./runner.mjs";
 
 const REPOSITORY = "https://github.com/firedancer-io/test-vectors";
 const COMMIT = "6255a657ab11f9ccdebd12888b14583be3621605";
-const HARNESSES = ["elf_loader", "syscall"];
+const HARNESSES = ["elf_loader", "syscall", "instr", "txn", "block"];
 
 const FOLDER = process.env.TEST_VECTORS || join(homedir(), ".cache/blood-svm/test-vectors");
 const JOBS = Number(process.env.JOBS) || Math.min(8, Math.max(1, availableParallelism() >> 1));
-/** So many vectors go to a process at once. */
+/** Maximum vectors sent to a worker process in one piece. */
 const PIECE = 200;
 
 const git = (folder, ...args) =>
@@ -43,6 +43,7 @@ const git = (folder, ...args) =>
 
 /** Makes sure that the folder holds the vectors of the commit and nothing else. */
 function fetchVectors() {
+  const wantedPaths = HARNESSES.map((name) => `stable/${name}`);
   if (!existsSync(FOLDER)) {
     console.log(`Fetching ${REPOSITORY} at ${COMMIT}`);
     const part = `${FOLDER}.part`;
@@ -50,7 +51,7 @@ function fetchVectors() {
     mkdirSync(part, { recursive: true });
     git(part, "init", "-q");
     git(part, "remote", "add", "origin", REPOSITORY);
-    git(part, "sparse-checkout", "set", ...HARNESSES.map((name) => `stable/${name}`));
+    git(part, "sparse-checkout", "set", ...wantedPaths);
     git(part, "fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", COMMIT);
     git(part, "-c", "advice.detachedHead=false", "checkout", "-q", "FETCH_HEAD");
     renameSync(part, FOLDER);
@@ -58,19 +59,38 @@ function fetchVectors() {
   if (!existsSync(join(FOLDER, ".git")) || git(FOLDER, "rev-parse", "HEAD") !== COMMIT || git(FOLDER, "status", "--porcelain")) {
     throw new Error(`${FOLDER} is not ${REPOSITORY} at ${COMMIT} without a change. Remove it, or name another in TEST_VECTORS.`);
   }
+  const checkedOut = new Set(git(FOLDER, "sparse-checkout", "list").split("\n").filter(Boolean));
+  const missing = wantedPaths.filter((p) => !checkedOut.has(p));
+  if (missing.length > 0) {
+    console.log(`Extending sparse-checkout with ${missing.join(", ")}`);
+    git(FOLDER, "sparse-checkout", "add", ...missing);
+    if (git(FOLDER, "rev-parse", "HEAD") !== COMMIT || git(FOLDER, "status", "--porcelain")) {
+      throw new Error(`${FOLDER} is not ${REPOSITORY} at ${COMMIT} without a change after sparse-checkout update.`);
+    }
+  }
+}
+
+/** Whether `folder` matches an exact folder name or harness prefix filter (e.g. `instr` matches `instr/*`). */
+function matchesFilter(folder, filter) {
+  const clean = filter.replace(/\/+$/, "");
+  return folder === clean || folder.startsWith(`${clean}/`);
 }
 
 /** Every vector of the commit, also one that is missing on the disk: `[folder, path]`. */
 function listVectors(wanted) {
-  const paths = git(FOLDER, "ls-tree", "-r", "--name-only", "HEAD", ...HARNESSES.map((name) => `stable/${name}/`)).split("\n");
+  const paths = git(FOLDER, "ls-tree", "-r", "--name-only", "HEAD", ...HARNESSES.map((name) => `stable/${name}/`))
+    .split("\n")
+    .filter(Boolean);
   const all = paths.map((path) => {
-    const [, harness, , inner] = path.split("/");
-    return [harness === "syscall" ? `syscall/${inner}` : harness, path];
+    const parts = path.split("/");
+    const harness = parts[1];
+    const folder = (harness === "syscall" || harness === "instr") && parts.length >= 5 ? `${harness}/${parts[3]}` : harness;
+    return [folder, path];
   });
   for (const name of wanted) {
-    if (!all.some(([folder]) => folder === name)) throw new Error(`There is no folder ${name}.`);
+    if (!all.some(([folder]) => matchesFilter(folder, name))) throw new Error(`There is no folder ${name}.`);
   }
-  return wanted.length ? all.filter(([folder]) => wanted.includes(folder)) : all;
+  return wanted.length ? all.filter(([folder]) => wanted.some((name) => matchesFilter(folder, name))) : all;
 }
 
 /** Runs vectors together, and if that stops the virtual machine, in smaller and smaller parts, until it is clear which one did. */
@@ -105,8 +125,9 @@ function check(paths) {
 
 /** Shares the vectors out among the processes: path -> differences. */
 function checkAll(paths) {
+  const pieceSize = Math.min(PIECE, Math.max(10, Math.ceil(paths.length / (JOBS * 4))));
   const pieces = [];
-  for (let from = 0; from < paths.length; from += PIECE) pieces.push(paths.slice(from, from + PIECE));
+  for (let from = 0; from < paths.length; from += pieceSize) pieces.push(paths.slice(from, from + pieceSize));
   const answers = new Map();
   const work = () =>
     new Promise((resolve, reject) => {

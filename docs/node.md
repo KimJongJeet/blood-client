@@ -568,7 +568,7 @@ The 293 tests run with `npm test`:
 
 - **The stakes behind the list of leaders.** The leader's signature proves who made a block, and the list says that it was this node's turn. The list follows from the stakes, and those we take from the snapshots of the validators. To work them out ourselves, every transaction would have to run here. Without the list, the node relies on three helpers that show the same first set.
 - **Who the voters are.** The footer of a block brings the votes for an older one, and the node checks their signatures and adds up the stake behind them ([`finality.blood`](../node/finality.blood)). The keys and the stakes of the validators come from the snapshots, like the stakes behind the list of leaders.
-- **The bank hash** in the footer, the state of all accounts after the block. That takes replay: running every transaction of every block.
+- **The bank hash** in the footer, the state of all accounts after the block. That takes replay: running every transaction of every block. [A program of its own](../svm/README.md#every-block-in-full) does that beside the node.
 - **What a transaction did.** The node knows no balances and no prices, and not whether a transaction went through. For one that somebody waits for it takes the engine's word. The keys that a transaction names through a lookup table stay hidden, too.
 
 ## Measured

@@ -1,19 +1,22 @@
 /**
  * Zero-dependency Protobuf v3 wire encoder/decoder and XXH64 (seed 0) helper
  * for Firedancer `protosol` conformance schemas:
- *   - `sol_compat_elf_loader_v1`       (ELFLoaderFixture / ELFLoaderCtx / ELFLoaderEffects)
- *   - `sol_compat_vm_validate_v1`      (ValidateVmFixture / FullVmContext / ValidateVmEffects)
- *   - `sol_compat_vm_interp_v1`        (SyscallFixture / SyscallContext / SyscallEffects)
- *   - `sol_compat_syscall_v1`          (SyscallFixture / SyscallContext / SyscallEffects)
- *   - `sol_compat_vm_syscall_execute_v1` (official firedancer-io/test-vectors syscall entrypoint)
- *   - `sol_compat_instr_execute_v1`    (InstrFixture / InstrContext / InstrEffects)
+ *   - `sol_compat_elf_loader_v1`          (ELFLoaderFixture / ELFLoaderCtx / ELFLoaderEffects)
+ *   - `sol_compat_vm_validate_v1`         (ValidateVmFixture / FullVmContext / ValidateVmEffects)
+ *   - `sol_compat_vm_interp_v1`           (SyscallFixture / SyscallContext / SyscallEffects)
+ *   - `sol_compat_syscall_v1`             (SyscallFixture / SyscallContext / SyscallEffects)
+ *   - `sol_compat_vm_syscall_execute_v1`  (official firedancer-io/test-vectors syscall entrypoint)
+ *   - `sol_compat_instr_execute_v1`       (InstrFixture / InstrContext / InstrEffects)
+ *   - `sol_compat_txn_execute_v1`         (TxnFixture / TxnContext / TxnResult)
+ *   - `sol_compat_block_execute_v1`       (BlockFixture / BlockContext / BlockEffects)
  *
  * Field numbers match `https://github.com/firedancer-io/protosol/tree/main/proto`
- * (`metadata.proto`, `context.proto`, `elf.proto`, `vm.proto`, `instr.proto`).
+ * (`metadata.proto`, `context.proto`, `elf.proto`, `vm.proto`, `instr.proto`, `txn.proto`, `block.proto`).
  */
 
 const MASK64 = 0xffffffffffffffffn;
 const MASK32 = 0xffffffffn;
+const FLOAT64_SCRATCH = Buffer.allocUnsafe(8);
 
 // ---------------------------------------------------------------------------
 // Entrypoint & enum constants
@@ -26,6 +29,8 @@ export const Entrypoint = Object.freeze({
   SYSCALL: "sol_compat_syscall_v1",
   VM_SYSCALL_EXECUTE: "sol_compat_vm_syscall_execute_v1",
   INSTR_EXECUTE: "sol_compat_instr_execute_v1",
+  TXN_EXECUTE: "sol_compat_txn_execute_v1",
+  BLOCK_EXECUTE: "sol_compat_block_execute_v1",
 });
 
 export const ErrKind = Object.freeze({
@@ -33,6 +38,18 @@ export const ErrKind = Object.freeze({
   EBPF: 1,
   SYSCALL: 2,
   INSTRUCTION: 3,
+});
+
+export const TransactionVersion = Object.freeze({
+  V0: 0,
+  LEGACY: 1,
+  V1: 2,
+});
+
+export const VoteAccountVersion = Object.freeze({
+  V1_14_11: 0,
+  V3: 1,
+  V4: 2,
 });
 
 // ---------------------------------------------------------------------------
@@ -226,6 +243,17 @@ export class ProtoWriter {
     return this;
   }
 
+  double(field, value, emitZero = false) {
+    if (value == null) return this;
+    const n = Number(value);
+    if (n === 0 && !Object.is(n, -0) && !emitZero) return this;
+    this._tag(field, 1);
+    const tmp = Buffer.allocUnsafe(8);
+    tmp.writeDoubleLE(n, 0);
+    this.chunks.push(tmp);
+    return this;
+  }
+
   packedFixed64(field, values) {
     if (!values || values.length === 0) return this;
     const body = Buffer.allocUnsafe(values.length * 8);
@@ -235,6 +263,19 @@ export class ProtoWriter {
     this._tag(field, 2);
     this._varintRaw(BigInt(body.length));
     this.chunks.push(body);
+    return this;
+  }
+
+  packedUint32(field, values) {
+    if (!values || values.length === 0) return this;
+    const body = new ProtoWriter();
+    for (const v of values) {
+      body._varintRaw(BigInt(Number(v) >>> 0));
+    }
+    const buf = body.finish();
+    this._tag(field, 2);
+    this._varintRaw(BigInt(buf.length));
+    this.chunks.push(buf);
     return this;
   }
 
@@ -345,6 +386,20 @@ function unpackFixed64(buf) {
   return out;
 }
 
+function unpackUint32(buf) {
+  const rd = new ProtoReader(buf);
+  const out = [];
+  while (rd.pos < rd.len) {
+    out.push(Number(rd.varint() & MASK32));
+  }
+  return out;
+}
+
+function bitsToDouble(u64) {
+  FLOAT64_SCRATCH.writeBigUInt64LE(u64, 0);
+  return FLOAT64_SCRATCH.readDoubleLE(0);
+}
+
 // ---------------------------------------------------------------------------
 // metadata.proto / context.proto codecs
 // ---------------------------------------------------------------------------
@@ -384,7 +439,7 @@ export function encodeAcctState(acct = {}) {
     .bool(4, acct.executable ?? false)
     .bytes(6, acct.owner);
   if (acct.data_hash !== undefined && acct.data_hash !== null) {
-    w.fixed64(8, acct.data_hash);
+    w.fixed64(8, acct.data_hash, true);
   } else if (acct.data !== undefined && acct.data !== null) {
     w.bytes(9, acct.data);
   }
@@ -407,6 +462,53 @@ export function decodeAcctState(buf) {
     else if (field === 6 && wireType === 2) out.owner = Buffer.from(value);
     else if (field === 8 && wireType === 1) out.data_hash = value;
     else if (field === 9 && wireType === 2) out.data = Buffer.from(value);
+  }
+  return out;
+}
+
+export function encodeFeeRateGovernor(gov = {}) {
+  return new ProtoWriter()
+    .uint64(1, gov.target_lamports_per_signature ?? 0n)
+    .uint64(2, gov.target_signatures_per_slot ?? 0n)
+    .uint64(3, gov.min_lamports_per_signature ?? 0n)
+    .uint64(4, gov.max_lamports_per_signature ?? 0n)
+    .uint32(5, gov.burn_percent ?? 0)
+    .finish();
+}
+
+export function decodeFeeRateGovernor(buf) {
+  const out = {
+    target_lamports_per_signature: 0n,
+    target_signatures_per_slot: 0n,
+    min_lamports_per_signature: 0n,
+    max_lamports_per_signature: 0n,
+    burn_percent: 0,
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 1 && wireType === 0) out.target_lamports_per_signature = value;
+    else if (field === 2 && wireType === 0) out.target_signatures_per_slot = value;
+    else if (field === 3 && wireType === 0) out.min_lamports_per_signature = value;
+    else if (field === 4 && wireType === 0) out.max_lamports_per_signature = value;
+    else if (field === 5 && wireType === 0) out.burn_percent = Number(value & MASK32);
+  }
+  return out;
+}
+
+export function encodeBlockhashQueueEntry(entry = {}) {
+  return new ProtoWriter()
+    .bytes(1, entry.blockhash)
+    .uint64(2, entry.lamports_per_signature ?? 0n)
+    .finish();
+}
+
+export function decodeBlockhashQueueEntry(buf) {
+  const out = {
+    blockhash: Buffer.alloc(0),
+    lamports_per_signature: 0n,
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 1 && wireType === 2) out.blockhash = Buffer.from(value);
+    else if (field === 2 && wireType === 0) out.lamports_per_signature = value;
   }
   return out;
 }
@@ -562,8 +664,10 @@ export function decodeInstrEffects(buf) {
     cu_avail: 0n,
     return_data_hash: 0n,
     depleted_units: 0n,
+    _present: new Set(),
   };
   for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    out._present.add(field);
     if (field === 1 && wireType === 0) out.result = asInt32(value);
     else if (field === 2 && wireType === 0) out.custom_err = Number(value & MASK32);
     else if (field === 3 && wireType === 2) out.modified_accounts.push(decodeAcctState(value));
@@ -879,6 +983,637 @@ export function decodeSyscallFixture(buf) {
 }
 
 // ---------------------------------------------------------------------------
+// txn.proto (`sol_compat_txn_execute_v1`)
+// ---------------------------------------------------------------------------
+
+export function encodeMessageHeader(hdr = {}) {
+  return new ProtoWriter()
+    .uint32(1, hdr.num_required_signatures ?? 0)
+    .uint32(2, hdr.num_readonly_signed_accounts ?? 0)
+    .uint32(3, hdr.num_readonly_unsigned_accounts ?? 0)
+    .finish();
+}
+
+export function decodeMessageHeader(buf) {
+  const out = {
+    num_required_signatures: 0,
+    num_readonly_signed_accounts: 0,
+    num_readonly_unsigned_accounts: 0,
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 1 && wireType === 0) out.num_required_signatures = Number(value & MASK32);
+    else if (field === 2 && wireType === 0) out.num_readonly_signed_accounts = Number(value & MASK32);
+    else if (field === 3 && wireType === 0) out.num_readonly_unsigned_accounts = Number(value & MASK32);
+  }
+  return out;
+}
+
+export function encodeCompiledInstruction(ix = {}) {
+  return new ProtoWriter()
+    .uint32(1, ix.program_id_index ?? 0)
+    .packedUint32(2, ix.accounts ?? [])
+    .bytes(3, ix.data)
+    .finish();
+}
+
+export function decodeCompiledInstruction(buf) {
+  const out = {
+    program_id_index: 0,
+    accounts: [],
+    data: Buffer.alloc(0),
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 1 && wireType === 0) out.program_id_index = Number(value & MASK32);
+    else if (field === 2 && wireType === 2) {
+      for (const a of unpackUint32(value)) out.accounts.push(a);
+    } else if (field === 2 && wireType === 0) {
+      out.accounts.push(Number(value & MASK32));
+    } else if (field === 3 && wireType === 2) {
+      out.data = Buffer.from(value);
+    }
+  }
+  return out;
+}
+
+export function encodeMessageAddressTableLookup(alt = {}) {
+  return new ProtoWriter()
+    .bytes(1, alt.account_key)
+    .packedUint32(2, alt.writable_indexes ?? [])
+    .packedUint32(3, alt.readonly_indexes ?? [])
+    .finish();
+}
+
+export function decodeMessageAddressTableLookup(buf) {
+  const out = {
+    account_key: Buffer.alloc(0),
+    writable_indexes: [],
+    readonly_indexes: [],
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 1 && wireType === 2) out.account_key = Buffer.from(value);
+    else if (field === 2 && wireType === 2) {
+      for (const idx of unpackUint32(value)) out.writable_indexes.push(idx);
+    } else if (field === 2 && wireType === 0) {
+      out.writable_indexes.push(Number(value & MASK32));
+    } else if (field === 3 && wireType === 2) {
+      for (const idx of unpackUint32(value)) out.readonly_indexes.push(idx);
+    } else if (field === 3 && wireType === 0) {
+      out.readonly_indexes.push(Number(value & MASK32));
+    }
+  }
+  return out;
+}
+
+export function encodeTransactionConfig(cfg = {}) {
+  const w = new ProtoWriter();
+  if (cfg.priority_fee !== undefined && cfg.priority_fee !== null) {
+    w.uint64(1, cfg.priority_fee, true);
+  }
+  if (cfg.compute_unit_limit !== undefined && cfg.compute_unit_limit !== null) {
+    w.uint32(2, cfg.compute_unit_limit, true);
+  }
+  if (cfg.loaded_accounts_data_size_limit !== undefined && cfg.loaded_accounts_data_size_limit !== null) {
+    w.uint32(3, cfg.loaded_accounts_data_size_limit, true);
+  }
+  if (cfg.heap_size !== undefined && cfg.heap_size !== null) {
+    w.uint32(4, cfg.heap_size, true);
+  }
+  return w.finish();
+}
+
+export function decodeTransactionConfig(buf) {
+  const out = {
+    priority_fee: undefined,
+    compute_unit_limit: undefined,
+    loaded_accounts_data_size_limit: undefined,
+    heap_size: undefined,
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 1 && wireType === 0) out.priority_fee = value;
+    else if (field === 2 && wireType === 0) out.compute_unit_limit = Number(value & MASK32);
+    else if (field === 3 && wireType === 0) out.loaded_accounts_data_size_limit = Number(value & MASK32);
+    else if (field === 4 && wireType === 0) out.heap_size = Number(value & MASK32);
+  }
+  return out;
+}
+
+export function encodeTransactionMessage(msg = {}) {
+  const w = new ProtoWriter();
+  if (msg.header) w.message(2, encodeMessageHeader(msg.header), true);
+  for (const k of msg.account_keys ?? []) w.bytes(3, k, true);
+  w.bytes(5, msg.recent_blockhash);
+  for (const ix of msg.instructions ?? []) w.message(6, encodeCompiledInstruction(ix), true);
+  for (const alt of msg.address_table_lookups ?? []) w.message(7, encodeMessageAddressTableLookup(alt), true);
+  w.uint32(8, msg.version ?? TransactionVersion.V0);
+  if (msg.v1_config) w.message(9, encodeTransactionConfig(msg.v1_config), true);
+  return w.finish();
+}
+
+export function decodeTransactionMessage(buf) {
+  const out = {
+    header: null,
+    account_keys: [],
+    recent_blockhash: Buffer.alloc(0),
+    instructions: [],
+    address_table_lookups: [],
+    version: TransactionVersion.V0,
+    v1_config: null,
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 2 && wireType === 2) out.header = decodeMessageHeader(value);
+    else if (field === 3 && wireType === 2) out.account_keys.push(Buffer.from(value));
+    else if (field === 5 && wireType === 2) out.recent_blockhash = Buffer.from(value);
+    else if (field === 6 && wireType === 2) out.instructions.push(decodeCompiledInstruction(value));
+    else if (field === 7 && wireType === 2) out.address_table_lookups.push(decodeMessageAddressTableLookup(value));
+    else if (field === 8 && wireType === 0) out.version = Number(value & MASK32);
+    else if (field === 9 && wireType === 2) out.v1_config = decodeTransactionConfig(value);
+  }
+  return out;
+}
+
+export function encodeSanitizedTransaction(tx = {}) {
+  const w = new ProtoWriter();
+  if (tx.message) w.message(1, encodeTransactionMessage(tx.message), true);
+  w.bytes(2, tx.message_hash);
+  for (const sig of tx.signatures ?? []) w.bytes(4, sig, true);
+  return w.finish();
+}
+
+export function decodeSanitizedTransaction(buf) {
+  const out = {
+    message: decodeTransactionMessage(Buffer.alloc(0)),
+    message_hash: Buffer.alloc(0),
+    signatures: [],
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 1 && wireType === 2) out.message = decodeTransactionMessage(value);
+    else if (field === 2 && wireType === 2) out.message_hash = Buffer.from(value);
+    else if (field === 4 && wireType === 2) out.signatures.push(Buffer.from(value));
+  }
+  return out;
+}
+
+export function encodeTxnBank(bank = {}) {
+  const w = new ProtoWriter();
+  for (const entry of bank.blockhash_queue ?? []) w.message(1, encodeBlockhashQueueEntry(entry), true);
+  w.uint32(2, bank.rbh_lamports_per_signature ?? 0);
+  if (bank.fee_rate_governor) w.message(3, encodeFeeRateGovernor(bank.fee_rate_governor), true);
+  w.uint64(4, bank.total_epoch_stake ?? 0n);
+  if (bank.features?.features?.length) w.message(7, encodeFeatureSet(bank.features));
+  return w.finish();
+}
+
+export function decodeTxnBank(buf) {
+  const out = {
+    blockhash_queue: [],
+    rbh_lamports_per_signature: 0,
+    fee_rate_governor: decodeFeeRateGovernor(Buffer.alloc(0)),
+    total_epoch_stake: 0n,
+    features: { features: [] },
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 1 && wireType === 2) out.blockhash_queue.push(decodeBlockhashQueueEntry(value));
+    else if (field === 2 && wireType === 0) out.rbh_lamports_per_signature = Number(value & MASK32);
+    else if (field === 3 && wireType === 2) out.fee_rate_governor = decodeFeeRateGovernor(value);
+    else if (field === 4 && wireType === 0) out.total_epoch_stake = value;
+    else if (field === 7 && wireType === 2) out.features = decodeFeatureSet(value);
+  }
+  return out;
+}
+
+export function encodeTxnContext(ctx = {}) {
+  const w = new ProtoWriter();
+  if (ctx.tx) w.message(1, encodeSanitizedTransaction(ctx.tx), true);
+  for (const a of ctx.account_shared_data ?? []) w.message(2, encodeAcctState(a), true);
+  if (ctx.bank) w.message(6, encodeTxnBank(ctx.bank), true);
+  return w.finish();
+}
+
+export function decodeTxnContext(buf) {
+  const out = {
+    tx: decodeSanitizedTransaction(Buffer.alloc(0)),
+    account_shared_data: [],
+    bank: decodeTxnBank(Buffer.alloc(0)),
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 1 && wireType === 2) out.tx = decodeSanitizedTransaction(value);
+    else if (field === 2 && wireType === 2) out.account_shared_data.push(decodeAcctState(value));
+    else if (field === 6 && wireType === 2) out.bank = decodeTxnBank(value);
+  }
+  return out;
+}
+
+export function encodeFeeDetails(fd = {}) {
+  return new ProtoWriter()
+    .uint64(1, fd.transaction_fee ?? 0n)
+    .uint64(2, fd.prioritization_fee ?? 0n)
+    .finish();
+}
+
+export function decodeFeeDetails(buf) {
+  const out = {
+    transaction_fee: 0n,
+    prioritization_fee: 0n,
+    _present: new Set(),
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    out._present.add(field);
+    if (field === 1 && wireType === 0) out.transaction_fee = value;
+    else if (field === 2 && wireType === 0) out.prioritization_fee = value;
+  }
+  return out;
+}
+
+export function encodeTxnResult(res = {}) {
+  const w = new ProtoWriter()
+    .bool(1, res.executed ?? false)
+    .uint32(6, res.txn_error ?? 0)
+    .uint32(7, res.instruction_error ?? 0)
+    .uint32(8, res.instruction_error_index ?? 0)
+    .uint32(9, res.custom_error ?? 0)
+    .uint64(11, res.executed_units ?? 0n);
+  if (res.fee_details) w.message(12, encodeFeeDetails(res.fee_details), true);
+  w.uint64(13, res.loaded_accounts_data_size ?? 0n);
+  for (const a of res.modified_accounts ?? []) w.message(14, encodeAcctState(a), true);
+  for (const a of res.rollback_accounts ?? []) w.message(15, encodeAcctState(a), true);
+  w.fixed64(16, res.return_data_hash ?? 0n)
+    .uint64(17, res.depleted_units ?? 0n);
+  return w.finish();
+}
+
+export function decodeTxnResult(buf) {
+  const out = {
+    executed: false,
+    txn_error: 0,
+    instruction_error: 0,
+    instruction_error_index: 0,
+    custom_error: 0,
+    return_data_hash: 0n,
+    executed_units: 0n,
+    depleted_units: 0n,
+    fee_details: null,
+    loaded_accounts_data_size: 0n,
+    modified_accounts: [],
+    rollback_accounts: [],
+    _present: new Set(),
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    out._present.add(field);
+    if (field === 1 && wireType === 0) out.executed = value !== 0n;
+    else if (field === 6 && wireType === 0) out.txn_error = Number(value & MASK32);
+    else if (field === 7 && wireType === 0) out.instruction_error = Number(value & MASK32);
+    else if (field === 8 && wireType === 0) out.instruction_error_index = Number(value & MASK32);
+    else if (field === 9 && wireType === 0) out.custom_error = Number(value & MASK32);
+    else if (field === 11 && wireType === 0) out.executed_units = value;
+    else if (field === 12 && wireType === 2) out.fee_details = decodeFeeDetails(value);
+    else if (field === 13 && wireType === 0) out.loaded_accounts_data_size = value;
+    else if (field === 14 && wireType === 2) out.modified_accounts.push(decodeAcctState(value));
+    else if (field === 15 && wireType === 2) out.rollback_accounts.push(decodeAcctState(value));
+    else if (field === 16 && wireType === 1) out.return_data_hash = value;
+    else if (field === 17 && wireType === 0) out.depleted_units = value;
+  }
+  return out;
+}
+
+export function encodeTxnFixture(fix) {
+  const w = new ProtoWriter();
+  if (fix.metadata) w.message(1, encodeFixtureMetadata(fix.metadata), true);
+  if (fix.input) w.message(2, encodeTxnContext(fix.input), true);
+  if (fix.output) w.message(3, encodeTxnResult(fix.output), true);
+  return w.finish();
+}
+
+export function decodeTxnFixture(buf) {
+  const out = {
+    metadata: { fn_entrypoint: Entrypoint.TXN_EXECUTE },
+    input: decodeTxnContext(Buffer.alloc(0)),
+    output: decodeTxnResult(Buffer.alloc(0)),
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 1 && wireType === 2) out.metadata = decodeFixtureMetadata(value);
+    else if (field === 2 && wireType === 2) out.input = decodeTxnContext(value);
+    else if (field === 3 && wireType === 2) out.output = decodeTxnResult(value);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// block.proto (`sol_compat_block_execute_v1`)
+// ---------------------------------------------------------------------------
+
+export function encodeCostTracker(ct = {}) {
+  return new ProtoWriter().uint64(1, ct.block_cost ?? 0n).finish();
+}
+
+export function decodeCostTracker(buf) {
+  const out = { block_cost: 0n, _present: new Set() };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    out._present.add(field);
+    if (field === 1 && wireType === 0) out.block_cost = value;
+  }
+  return out;
+}
+
+export function encodeInflation(inf = {}) {
+  return new ProtoWriter()
+    .double(1, inf.initial ?? 0)
+    .double(2, inf.terminal ?? 0)
+    .double(3, inf.taper ?? 0)
+    .double(4, inf.foundation ?? 0)
+    .double(5, inf.foundation_term ?? 0)
+    .finish();
+}
+
+export function decodeInflation(buf) {
+  const out = {
+    initial: 0,
+    terminal: 0,
+    taper: 0,
+    foundation: 0,
+    foundation_term: 0,
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 1 && wireType === 1) out.initial = bitsToDouble(value);
+    else if (field === 2 && wireType === 1) out.terminal = bitsToDouble(value);
+    else if (field === 3 && wireType === 1) out.taper = bitsToDouble(value);
+    else if (field === 4 && wireType === 1) out.foundation = bitsToDouble(value);
+    else if (field === 5 && wireType === 1) out.foundation_term = bitsToDouble(value);
+  }
+  return out;
+}
+
+export function encodeEpochCredit(ec = {}) {
+  return new ProtoWriter()
+    .uint64(1, ec.epoch ?? 0n)
+    .uint64(2, ec.credits ?? 0n)
+    .uint64(3, ec.prev_credits ?? 0n)
+    .finish();
+}
+
+export function decodeEpochCredit(buf) {
+  const out = { epoch: 0n, credits: 0n, prev_credits: 0n };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 1 && wireType === 0) out.epoch = value;
+    else if (field === 2 && wireType === 0) out.credits = value;
+    else if (field === 3 && wireType === 0) out.prev_credits = value;
+  }
+  return out;
+}
+
+export function encodePrevVoteAccount(va = {}) {
+  const w = new ProtoWriter()
+    .bytes(1, va.address)
+    .bytes(2, va.node_pubkey)
+    .uint64(3, va.stake ?? 0n)
+    .uint32(4, va.commission_bps ?? 0);
+  for (const ec of va.epoch_credits ?? []) w.message(5, encodeEpochCredit(ec), true);
+  w.uint32(6, va.version ?? VoteAccountVersion.V1_14_11)
+    .bytes(7, va.inflation_rewards_collector)
+    .bytes(8, va.block_revenue_collector)
+    .uint32(9, va.block_revenue_commission_bps ?? 0)
+    .uint64(10, va.pending_delegator_rewards ?? 0n);
+  return w.finish();
+}
+
+export function decodePrevVoteAccount(buf) {
+  const out = {
+    address: Buffer.alloc(0),
+    node_pubkey: Buffer.alloc(0),
+    stake: 0n,
+    commission_bps: 0,
+    epoch_credits: [],
+    version: VoteAccountVersion.V1_14_11,
+    inflation_rewards_collector: Buffer.alloc(0),
+    block_revenue_collector: Buffer.alloc(0),
+    block_revenue_commission_bps: 0,
+    pending_delegator_rewards: 0n,
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 1 && wireType === 2) out.address = Buffer.from(value);
+    else if (field === 2 && wireType === 2) out.node_pubkey = Buffer.from(value);
+    else if (field === 3 && wireType === 0) out.stake = value;
+    else if (field === 4 && wireType === 0) out.commission_bps = Number(value & MASK32);
+    else if (field === 5 && wireType === 2) out.epoch_credits.push(decodeEpochCredit(value));
+    else if (field === 6 && wireType === 0) out.version = Number(value & MASK32);
+    else if (field === 7 && wireType === 2) out.inflation_rewards_collector = Buffer.from(value);
+    else if (field === 8 && wireType === 2) out.block_revenue_collector = Buffer.from(value);
+    else if (field === 9 && wireType === 0) out.block_revenue_commission_bps = Number(value & MASK32);
+    else if (field === 10 && wireType === 0) out.pending_delegator_rewards = value;
+  }
+  return out;
+}
+
+export function encodeBlockBank(bank = {}) {
+  const w = new ProtoWriter();
+  for (const entry of bank.blockhash_queue ?? []) w.message(1, encodeBlockhashQueueEntry(entry), true);
+  w.uint32(2, bank.rbh_lamports_per_signature ?? 0);
+  if (bank.fee_rate_governor) w.message(3, encodeFeeRateGovernor(bank.fee_rate_governor), true);
+  w.uint64(4, bank.slot ?? 0n)
+    .uint64(5, bank.parent_slot ?? 0n)
+    .uint64(6, bank.capitalization ?? 0n)
+    .bytes(7, bank.ns_per_slot);
+  if (bank.inflation) w.message(8, encodeInflation(bank.inflation), true);
+  w.uint64(9, bank.block_height ?? 0n)
+    .bytes(10, bank.poh)
+    .bytes(11, bank.parent_bank_hash)
+    .bytes(12, bank.parent_lt_hash)
+    .uint64(13, bank.parent_signature_count ?? 0n);
+  if (bank.features?.features?.length) w.message(16, encodeFeatureSet(bank.features));
+  for (const va of bank.vote_accounts_t_1 ?? []) w.message(17, encodePrevVoteAccount(va), true);
+  for (const va of bank.vote_accounts_t_2 ?? []) w.message(18, encodePrevVoteAccount(va), true);
+  return w.finish();
+}
+
+export function decodeBlockBank(buf) {
+  const out = {
+    blockhash_queue: [],
+    rbh_lamports_per_signature: 0,
+    fee_rate_governor: decodeFeeRateGovernor(Buffer.alloc(0)),
+    slot: 0n,
+    parent_slot: 0n,
+    capitalization: 0n,
+    ns_per_slot: Buffer.alloc(0),
+    inflation: decodeInflation(Buffer.alloc(0)),
+    block_height: 0n,
+    poh: Buffer.alloc(0),
+    parent_bank_hash: Buffer.alloc(0),
+    parent_lt_hash: Buffer.alloc(0),
+    parent_signature_count: 0n,
+    features: { features: [] },
+    vote_accounts_t_1: [],
+    vote_accounts_t_2: [],
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 1 && wireType === 2) out.blockhash_queue.push(decodeBlockhashQueueEntry(value));
+    else if (field === 2 && wireType === 0) out.rbh_lamports_per_signature = Number(value & MASK32);
+    else if (field === 3 && wireType === 2) out.fee_rate_governor = decodeFeeRateGovernor(value);
+    else if (field === 4 && wireType === 0) out.slot = value;
+    else if (field === 5 && wireType === 0) out.parent_slot = value;
+    else if (field === 6 && wireType === 0) out.capitalization = value;
+    else if (field === 7 && wireType === 2) out.ns_per_slot = Buffer.from(value);
+    else if (field === 8 && wireType === 2) out.inflation = decodeInflation(value);
+    else if (field === 9 && wireType === 0) out.block_height = value;
+    else if (field === 10 && wireType === 2) out.poh = Buffer.from(value);
+    else if (field === 11 && wireType === 2) out.parent_bank_hash = Buffer.from(value);
+    else if (field === 12 && wireType === 2) out.parent_lt_hash = Buffer.from(value);
+    else if (field === 13 && wireType === 0) out.parent_signature_count = value;
+    else if (field === 16 && wireType === 2) out.features = decodeFeatureSet(value);
+    else if (field === 17 && wireType === 2) out.vote_accounts_t_1.push(decodePrevVoteAccount(value));
+    else if (field === 18 && wireType === 2) out.vote_accounts_t_2.push(decodePrevVoteAccount(value));
+  }
+  return out;
+}
+
+export function encodeBlockContext(ctx = {}) {
+  const w = new ProtoWriter();
+  for (const tx of ctx.txns ?? []) w.message(1, encodeSanitizedTransaction(tx), true);
+  for (const a of ctx.acct_states ?? []) w.message(2, encodeAcctState(a), true);
+  if (ctx.bank) w.message(6, encodeBlockBank(ctx.bank), true);
+  return w.finish();
+}
+
+export function decodeBlockContext(buf) {
+  const out = {
+    txns: [],
+    acct_states: [],
+    bank: decodeBlockBank(Buffer.alloc(0)),
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 1 && wireType === 2) out.txns.push(decodeSanitizedTransaction(value));
+    else if (field === 2 && wireType === 2) out.acct_states.push(decodeAcctState(value));
+    else if (field === 6 && wireType === 2) out.bank = decodeBlockBank(value);
+  }
+  return out;
+}
+
+export function encodeLeaderScheduleEffects(ls = {}) {
+  return new ProtoWriter()
+    .uint64(1, ls.leaders_epoch ?? 0n)
+    .uint64(2, ls.leaders_slot0 ?? 0n)
+    .uint64(3, ls.leaders_slot_cnt ?? 0n)
+    .uint64(4, ls.leader_pub_cnt ?? 0n)
+    .uint64(5, ls.leaders_sched_cnt ?? 0n)
+    .bytes(6, ls.leader_schedule_hash)
+    .finish();
+}
+
+export function decodeLeaderScheduleEffects(buf) {
+  const out = {
+    leaders_epoch: 0n,
+    leaders_slot0: 0n,
+    leaders_slot_cnt: 0n,
+    leader_pub_cnt: 0n,
+    leaders_sched_cnt: 0n,
+    leader_schedule_hash: Buffer.alloc(0),
+    _present: new Set(),
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    out._present.add(field);
+    if (field === 1 && wireType === 0) out.leaders_epoch = value;
+    else if (field === 2 && wireType === 0) out.leaders_slot0 = value;
+    else if (field === 3 && wireType === 0) out.leaders_slot_cnt = value;
+    else if (field === 4 && wireType === 0) out.leader_pub_cnt = value;
+    else if (field === 5 && wireType === 0) out.leaders_sched_cnt = value;
+    else if (field === 6 && wireType === 2) out.leader_schedule_hash = Buffer.from(value);
+  }
+  return out;
+}
+
+export function encodeStakeDelegation(sd = {}) {
+  return new ProtoWriter()
+    .bytes(1, sd.stake_account)
+    .bytes(2, sd.vote_account)
+    .uint64(3, sd.stake ?? 0n)
+    .uint64(4, sd.activation_epoch ?? 0n)
+    .uint64(5, sd.deactivation_epoch ?? 0n)
+    .uint64(6, sd.credits_observed ?? 0n)
+    .uint64(7, sd.lamports ?? 0n)
+    .uint64(8, sd.data_len ?? 0n)
+    .finish();
+}
+
+export function decodeStakeDelegation(buf) {
+  const out = {
+    stake_account: Buffer.alloc(0),
+    vote_account: Buffer.alloc(0),
+    stake: 0n,
+    activation_epoch: 0n,
+    deactivation_epoch: 0n,
+    credits_observed: 0n,
+    lamports: 0n,
+    data_len: 0n,
+    _present: new Set(),
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    out._present.add(field);
+    if (field === 1 && wireType === 2) out.stake_account = Buffer.from(value);
+    else if (field === 2 && wireType === 2) out.vote_account = Buffer.from(value);
+    else if (field === 3 && wireType === 0) out.stake = value;
+    else if (field === 4 && wireType === 0) out.activation_epoch = value;
+    else if (field === 5 && wireType === 0) out.deactivation_epoch = value;
+    else if (field === 6 && wireType === 0) out.credits_observed = value;
+    else if (field === 7 && wireType === 0) out.lamports = value;
+    else if (field === 8 && wireType === 0) out.data_len = value;
+  }
+  return out;
+}
+
+export function encodeBlockEffects(eff = {}) {
+  const w = new ProtoWriter()
+    .bool(1, eff.has_error ?? false)
+    .uint64(2, eff.slot_capitalization ?? 0n)
+    .bytes(3, eff.bank_hash);
+  if (eff.cost_tracker) w.message(4, encodeCostTracker(eff.cost_tracker), true);
+  if (eff.leader_schedule) w.message(5, encodeLeaderScheduleEffects(eff.leader_schedule), true);
+  for (const sd of eff.stake_delegations ?? []) w.message(6, encodeStakeDelegation(sd), true);
+  return w.finish();
+}
+
+export function decodeBlockEffects(buf) {
+  const out = {
+    has_error: false,
+    slot_capitalization: 0n,
+    bank_hash: Buffer.alloc(0),
+    cost_tracker: null,
+    leader_schedule: null,
+    stake_delegations: [],
+    _present: new Set(),
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    out._present.add(field);
+    if (field === 1 && wireType === 0) out.has_error = value !== 0n;
+    else if (field === 2 && wireType === 0) out.slot_capitalization = value;
+    else if (field === 3 && wireType === 2) out.bank_hash = Buffer.from(value);
+    else if (field === 4 && wireType === 2) out.cost_tracker = decodeCostTracker(value);
+    else if (field === 5 && wireType === 2) out.leader_schedule = decodeLeaderScheduleEffects(value);
+    else if (field === 6 && wireType === 2) out.stake_delegations.push(decodeStakeDelegation(value));
+  }
+  return out;
+}
+
+export function encodeBlockFixture(fix) {
+  const w = new ProtoWriter();
+  if (fix.metadata) w.message(1, encodeFixtureMetadata(fix.metadata), true);
+  if (fix.input) w.message(2, encodeBlockContext(fix.input), true);
+  if (fix.output) w.message(3, encodeBlockEffects(fix.output), true);
+  return w.finish();
+}
+
+export function decodeBlockFixture(buf) {
+  const out = {
+    metadata: { fn_entrypoint: Entrypoint.BLOCK_EXECUTE },
+    input: decodeBlockContext(Buffer.alloc(0)),
+    output: decodeBlockEffects(Buffer.alloc(0)),
+  };
+  for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    if (field === 1 && wireType === 2) out.metadata = decodeFixtureMetadata(value);
+    else if (field === 2 && wireType === 2) out.input = decodeBlockContext(value);
+    else if (field === 3 && wireType === 2) out.output = decodeBlockEffects(value);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Unified fixture router (auto-detects schema from FixtureMetadata)
 // ---------------------------------------------------------------------------
 
@@ -905,6 +1640,10 @@ export function schemaForEntrypoint(entrypoint) {
       return "syscall";
     case Entrypoint.INSTR_EXECUTE:
       return "instr";
+    case Entrypoint.TXN_EXECUTE:
+      return "txn";
+    case Entrypoint.BLOCK_EXECUTE:
+      return "block";
     default:
       return "unknown";
   }
@@ -923,6 +1662,10 @@ export function decodeFixture(buf) {
       return { entrypoint, schema, fixture: decodeSyscallFixture(buf) };
     case "instr":
       return { entrypoint, schema, fixture: decodeInstrFixture(buf) };
+    case "txn":
+      return { entrypoint, schema, fixture: decodeTxnFixture(buf) };
+    case "block":
+      return { entrypoint, schema, fixture: decodeBlockFixture(buf) };
     default:
       throw new Error(`Unknown protosol fixture entrypoint: "${entrypoint}"`);
   }
@@ -941,6 +1684,10 @@ export function encodeFixture(entrypoint, input, output) {
       return encodeSyscallFixture({ metadata, input, output });
     case "instr":
       return encodeInstrFixture({ metadata, input, output });
+    case "txn":
+      return encodeTxnFixture({ metadata, input, output });
+    case "block":
+      return encodeBlockFixture({ metadata, input, output });
     default:
       throw new Error(`Cannot encode unknown protosol entrypoint: "${entrypoint}"`);
   }

@@ -1,0 +1,1434 @@
+/// Local stand-in test server (`svm full-replay-stand-in`) and programmatic `StandInHandle`
+/// for tests.
+///
+/// Plays the node + state server's role locally on `127.0.0.1` using a recorded case directory
+/// (`case.json`, `from.tar.zst`/`from.tar`, `accounts.bin`, `blocks.bin`, optional `to.tar.zst`):
+///   1. Atomically drops `from.tar.zst` (or `from.tar`) into `DIR` under its Agave incremental name.
+///   2. Streams `blocks.bin` into `RING` (`BSHM` v3) as `BTAP` Kind 6 + Kind 7 frames at `blocks_per_sec`.
+///   3. Serves `POST /state/accounts` and `POST /state/rpc` (`getProgramAccountsV2` for Stake) on `127.0.0.1:PORT`.
+///   4. Supports deterministic fault injection via `StandInFaults`.
+namespace svm
+
+// ---------------------------------------------------------------------------
+// Constants (private symbols prefixed `LS_` / `ls_`)
+// ---------------------------------------------------------------------------
+
+priv const LS_HTTP_WORKERS: u64 = 4
+priv const LS_MAX_HTTP_REQ_BYTES: u64 = 4 * 1024 * 1024
+priv const LS_DEFAULT_BPS: f64 = 4.6
+priv const LS_BRB1_HEADER_BYTES: u64 = 168
+
+// ---------------------------------------------------------------------------
+// Public Types
+// ---------------------------------------------------------------------------
+
+/// Configurable fault injection switches for `StandInHandle` (all disabled by default).
+@derive(Copy)
+pub struct StandInFaults {
+    /// Adds `tamper_add_lamports` to `tamper_key` in `POST /state/accounts` responses.
+    tamper_key: Option<Key> = .None
+    tamper_add_lamports: u64 = 0
+    /// When true, applies the tamper once and clears automatically so restart recovery succeeds.
+    tamper_once: bool = false
+    /// Omits the Kind 7 frame for this slot once.
+    drop_kind7_slot: u64 = 0
+    /// Omits one data shred from the Kind 7 frame for this slot once.
+    drop_shred_slot: u64 = 0
+    /// Calls `writer.reset_epoch(epoch + 1)` right after publishing this slot once.
+    restart_writer_at_slot: u64 = 0
+    /// Returns `changedSlot = future_changed_slot_val` once when `published_slot >= this`.
+    future_changed_slot_for_slot: u64 = 0
+    future_changed_slot_val: u64 = 0
+    /// Returns `known: false, exact: false` once when `published_slot >= this`.
+    unknown_for_slot: u64 = 0
+    /// Delays `POST /state/accounts` responses by `silent_door_ms` ms.
+    silent_door_ms: u64 = 0
+    /// Number of times to trigger `silent_door_ms` (0 defaults to 1 when `silent_door_ms > 0`).
+    silent_door_trigger_count: u64 = 0
+    /// Atomically drops `to.tar.zst` (or `to.tar`) into `DIR` once published slot reaches this slot.
+    drop_to_layer_after_slot: u64 = 0
+    /// Extra pause in ms after injecting a ring fault (`drop_kind7`/`drop_shred`/`restart_writer`).
+    republish_after_fault_delay_ms: u64 = 0
+    /// Optional cap on how many blocks from `blocks.bin` to publish (`0` = all blocks).
+    max_blocks: u64 = 0
+    /// Optional ring `dcache_size` override (`0` = production 64 MiB).
+    ring_dcache_size: u64 = 0
+    /// Advances `exact_slot_atom` every `rotate_layer_every_ms` ms while publishing (`0` = disabled).
+    /// When `cur_exact > from_slot`, keys touched after `from_slot` report `changedSlot = cur_exact`.
+    rotate_layer_every_ms: u64 = 0
+    /// When `> 0`, activates `silent_door_ms` as a wall-clock outage window only once
+    /// `published_slot >= silent_door_after_slot` (mid-run silent door test).
+    silent_door_after_slot: u64 = 0
+}
+
+/// Linear handle to a running local stand-in server (HTTP door + paced ring publisher).
+pub linear struct StandInHandle {
+    bound_port: u16
+    out_dir: str
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    published_slot_atom: std.sync.Shared<std.sync.Atomic<u64>>
+    exact_slot_atom: std.sync.Shared<std.sync.Atomic<u64>>
+    faults_mu: std.sync.Shared<std.sync.Mutex<LsFaultRuntime>>
+    http_thread: std.sys.Thread<()>
+    pub_thread: std.sys.Thread<()>
+}
+
+// ---------------------------------------------------------------------------
+// Internal State & Worker Types
+// ---------------------------------------------------------------------------
+
+priv struct LsStateData {
+    store: Store
+    stake_keys: Vec<Key>
+    vote_keys: Vec<Key>
+    feature_keys: Vec<Key>
+    from_slot: u64
+    to_slot: u64
+    base_slot: u64
+}
+
+priv struct LsFaultRuntime {
+    tamper_key: Option<Key>
+    tamper_add_lamports: u64
+    tamper_once: bool
+    tamper_triggered: bool
+    future_changed_slot_for_slot: u64
+    future_changed_slot_val: u64
+    future_triggered: bool
+    unknown_for_slot: u64
+    unknown_triggered: bool
+    silent_door_ms: u64
+    silent_door_remaining: u64
+    silent_door_after_slot: u64
+    silent_door_window_started: bool
+    silent_door_until_ns: u64
+    rotate_layer_every_ms: u64
+    touched_keys: std.SecureMap<Key, u64>
+}
+
+priv linear struct LsHttpWorkerEnv {
+    conn_rx: std.sync.Channel<i32>
+    state: std.sync.Shared<LsStateData>
+    faults_mu: std.sync.Shared<std.sync.Mutex<LsFaultRuntime>>
+    published_slot: std.sync.Shared<std.sync.Atomic<u64>>
+    exact_slot: std.sync.Shared<std.sync.Atomic<u64>>
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv linear struct LsHttpServerEnv {
+    listener: std.os.Fd
+    state: std.sync.Shared<LsStateData>
+    faults_mu: std.sync.Shared<std.sync.Mutex<LsFaultRuntime>>
+    published_slot: std.sync.Shared<std.sync.Atomic<u64>>
+    exact_slot: std.sync.Shared<std.sync.Atomic<u64>>
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv linear struct LsPubEnv {
+    case_dir: str
+    out_dir: str
+    blocks_path: str
+    to_layer_src: Option<str>
+    base_slot: u64
+    to_slot: u64
+    blocks_per_sec: f64
+    faults: StandInFaults
+    writer: LiveRingWriter
+    faults_mu: std.sync.Shared<std.sync.Mutex<LsFaultRuntime>>
+    published_slot: std.sync.Shared<std.sync.Atomic<u64>>
+    exact_slot: std.sync.Shared<std.sync.Atomic<u64>>
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: Atomic Layer Copy, Interruptible Sleep, Streaming BRB1 Reader
+// ---------------------------------------------------------------------------
+
+priv fn ls_should_stop(stop_flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Acquire) }) != 0u64
+}
+
+priv fn ls_sleep_interruptible_ms(
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    total_ms: u64,
+) needs { std.sys.Clock } {
+    if total_ms == 0 { return }
+    let deadline = std.sys.Clock.now().saturating_add(total_ms.saturating_mul(1_000_000u64))
+    while !ls_should_stop(stop_flag) {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let rem = deadline - now
+        let slice = std.num.min(rem, 10_000_000u64)
+        std.sys.Clock.sleep(std.time.Duration { ns: slice.to_i64() })
+    }
+}
+
+priv fn ls_layer_hash(base_slot: u64, layer_slot: u64) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str("standin-layer-$base_slot-$layer_slot"))
+    (Key { bytes: digest }).text()
+}
+
+priv fn ls_copy_layer_atomic(
+    src_path: str,
+    out_dir: str,
+    base_slot: u64,
+    layer_slot: u64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let ext = if src_path.ends_with(".tar.zst") { ".tar.zst" } else { ".tar" }
+    let hash_str = ls_layer_hash(base_slot, layer_slot)
+    let final_path = "$out_dir/incremental-snapshot-$base_slot-$layer_slot-$hash_str$ext"
+    let tmp_path = "$out_dir/.tmp-layer-$base_slot-$layer_slot-${std.sys.Clock.now()}$ext"
+    if (try std.sys.Fs.copy_file(src_path, tmp_path)) is .Err(err) {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        return .Err("copy $src_path -> $tmp_path failed: ${err.kind}")
+    }
+    if (try std.sys.Fs.rename(tmp_path, final_path)) is .Err(err) {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        return .Err("rename $tmp_path -> $final_path failed: ${err.kind}")
+    }
+    .Ok(move final_path)
+}
+
+priv fn ls_find_snapshot_file(case_dir: str, stem: str) -> Option<str> needs { std.sys.Fs } {
+    let zst = "$case_dir/$stem.tar.zst"
+    if (try std.sys.Fs.exists(zst)) is .Ok(true) { return .Some(move zst) }
+    let plain = "$case_dir/$stem.tar"
+    if (try std.sys.Fs.exists(plain)) is .Ok(true) { return .Some(move plain) }
+    .None
+}
+
+priv fn ls_read_snapshot(path: str) -> Result<SnapshotArchive, str> needs { std.sys.Fs } {
+    if path.ends_with(".tar.zst") {
+        match read_snapshot_tar_zst(path) {
+            .Ok(arch) => .Ok(move arch),
+            .Err(err) => .Err("read_snapshot_tar_zst($path) failed: $err"),
+        }
+    } else {
+        let bytes = match (try std.sys.Fs.read(path)) {
+            .Ok(b) => move b,
+            .Err(err) => return .Err("read($path) failed: ${err.kind}"),
+        }
+        match read_snapshot_tar_bytes(bytes) {
+            .Ok(arch) => .Ok(move arch),
+            .Err(err) => .Err("read_snapshot_tar_bytes($path) failed: $err"),
+        }
+    }
+}
+
+priv fn ls_cmp_key(a: Key, b: Key) -> std.Ordering {
+    let i: u64 = 0
+    while i < 32 {
+        if a.bytes[i] < b.bytes[i] { return .Less }
+        if a.bytes[i] > b.bytes[i] { return .Greater }
+        i += 1
+    }
+    .Equal
+}
+
+/// Streams the next `BRB1` `CaseBlock` from `fd` starting at `offset` (advancing `offset`).
+/// Returns `.Ok(.None)` at clean EOF.
+priv fn ls_read_next_brb1_block(
+    fd: std.os.Fd,
+    mut offset: u64,
+    file_size: u64,
+) -> Result<Option<CaseBlock>, str> needs { std.sys.Fs } {
+    if offset >= file_size { return .Ok(.None) }
+    if file_size - offset < LS_BRB1_HEADER_BYTES {
+        return .Err("truncated BRB1 header at offset $offset")
+    }
+    let hdr = match (try std.sys.Fs.read_exact_at(fd, offset, LS_BRB1_HEADER_BYTES)) {
+        .Ok(b) => move b,
+        .Err(err) => return .Err("read BRB1 header at $offset failed: ${err.kind}"),
+    }
+    if !hdr[0..4].eq(b"BRB1") {
+        return .Err("bad BRB1 magic at offset $offset")
+    }
+    let slot = std.bytes.load_u64_le(hdr, 4)
+    let parent = std.bytes.load_u64_le(hdr, 12)
+    let made_ms = std.bytes.load_u64_le(hdr, 20)
+    let signatures = std.bytes.load_u64_le(hdr, 28)
+    let leader = key_at(hdr, 36)
+    let block_id = key_at(hdr, 68)
+    let bank_hash = lrg_bytes32_at(hdr, 100)
+    let last_blockhash = key_at(hdr, 132)
+    let part_count = std.bytes.load_u32_le(hdr, 164).to_u64()
+    offset += LS_BRB1_HEADER_BYTES
+
+    let parts: Vec<Vec<u8>> = Vec.with_capacity(part_count)
+    let pi: u64 = 0
+    while pi < part_count {
+        let len_buf = match (try std.sys.Fs.read_exact_at(fd, offset, 4)) {
+            .Ok(b) => move b,
+            .Err(err) => return .Err("read BRB1 part $pi length at $offset failed: ${err.kind}"),
+        }
+        let plen = std.bytes.load_u32_le(len_buf, 0).to_u64()
+        offset += 4
+        let pdata: Vec<u8> = if plen == 0 {
+            []
+        } else {
+            match (try std.sys.Fs.read_exact_at(fd, offset, plen)) {
+                .Ok(b) => move b,
+                .Err(err) => return .Err("read BRB1 part $pi payload ($plen bytes) at $offset failed: ${err.kind}"),
+            }
+        }
+        offset += plen
+        parts.push(move pdata)
+        pi += 1
+    }
+
+    .Ok(.Some(CaseBlock {
+        slot,
+        parent,
+        made_ms,
+        signatures,
+        leader,
+        block_id,
+        bank_hash,
+        last_blockhash,
+        parts: move parts,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Request Parsing & JSON Route Handlers
+// ---------------------------------------------------------------------------
+
+priv fn ls_ascii_eq_ignore_case(a: [u8], b_lower: [u8]) -> bool {
+    if a.len() != b_lower.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let c = a[i]
+        let folded = if c >= 'A' && c <= 'Z' { c | 0x20u8 } else { c }
+        if folded != b_lower[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn ls_parse_content_length(header_bytes: [u8]) -> u64 {
+    let pos: u64 = 0
+    while pos < header_bytes.len() {
+        let line_end = std.bytes.find(header_bytes, pos, header_bytes.len(), b"\r\n")
+        let line = header_bytes[pos..line_end]
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon < line.len() && ls_ascii_eq_ignore_case(line[0..colon], b"content-length") {
+            let val_start = colon + 1
+            while val_start < line.len() && (line[val_start] == ' ' || line[val_start] == '\t') {
+                val_start += 1
+            }
+            let val_end = line.len()
+            while val_end > val_start && (line[val_end - 1] == ' ' || line[val_end - 1] == '\t') {
+                val_end -= 1
+            }
+            let out: u64 = 0
+            let k = val_start
+            while k < val_end {
+                let c = line[k]
+                if c < '0' || c > '9' { return 0u64 }
+                out = out.saturating_mul(10u64).saturating_add((c - '0').to_u64())
+                k += 1
+            }
+            return out
+        }
+        if line_end + 2 > header_bytes.len() { break }
+        pos = line_end + 2
+    }
+    0u64
+}
+
+priv fn ls_read_http_request(fd: std.os.Fd) -> Option<(str, Vec<u8>)> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4_096)
+    let header_end: Option<u64> = .None
+    let content_len: u64 = 0
+
+    while buf.len() < LS_MAX_HTTP_REQ_BYTES {
+        let n = match (try std.sys.Net.recv_upto(fd, mut buf, 65_536)) {
+            .Ok(got) => got,
+            .Err(_) => return .None,
+        }
+        if n == 0 { break }
+        let view_b = buf.view_of()
+        if header_end is .None {
+            let found = std.bytes.find(view_b, 0, view_b.len(), b"\r\n\r\n")
+            if found < view_b.len() {
+                header_end = .Some(found + 4)
+                content_len = ls_parse_content_length(view_b[0..found])
+            }
+        }
+        if header_end is .Some(he) {
+            if buf.len() >= he + content_len { break }
+        }
+    }
+
+    let .Some(he) = header_end else { return .None }
+    let view_b = buf.view_of()
+    let first_crlf = std.bytes.find(view_b, 0, he, b"\r\n")
+    let req_line = std.text.from_utf8_lossy(view_b[0..first_crlf])
+    let body_end = std.num.min(he + content_len, view_b.len())
+    let body = view_b[he..body_end].to_vec()
+    .Some((move req_line, move body))
+}
+
+priv fn ls_send_http_json(fd: std.os.Fd, status: str, body: [u8]) needs { std.sys.Net } {
+    let resp = std.bytes.Bytes.with_capacity(160 + body.len())
+    resp.push_str("HTTP/1.1 ")
+    resp.push_str(status)
+    resp.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    resp.push_u64(body.len())
+    resp.push_str("\r\nConnection: close\r\n\r\n")
+    resp.push_bytes(body)
+    let _ = try std.sys.Net.send(fd, resp.view_of())
+}
+
+priv struct LsBatchFaultDecision {
+    delay_ms: u64
+    return_503: bool
+    inject_unknown: bool
+    inject_future_val: Option<u64>
+    tamper_key: Option<Key>
+    tamper_add: u64
+    rotated_flags: Vec<bool>
+    has_touched_map: bool
+}
+
+priv fn ls_handle_state_accounts(
+    body: [u8],
+    state: std.sync.Shared<LsStateData>,
+    faults_mu: std.sync.Shared<std.sync.Mutex<LsFaultRuntime>>,
+    published_slot: std.sync.Shared<std.sync.Atomic<u64>>,
+    exact_slot: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> (str, Vec<u8>) needs { std.sys.Clock } {
+    let cur_slot = std.sync.Shared.with(published_slot, { a => a.load(std.sync.Ordering.Acquire) })
+    let cur_exact = std.sync.Shared.with(exact_slot, { a => a.load(std.sync.Ordering.Acquire) })
+    let from_slot = std.sync.Shared.with(state, { st => st.from_slot })
+
+    // Parse newline-separated base58 pubkeys.
+    let keys: Vec<Key> = []
+    let pos: u64 = 0
+    while pos < body.len() {
+        let nl = std.bytes.find_byte(body, pos, body.len(), '\n')
+        let end = nl
+        while end > pos && (body[end - 1] == '\r' || body[end - 1] == ' ' || body[end - 1] == '\t') {
+            end -= 1
+        }
+        let start = pos
+        while start < end && (body[start] == ' ' || body[start] == '\t') {
+            start += 1
+        }
+        if end > start {
+            let .Some(k) = page_key(body[start..end]) else {
+                return ("400 Bad Request", std.bytes.of_str("{\"error\":\"invalid pubkey\"}"))
+            }
+            keys.push(k)
+        }
+        if nl >= body.len() { break }
+        pos = nl + 1
+    }
+
+    let now_ns = std.sys.Clock.now()
+
+    // Decide faults under mutex (never sleeping while holding the lock!).
+    // Each fault fires cleanly one-at-a-time per request so silenced or unknown
+    // requests do not silently swallow a separate `future_changed_slot` or `tamper_once` fault.
+    let decision = std.sync.Shared.with_mutex(faults_mu, { mut f =>
+        let delay_ms: u64 = 0
+        let return_503 = false
+        let inject_unknown = false
+        let inject_future_val: Option<u64> = .None
+        let tamper_key: Option<Key> = .None
+        let tamper_add: u64 = 0
+        let rotated_flags: Vec<bool> = []
+        let has_touched_map = false
+
+        if f.silent_door_ms > 0 && f.silent_door_after_slot > 0 {
+            if cur_slot >= f.silent_door_after_slot {
+                if !f.silent_door_window_started {
+                    f.silent_door_window_started = true
+                    f.silent_door_until_ns = now_ns.saturating_add(f.silent_door_ms.saturating_mul(1_000_000u64))
+                }
+                if now_ns < f.silent_door_until_ns {
+                    let rem_ms = (f.silent_door_until_ns - now_ns + 999_999u64) / 1_000_000u64
+                    delay_ms = std.num.min(rem_ms, 500u64)
+                    return_503 = true
+                }
+            }
+        } else if f.silent_door_ms > 0 && f.silent_door_remaining > 0 {
+            f.silent_door_remaining -= 1
+            delay_ms = f.silent_door_ms
+        }
+
+        if !return_503 && delay_ms == 0 {
+            if f.unknown_for_slot > 0 && !f.unknown_triggered && cur_slot >= f.unknown_for_slot {
+                f.unknown_triggered = true
+                inject_unknown = true
+            } else if f.future_changed_slot_for_slot > 0 && !f.future_triggered && cur_slot >= f.future_changed_slot_for_slot {
+                f.future_triggered = true
+                inject_future_val = .Some(f.future_changed_slot_val)
+            } else if f.tamper_key is .Some(tk) && f.tamper_add_lamports > 0 && (!f.tamper_once || !f.tamper_triggered) {
+                // Only mark tamper_triggered when the tampered key is actually requested in this batch!
+                let hits = false
+                for rk in keys {
+                    if rk == tk { hits = true; break }
+                }
+                if hits {
+                    tamper_key = .Some(tk)
+                    tamper_add = f.tamper_add_lamports
+                    if f.tamper_once { f.tamper_triggered = true }
+                }
+            }
+        }
+
+        if !return_503 && f.rotate_layer_every_ms > 0 && cur_exact > from_slot {
+            rotated_flags = Vec.with_capacity(keys.len())
+            has_touched_map = !f.touched_keys.is_empty()
+            if !has_touched_map {
+                for _ in keys { rotated_flags.push(true) }
+            } else {
+                for rk in keys {
+                    let hit = match f.touched_keys.get_cloned(rk) {
+                        .Some(ts) => ts <= cur_exact,
+                        .None => false,
+                    }
+                    rotated_flags.push(hit)
+                }
+            }
+        }
+
+        LsBatchFaultDecision {
+            delay_ms,
+            return_503,
+            inject_unknown,
+            inject_future_val,
+            tamper_key,
+            tamper_add,
+            rotated_flags: move rotated_flags,
+            has_touched_map,
+        }
+    })
+
+    if decision.delay_ms > 0 {
+        ls_sleep_interruptible_ms(stop_flag, decision.delay_ms)
+    }
+    if decision.return_503 {
+        return ("503 Service Unavailable", std.bytes.of_str("{\"error\":\"state server restarting\"}"))
+    }
+
+    let out = std.bytes.Bytes.with_capacity(128 + keys.len() * 192)
+    out.push_str("{\"slot\":")
+    out.push_u64(cur_slot)
+    out.push_str(",\"exactSlot\":")
+    out.push_u64(cur_exact)
+    out.push_str(",\"accounts\":[")
+
+    std.sync.Shared.with(state, { st =>
+        let i: u64 = 0
+        while i < keys.len() {
+            if i > 0 { out.push_byte(',') }
+            let k = keys[i]
+            if i == 0 && decision.inject_unknown {
+                out.push_str("{\"slot\":")
+                out.push_u64(cur_slot)
+                out.push_str(",\"known\":false,\"sure\":false,\"stale\":true,\"exact\":false,\"partial\":false,\"changedSlot\":null,\"account\":null}")
+                i += 1
+                continue
+            }
+
+            let acc_opt = st.store.account(k)
+            let is_tampered = decision.tamper_key == .Some(k) && decision.tamper_add > 0
+
+            out.push_str("{\"slot\":")
+            out.push_u64(cur_slot)
+            out.push_str(",\"known\":true,\"sure\":true,\"stale\":false,\"exact\":true,\"partial\":false,\"changedSlot\":")
+
+            let has_live = match acc_opt {
+                .Some(a) => a.lamports > 0,
+                .None => false,
+            }
+            let is_rotated = i < decision.rotated_flags.len() && decision.rotated_flags[i]
+            if i == 0 && decision.inject_future_val is .Some(fval) {
+                out.push_u64(fval)
+            } else if is_rotated && (has_live || is_tampered || decision.has_touched_map) {
+                out.push_u64(cur_exact)
+            } else if has_live || is_tampered {
+                out.push_byte('0')
+            } else {
+                out.push_str("null")
+            }
+
+            out.push_str(",\"account\":")
+            if has_live {
+                let .Some(a) = move acc_opt else { out.push_str("null}"); i += 1; continue }
+                let lam = if is_tampered { a.lamports.saturating_add(decision.tamper_add) } else { a.lamports }
+                out.push_str("{\"lamports\":")
+                out.push_u64(lam)
+                out.push_str(",\"owner\":\"")
+                out.push_str(a.owner.text())
+                out.push_str("\",\"executable\":")
+                out.push_str(if a.executable { "true" } else { "false" })
+                out.push_str(",\"space\":")
+                out.push_u64(a.data.len())
+                out.push_str(",\"dataBase64\":\"")
+                if !a.data.is_empty() {
+                    out.push_str(std.enc.base64_str(a.data, .Standard))
+                }
+                out.push_str("\"}}")
+            } else if is_tampered {
+                out.push_str("{\"lamports\":")
+                out.push_u64(decision.tamper_add)
+                out.push_str(",\"owner\":\"")
+                out.push_str(SYSTEM.text())
+                out.push_str("\",\"executable\":false,\"space\":0,\"dataBase64\":\"\"}}")
+            } else {
+                out.push_str("null}")
+            }
+            i += 1
+        }
+    })
+
+    out.push_str("]}")
+    ("200 OK", out.into_vec())
+}
+
+priv fn ls_extract_rpc_u64_field(body: [u8], key_pat: [u8]) -> Option<u64> {
+    let at = std.bytes.find(body, 0, body.len(), key_pat)
+    if at >= body.len() { return .None }
+    let i = at + key_pat.len()
+    while i < body.len() && (body[i] == ' ' || body[i] == '\t' || body[i] == ':') { i += 1 }
+    let start = i
+    let val: u64 = 0
+    while i < body.len() && body[i] >= '0' && body[i] <= '9' {
+        val = val.saturating_mul(10u64).saturating_add((body[i] - '0').to_u64())
+        i += 1
+    }
+    if i > start { .Some(val) } else { .None }
+}
+
+priv fn ls_extract_rpc_str_field(body: [u8], key_pat: [u8]) -> Option<str> {
+    let at = std.bytes.find(body, 0, body.len(), key_pat)
+    if at >= body.len() { return .None }
+    let i = at + key_pat.len()
+    while i < body.len() && (body[i] == ' ' || body[i] == '\t' || body[i] == ':') { i += 1 }
+    if i >= body.len() || body[i] != '"' { return .None }
+    i += 1
+    let start = i
+    while i < body.len() && body[i] != '"' { i += 1 }
+    if i >= body.len() { return .None }
+    .Some(std.text.from_utf8_lossy(body[start..i]))
+}
+
+priv fn ls_handle_state_rpc(
+    body: [u8],
+    state: std.sync.Shared<LsStateData>,
+    published_slot: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> (str, Vec<u8>) {
+    let cur_slot = std.sync.Shared.with(published_slot, { a => a.load(std.sync.Ordering.Acquire) })
+    let limit = std.num.clamp(ls_extract_rpc_u64_field(body, b"\"limit\"") ?? 10_000u64, 1u64, 50_000u64)
+    let start_idx: u64 = match ls_extract_rpc_str_field(body, b"\"paginationKey\"") {
+        .Some(pk) => try { std.num.parse_u64(pk)? } catch { _ => 0u64 },
+        .None => 0u64,
+    }
+    let body_text = std.text.from_utf8_lossy(body)
+    let want_features = body_text.contains(FEATURE_PROGRAM_ID.text())
+    let want_votes = !want_features && body_text.contains(VOTE.text())
+    let want_stake = !want_features && !want_votes && body_text.contains(STAKE_PROGRAM_ID.text())
+    let owner_str = if want_features { FEATURE_PROGRAM_ID.text() } else if want_votes { VOTE.text() } else { STAKE_PROGRAM_ID.text() }
+
+    let out = std.bytes.Bytes.with_capacity(256 + limit * 160)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"context\":{\"slot\":")
+    out.push_u64(cur_slot)
+    out.push_str("},\"value\":{\"accounts\":[")
+
+    std.sync.Shared.with(state, { st =>
+        let list: [Key] = if want_features {
+            st.feature_keys
+        } else if want_votes {
+            st.vote_keys
+        } else if want_stake {
+            st.stake_keys
+        } else {
+            []
+        }
+        let total = list.len()
+        let begin = std.num.min(start_idx, total)
+        let end = std.num.min(begin + limit, total)
+        let i = begin
+        while i < end {
+            if i > begin { out.push_byte(',') }
+            let sk = list[i]
+            let (lamports, space) = match st.store.account(sk) {
+                .Some(a) => (a.lamports, a.data.len()),
+                .None => (0u64, 0u64),
+            }
+            out.push_str("{\"pubkey\":\"")
+            out.push_str(sk.text())
+            out.push_str("\",\"account\":{\"lamports\":")
+            out.push_u64(lamports)
+            out.push_str(",\"owner\":\"")
+            out.push_str(owner_str)
+            out.push_str("\",\"executable\":false,\"rentEpoch\":0,\"space\":")
+            out.push_u64(space)
+            out.push_str(",\"data\":[\"\",\"base64\"]}}")
+            i += 1
+        }
+        out.push_str("],\"paginationKey\":")
+        if end < total {
+            out.push_byte('"')
+            out.push_u64(end)
+            out.push_byte('"')
+        } else {
+            out.push_str("null")
+        }
+    })
+
+    out.push_str("}}}")
+    ("200 OK", out.into_vec())
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Worker Pool & Accept Thread
+// ---------------------------------------------------------------------------
+
+priv fn ls_http_worker(move env: LsHttpWorkerEnv) needs { std.sys.Net, std.sys.Clock } {
+    let LsHttpWorkerEnv { conn_rx, state, faults_mu, published_slot, exact_slot, stop_flag } = move env
+    defer {
+        std.sync.Channel.release(move conn_rx)
+        std.sync.Shared.release(move state)
+        std.sync.Shared.release_mutex(move faults_mu)
+        std.sync.Shared.release_atomic(move published_slot)
+        std.sync.Shared.release_atomic(move exact_slot)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+    while true {
+        let .Ok(raw_fd) = (try conn_rx.recv()) else { break }
+        let guest = std.os.from_raw(raw_fd)
+        let _ = try std.sys.Net.set_nonblocking(guest, false)
+        if ls_read_http_request(guest) is .Some((req_line, body)) {
+            if req_line.starts_with("POST /state/accounts") {
+                let (status, resp_body) = ls_handle_state_accounts(
+                    body,
+                    state,
+                    faults_mu,
+                    published_slot,
+                    exact_slot,
+                    stop_flag,
+                )
+                ls_send_http_json(guest, status, resp_body)
+            } else if req_line.starts_with("POST /state/rpc") {
+                let (status, resp_body) = ls_handle_state_rpc(body, state, published_slot)
+                ls_send_http_json(guest, status, resp_body)
+            } else {
+                ls_send_http_json(guest, "404 Not Found", b"{\"error\":\"not found\"}")
+            }
+        }
+        std.sys.Net.close_quiet(move guest)
+    }
+}
+
+priv fn ls_http_server_loop(move env: LsHttpServerEnv) needs { std.sys.Threads, std.sys.Net, std.sys.Clock } {
+    let LsHttpServerEnv { listener, state, faults_mu, published_slot, exact_slot, stop_flag } = move env
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+
+    let worker_sinks: Vec<std.sync.Sink<i32>> = Vec.with_capacity(LS_HTTP_WORKERS)
+    let workers: Vec<std.sys.Thread<()>> = Vec.with_capacity(LS_HTTP_WORKERS)
+    let wi: u64 = 0
+    while wi < LS_HTTP_WORKERS {
+        let ch = std.sync.Channel.new<i32>(64)
+        let sink = ch.sink()
+        let wenv = LsHttpWorkerEnv {
+            conn_rx: move ch,
+            state: std.sync.Shared.share(state),
+            faults_mu: std.sync.Shared.share(faults_mu),
+            published_slot: std.sync.Shared.share(published_slot),
+            exact_slot: std.sync.Shared.share(exact_slot),
+            stop_flag: std.sync.Shared.share(stop_flag),
+        }
+        match std.sys.Thread.spawn(move wenv, std.sys.Thread.Options {}, { move e => ls_http_worker(move e) }) {
+            .Ok(t) => {
+                worker_sinks.push(move sink)
+                workers.push(move t)
+            },
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move refused
+                let LsHttpWorkerEnv { conn_rx, state: s1, faults_mu: f1, published_slot: p1, exact_slot: e1, stop_flag: st1 } = move arg
+                std.sync.Channel.release(move conn_rx)
+                std.sync.Shared.release(move s1)
+                std.sync.Shared.release_mutex(move f1)
+                std.sync.Shared.release_atomic(move p1)
+                std.sync.Shared.release_atomic(move e1)
+                std.sync.Shared.release_atomic(move st1)
+                std.sync.Sink.release(move sink)
+            },
+        }
+        wi += 1
+    }
+
+    let rr: u64 = 0
+    while !ls_should_stop(stop_flag) {
+        match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(guest) => {
+                if !worker_sinks.is_empty() {
+                    let raw = std.os.into_raw(move guest)
+                    let target = rr % worker_sinks.len()
+                    rr += 1
+                    if worker_sinks[target].send(raw) is .Err(_) {
+                        let back = std.os.from_raw(raw)
+                        std.sys.Net.close_quiet(move back)
+                    }
+                } else {
+                    std.sys.Net.close_quiet(move guest)
+                }
+            },
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+                } else {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+                }
+            },
+        }
+    }
+
+    for s in move worker_sinks {
+        std.sync.Sink.close(s)
+        std.sync.Sink.release(move s)
+    }
+    for t in move workers {
+        std.sys.Thread.join(move t)
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release(move state)
+    std.sync.Shared.release_mutex(move faults_mu)
+    std.sync.Shared.release_atomic(move published_slot)
+    std.sync.Shared.release_atomic(move exact_slot)
+    std.sync.Shared.release_atomic(move stop_flag)
+}
+
+// ---------------------------------------------------------------------------
+// Paced Ring Publisher Thread
+// ---------------------------------------------------------------------------
+
+priv fn ls_record_block_touched_keys(
+    blk: view CaseBlock,
+    faults_mu: std.sync.Shared<std.sync.Mutex<LsFaultRuntime>>,
+) {
+    let keys: Vec<Key> = []
+    if blk.leader != SYSTEM && blk.leader != INSTRUCTIONS {
+        keys.push(blk.leader)
+    }
+    if parse_block_parts(blk.parts) is .Ok(parsed) {
+        for raw in parsed.txs {
+            let .Some(t) = read_transaction(raw) else { continue }
+            for k in t.keys {
+                if k != SYSTEM && k != INSTRUCTIONS { keys.push(k) }
+            }
+            for lend in t.lendings {
+                if lend.table != SYSTEM && lend.table != INSTRUCTIONS { keys.push(lend.table) }
+            }
+        }
+    }
+    if keys.is_empty() { return }
+    let slot = blk.slot
+    std.sync.Shared.with_mutex(faults_mu, { mut f =>
+        for k in keys {
+            f.touched_keys.insert(k, slot)
+        }
+    })
+}
+
+priv fn ls_maybe_rotate_layer(
+    now_ns: u64,
+    rotate_ns: u64,
+    mut last_rotate_ns: u64,
+    published_slot: std.sync.Shared<std.sync.Atomic<u64>>,
+    exact_slot: std.sync.Shared<std.sync.Atomic<u64>>,
+    to_layer_src: view Option<str>,
+    out_dir: str,
+    base_slot: u64,
+    to_slot: u64,
+    mut dropped_to_layer: bool,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if rotate_ns == 0 || now_ns.saturating_sub(last_rotate_ns) < rotate_ns { return }
+    last_rotate_ns = now_ns
+    let cur_pub = std.sync.Shared.with(published_slot, { a => a.load(std.sync.Ordering.Acquire) })
+    std.sync.Shared.with(exact_slot, { a =>
+        let prev = a.load(std.sync.Ordering.Acquire)
+        if cur_pub > prev {
+            a.store(cur_pub, std.sync.Ordering.Release)
+        }
+    })
+    if !dropped_to_layer && to_slot > 0 && cur_pub >= to_slot {
+        if to_layer_src is .Some(src) {
+            if ls_copy_layer_atomic(src, out_dir, base_slot, to_slot) is .Ok(_) {
+                dropped_to_layer = true
+            }
+        }
+    }
+}
+
+priv fn ls_publisher_loop(move env: LsPubEnv) needs { std.sys.Fs, std.sys.Clock } {
+    let LsPubEnv {
+        case_dir: _,
+        out_dir,
+        blocks_path,
+        to_layer_src,
+        base_slot,
+        to_slot,
+        blocks_per_sec,
+        faults,
+        writer,
+        faults_mu,
+        published_slot,
+        exact_slot,
+        stop_flag,
+    } = move env
+    defer {
+        let _ = writer.close()
+        std.sync.Shared.release_mutex(move faults_mu)
+        std.sync.Shared.release_atomic(move published_slot)
+        std.sync.Shared.release_atomic(move exact_slot)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+
+    let bfd_res = try std.sys.Fs.open(blocks_path, .Read)
+    let .Ok(bfd) = move bfd_res else { return }
+    defer std.sys.Fs.close_quiet(move bfd)
+    let file_size = match (try std.sys.Fs.size(bfd)) {
+        .Ok(sz) => sz,
+        .Err(_) => return,
+    }
+
+    let eff_bps = if blocks_per_sec > 0.0 { blocks_per_sec } else { LS_DEFAULT_BPS }
+    let interval_ns: u64 = if eff_bps >= 10_000.0 {
+        0u64
+    } else {
+        (1_000_000_000.0 / eff_bps).to_u64()
+    }
+    let rotate_ns = faults.rotate_layer_every_ms.saturating_mul(1_000_000u64)
+
+    let offset: u64 = 0
+    let emitted: u64 = 0
+    let dropped_k7 = false
+    let dropped_shred = false
+    let restarted_writer = false
+    let dropped_to_layer = false
+    let cur_epoch = writer.writer_epoch
+    let next_due_ns = std.sys.Clock.now()
+    let last_rotate_ns = next_due_ns
+
+    while !ls_should_stop(stop_flag) {
+        if faults.max_blocks > 0 && emitted >= faults.max_blocks { break }
+        let next_blk = match ls_read_next_brb1_block(bfd, mut offset, file_size) {
+            .Ok(.Some(blk)) => move blk,
+            .Ok(.None) => break,
+            .Err(_) => break,
+        }
+
+        // Pace emission cleanly while remaining responsive to `stop_flag` and layer rotation.
+        if interval_ns > 0 && emitted > 0 {
+            next_due_ns = next_due_ns.saturating_add(interval_ns)
+            while !ls_should_stop(stop_flag) {
+                let now = std.sys.Clock.now()
+                ls_maybe_rotate_layer(
+                    now,
+                    rotate_ns,
+                    mut last_rotate_ns,
+                    published_slot,
+                    exact_slot,
+                    to_layer_src,
+                    out_dir,
+                    base_slot,
+                    to_slot,
+                    mut dropped_to_layer,
+                )
+                if now >= next_due_ns { break }
+                let rem = next_due_ns - now
+                let slice = std.num.min(rem, 10_000_000u64)
+                std.sys.Clock.sleep(std.time.Duration { ns: slice.to_i64() })
+            }
+            if ls_should_stop(stop_flag) { break }
+        }
+
+        let fault_fired = false
+        if faults.restart_writer_at_slot > 0 && next_blk.slot == faults.restart_writer_at_slot && !restarted_writer {
+            restarted_writer = true
+            fault_fired = true
+            cur_epoch += 1
+            writer.reset_epoch(cur_epoch)
+        }
+
+        let drop_k7 = faults.drop_kind7_slot > 0 && next_blk.slot == faults.drop_kind7_slot && !dropped_k7
+        if drop_k7 { dropped_k7 = true; fault_fired = true }
+        let drop_sh = faults.drop_shred_slot > 0 && next_blk.slot == faults.drop_shred_slot && !dropped_shred
+        if drop_sh { dropped_shred = true; fault_fired = true }
+
+        let now_ns = std.sys.Clock.now()
+        if rotate_ns > 0 {
+            ls_record_block_touched_keys(next_blk, faults_mu)
+        }
+        let _ = writer.publish_case_block(next_blk, now_ns, drop_k7, drop_sh)
+        std.sync.Shared.with(published_slot, { a => a.store(next_blk.slot, std.sync.Ordering.Release) })
+        emitted += 1
+
+        ls_maybe_rotate_layer(
+            now_ns,
+            rotate_ns,
+            mut last_rotate_ns,
+            published_slot,
+            exact_slot,
+            to_layer_src,
+            out_dir,
+            base_slot,
+            to_slot,
+            mut dropped_to_layer,
+        )
+
+        if faults.drop_to_layer_after_slot > 0 && next_blk.slot >= faults.drop_to_layer_after_slot && !dropped_to_layer {
+            dropped_to_layer = true
+            if to_layer_src is .Some(src) {
+                if ls_copy_layer_atomic(src, out_dir, base_slot, to_slot) is .Ok(_) {
+                    std.sync.Shared.with(exact_slot, { a =>
+                        let prev = a.load(std.sync.Ordering.Acquire)
+                        if to_slot > prev { a.store(to_slot, std.sync.Ordering.Release) }
+                    })
+                }
+            }
+        }
+
+        if fault_fired && faults.republish_after_fault_delay_ms > 0 {
+            ls_sleep_interruptible_ms(stop_flag, faults.republish_after_fault_delay_ms)
+            next_due_ns = std.sys.Clock.now()
+        }
+    }
+
+    // Keep writer mapping alive until `stop()` is called so late readers can still drain the ring.
+    while !ls_should_stop(stop_flag) {
+        if rotate_ns > 0 {
+            ls_maybe_rotate_layer(
+                std.sys.Clock.now(),
+                rotate_ns,
+                mut last_rotate_ns,
+                published_slot,
+                exact_slot,
+                to_layer_src,
+                out_dir,
+                base_slot,
+                to_slot,
+                mut dropped_to_layer,
+            )
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public `StandInHandle` API & CLI
+// ---------------------------------------------------------------------------
+
+/// Starts the local stand-in server for `case_dir`:
+/// - Atomically drops `from.tar.zst` (or `from.tar`) into `out_dir`.
+/// - Starts the local loopback HTTP door on `127.0.0.1:port` (`port == 0` binds an ephemeral port).
+/// - Starts the paced `BSHM` v3 ring publisher writing `blocks.bin` into `ring_path`.
+pub fn StandInHandle.start(
+    case_dir: str,
+    out_dir: str,
+    ring_path: str,
+    port: u16,
+    blocks_per_sec: f64,
+    faults: StandInFaults = StandInFaults {},
+) -> Result<StandInHandle, str> needs {
+    std.sys.Fs, std.sys.Threads, std.sys.Net, std.sys.Clock
+} {
+    if (try std.sys.Fs.make_dir_all(out_dir)) is .Err(err) {
+        return .Err("make_dir_all($out_dir) failed: ${err.kind}")
+    }
+
+    let meta_bytes = match (try std.sys.Fs.read("$case_dir/case.json")) {
+        .Ok(b) => move b,
+        .Err(err) => return .Err("read $case_dir/case.json failed: ${err.kind}"),
+    }
+    let meta = match read_case_meta(meta_bytes) {
+        .Ok(m) => m,
+        .Err(err) => return .Err("parse $case_dir/case.json failed: $err"),
+    }
+
+    let .Some(from_src) = ls_find_snapshot_file(case_dir, "from") else {
+        return .Err("missing from.tar.zst or from.tar in $case_dir")
+    }
+    let to_src = ls_find_snapshot_file(case_dir, "to")
+    let blocks_path = "$case_dir/blocks.bin"
+    if !((try std.sys.Fs.exists(blocks_path)) is .Ok(true)) {
+        return .Err("missing blocks.bin in $case_dir")
+    }
+
+    // Load authoritative accounts at slot S: `accounts.bin` first, overlaid by `from` snapshot.
+    let from_archive = ls_read_snapshot(from_src)?
+    let store = Store.new(std.crypto.SipKey.from_bytes([0x73, 0x74, 0x61, 0x6e, 0x64, 0x69, 0x6e, 0x5f, 0x64, 0x6f, 0x6f, 0x72, 0x5f, 0x73, 0x76, 0x6d]))
+    store.track_lthash = false
+    store.full = std.u64.MAX / 4
+    store.heavy = std.u64.MAX / 4
+
+    let accounts_bin_path = "$case_dir/accounts.bin"
+    if (try std.sys.Fs.exists(accounts_bin_path)) is .Ok(true) {
+        let ab_bytes = match (try std.sys.Fs.read(accounts_bin_path)) {
+            .Ok(b) => move b,
+            .Err(err) => return .Err("read $accounts_bin_path failed: ${err.kind}"),
+        }
+        let extras = match read_accounts_bin(ab_bytes) {
+            .Ok(v) => move v,
+            .Err(err) => return .Err("parse $accounts_bin_path failed: $err"),
+        }
+        for pair in move extras {
+            let (k, acc_opt) = move pair
+            if move acc_opt is .Some(acc) {
+                if acc.lamports > 0 {
+                    store.put(k, move acc)
+                } else if store.knows(k) {
+                    store.remove(k)
+                }
+            }
+        }
+    }
+
+    for pair in move from_archive.accounts {
+        let (k, acc) = move pair
+        if acc.lamports == 0 {
+            if store.knows(k) { store.remove(k) }
+        } else {
+            store.put(k, move acc)
+        }
+    }
+
+    // Index all live Stake and Feature program accounts deterministically for `POST /state/rpc`.
+    let stake_keys: Vec<Key> = []
+    let vote_keys: Vec<Key> = []
+    let feature_keys: Vec<Key> = []
+    let ki: u64 = 0
+    while ki < store.kept.len() {
+        let k = store.kept[ki].key
+        if store.place(k) == ki && store.kept[ki].account.lamports > 0 {
+            let own = store.kept[ki].account.owner
+            if own == STAKE_PROGRAM_ID {
+                stake_keys.push(k)
+            } else if own == VOTE {
+                vote_keys.push(k)
+            } else if own == FEATURE_PROGRAM_ID {
+                feature_keys.push(k)
+            }
+        }
+        ki += 1
+    }
+    stake_keys.sort_by({ a, b => ls_cmp_key(a, b) })
+    vote_keys.sort_by({ a, b => ls_cmp_key(a, b) })
+    feature_keys.sort_by({ a, b => ls_cmp_key(a, b) })
+
+    // Atomically drop `from` snapshot layer into `out_dir` under its Agave incremental name.
+    let _ = ls_copy_layer_atomic(from_src, out_dir, meta.base_slot, meta.from_slot)?
+
+    // Open BSHM v3 ring writer before spawning threads so `LiveRingTap` sees it immediately.
+    let dcache_size = if faults.ring_dcache_size > 0 { faults.ring_dcache_size } else { LRG_BSHM_DCACHE_DEFAULT }
+    let init_epoch = std.sys.Clock.now() | 1u64
+    let writer = LiveRingWriter.open_sized(ring_path, dcache_size, init_epoch)?
+
+    // Bind strictly on loopback `127.0.0.1:port`.
+    let listener = match (try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})) {
+        .Ok(fd) => move fd,
+        .Err(err) => {
+            let _ = writer.close()
+            return .Err("listen 127.0.0.1:$port failed: ${err.kind}")
+        },
+    }
+    let bound_port = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            let _ = writer.close()
+            return .Err("local_port failed: ${err.kind}")
+        },
+    }
+
+    let silent_triggers = if faults.silent_door_ms > 0 {
+        if faults.silent_door_trigger_count > 0 { faults.silent_door_trigger_count } else { 1u64 }
+    } else {
+        0u64
+    }
+
+    let state = std.sync.Shared.new(LsStateData {
+        store: move store,
+        stake_keys: move stake_keys,
+        vote_keys: move vote_keys,
+        feature_keys: move feature_keys,
+        from_slot: meta.from_slot,
+        to_slot: meta.to_slot,
+        base_slot: meta.base_slot,
+    })
+    let touched_sip = std.crypto.SipKey.from_bytes([0x6c, 0x73, 0x5f, 0x74, 0x6f, 0x75, 0x63, 0x68, 0x65, 0x64, 0x5f, 0x6b, 0x65, 0x79, 0x73, 0x01])
+    let faults_mu = std.sync.Shared.new_mutex(LsFaultRuntime {
+        tamper_key: faults.tamper_key,
+        tamper_add_lamports: faults.tamper_add_lamports,
+        tamper_once: faults.tamper_once,
+        tamper_triggered: false,
+        future_changed_slot_for_slot: faults.future_changed_slot_for_slot,
+        future_changed_slot_val: faults.future_changed_slot_val,
+        future_triggered: false,
+        unknown_for_slot: faults.unknown_for_slot,
+        unknown_triggered: false,
+        silent_door_ms: faults.silent_door_ms,
+        silent_door_remaining: silent_triggers,
+        silent_door_after_slot: faults.silent_door_after_slot,
+        silent_door_window_started: false,
+        silent_door_until_ns: 0u64,
+        rotate_layer_every_ms: faults.rotate_layer_every_ms,
+        touched_keys: std.SecureMap.with_key(touched_sip),
+    })
+    let stop_flag = std.sync.Shared.new_atomic(0u64)
+    let published_slot_atom = std.sync.Shared.new_atomic(meta.from_slot)
+    let exact_slot_atom = std.sync.Shared.new_atomic(meta.from_slot)
+
+    let http_env = LsHttpServerEnv {
+        listener: move listener,
+        state: move state,
+        faults_mu: std.sync.Shared.share(faults_mu),
+        published_slot: std.sync.Shared.share(published_slot_atom),
+        exact_slot: std.sync.Shared.share(exact_slot_atom),
+        stop_flag: std.sync.Shared.share(stop_flag),
+    }
+    let http_thread = match std.sys.Thread.spawn(move http_env, std.sys.Thread.Options {}, { move e => ls_http_server_loop(move e) }) {
+        .Ok(t) => move t,
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let LsHttpServerEnv { listener: l2, state: s2, faults_mu: f2, published_slot: p2, exact_slot: e2, stop_flag: st2 } = move arg
+            std.sys.Net.close_quiet(move l2)
+            std.sync.Shared.release(move s2)
+            std.sync.Shared.release_mutex(move f2)
+            std.sync.Shared.release_atomic(move p2)
+            std.sync.Shared.release_atomic(move e2)
+            std.sync.Shared.release_atomic(move st2)
+            let _ = writer.close()
+            std.sync.Shared.release_mutex(move faults_mu)
+            std.sync.Shared.release_atomic(move stop_flag)
+            std.sync.Shared.release_atomic(move published_slot_atom)
+            std.sync.Shared.release_atomic(move exact_slot_atom)
+            return .Err("failed to spawn stand-in HTTP thread: ${error.kind}")
+        },
+    }
+
+    let pub_env = LsPubEnv {
+        case_dir: case_dir.clone(),
+        out_dir: out_dir.clone(),
+        blocks_path: move blocks_path,
+        to_layer_src: move to_src,
+        base_slot: meta.base_slot,
+        to_slot: meta.to_slot,
+        blocks_per_sec,
+        faults,
+        writer: move writer,
+        faults_mu: std.sync.Shared.share(faults_mu),
+        published_slot: std.sync.Shared.share(published_slot_atom),
+        exact_slot: std.sync.Shared.share(exact_slot_atom),
+        stop_flag: std.sync.Shared.share(stop_flag),
+    }
+    let pub_thread = match std.sys.Thread.spawn(move pub_env, std.sys.Thread.Options {}, { move e => ls_publisher_loop(move e) }) {
+        .Ok(t) => move t,
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let LsPubEnv { writer: w2, faults_mu: f2, published_slot: p2, exact_slot: e2, stop_flag: st2, .. } = move arg
+            let _ = w2.close()
+            std.sync.Shared.release_mutex(move f2)
+            std.sync.Shared.release_atomic(move p2)
+            std.sync.Shared.release_atomic(move e2)
+            std.sync.Shared.release_atomic(move st2)
+            std.sync.Shared.with(stop_flag, { a => a.store(1u64, std.sync.Ordering.Release) })
+            std.sys.Thread.join(move http_thread)
+            std.sync.Shared.release_mutex(move faults_mu)
+            std.sync.Shared.release_atomic(move stop_flag)
+            std.sync.Shared.release_atomic(move published_slot_atom)
+            std.sync.Shared.release_atomic(move exact_slot_atom)
+            return .Err("failed to spawn stand-in publisher thread: ${error.kind}")
+        },
+    }
+
+    .Ok(StandInHandle {
+        bound_port,
+        out_dir: out_dir.clone(),
+        stop_flag: move stop_flag,
+        published_slot_atom: move published_slot_atom,
+        exact_slot_atom: move exact_slot_atom,
+        faults_mu: move faults_mu,
+        http_thread: move http_thread,
+        pub_thread: move pub_thread,
+    })
+}
+
+/// Bound TCP port on `127.0.0.1`.
+pub fn StandInHandle.port(h: StandInHandle) -> u16 { h.bound_port }
+
+/// Loopback base URL (`http://127.0.0.1:<port>`).
+pub fn StandInHandle.url(h: StandInHandle) -> str { "http://127.0.0.1:${h.bound_port}" }
+
+/// Most recently published slot written into the ring.
+pub fn StandInHandle.published_slot(h: StandInHandle) -> u64 {
+    std.sync.Shared.with(h.published_slot_atom, { a => a.load(std.sync.Ordering.Acquire) })
+}
+
+/// Atomically publishes an additional snapshot layer (`src_path`) into `out_dir` and advances `exactSlot`.
+pub fn StandInHandle.publish_layer(
+    h: StandInHandle,
+    src_path: str,
+    base_slot: u64,
+    layer_slot: u64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let dest = ls_copy_layer_atomic(src_path, h.out_dir, base_slot, layer_slot)?
+    std.sync.Shared.with(h.exact_slot_atom, { a =>
+        let prev = a.load(std.sync.Ordering.Acquire)
+        if layer_slot > prev { a.store(layer_slot, std.sync.Ordering.Release) }
+    })
+    .Ok(move dest)
+}
+
+/// Clears any active account lamport tamper dynamically.
+pub fn StandInHandle.clear_tamper(h: StandInHandle) {
+    std.sync.Shared.with_mutex(h.faults_mu, { mut f =>
+        f.tamper_key = .None
+        f.tamper_add_lamports = 0
+        f.tamper_triggered = true
+    })
+}
+
+/// Stops both background threads cleanly and releases all shared resources.
+pub fn StandInHandle.stop(move h: StandInHandle) {
+    let StandInHandle {
+        bound_port: _,
+        out_dir: _,
+        stop_flag,
+        published_slot_atom,
+        exact_slot_atom,
+        faults_mu,
+        http_thread,
+        pub_thread,
+    } = move h
+    std.sync.Shared.with(stop_flag, { a => a.store(1u64, std.sync.Ordering.Release) })
+    std.sys.Thread.join(move pub_thread)
+    std.sys.Thread.join(move http_thread)
+    std.sync.Shared.release_atomic(move stop_flag)
+    std.sync.Shared.release_atomic(move published_slot_atom)
+    std.sync.Shared.release_atomic(move exact_slot_atom)
+    std.sync.Shared.release_mutex(move faults_mu)
+}
+
+/// CLI entrypoint for `svm full-replay-stand-in CASE DIR RING PORT [blocks per second]`
+/// and `svm full-replay-stand-in verify-blocks CASE REPLAY_URL MAX_BLOCKS [OMIT_SLOT]`.
+pub fn run_full_replay_standin_cli(args: [str]) -> Result<(), str> needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Env,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+} {
+    let off: u64 = if !args.is_empty() && args[0] == "full-replay-stand-in" { 1u64 } else { 0u64 }
+    if args.len() > off && args[off] == "verify-blocks" {
+        if args.len() < off + 4 || args.len() > off + 5 {
+            return .Err("usage: svm full-replay-stand-in verify-blocks CASE REPLAY_URL MAX_BLOCKS [OMIT_SLOT]")
+        }
+        let v_case = args[off + 1]
+        let v_url = args[off + 2]
+        let v_max_opt: Option<u64> = try { .Some(std.num.parse_u64(args[off + 3])?) } catch { _ => .None }
+        let .Some(v_max) = v_max_opt else {
+            return .Err("invalid MAX_BLOCKS '${args[off + 3]}'")
+        }
+        let v_omit: u64 = if args.len() > off + 4 {
+            let om_opt: Option<u64> = try { .Some(std.num.parse_u64(args[off + 4])?) } catch { _ => .None }
+            let .Some(ov) = om_opt else {
+                return .Err("invalid OMIT_SLOT '${args[off + 4]}'")
+            }
+            ov
+        } else {
+            0u64
+        }
+        let res = verify_bacc_case_http(v_case, v_url, v_max, v_omit)?
+        let line = "verify-blocks ok: start=${res.start_slot} last=${res.last_slot} blocks=${res.blocks_verified} accounts=${res.accounts_applied} rewards=${res.rewards_seen} elapsed_ms=${res.elapsed_ms}\n"
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line))
+        return .Ok(())
+    }
+    if args.len() < off + 4 || args.len() > off + 5 {
+        return .Err("usage: svm full-replay-stand-in CASE DIR RING PORT [blocks_per_sec]")
+    }
+    let case_dir = args[off]
+    let out_dir = args[off + 1]
+    let ring_path = args[off + 2]
+    let port_opt: Option<u16> = try { .Some(std.num.parse_u16(args[off + 3])?) } catch { _ => .None }
+    let .Some(port) = port_opt else {
+        return .Err("invalid PORT '${args[off + 3]}'")
+    }
+    let bps = if args.len() > off + 4 {
+        let bps_opt: Option<f64> = try { .Some(std.num.parse_f64(args[off + 4])?) } catch { _ => .None }
+        let .Some(v) = bps_opt else {
+            return .Err("invalid blocks_per_sec '${args[off + 4]}'")
+        }
+        if v > 0.0 { v } else { return .Err("blocks_per_sec must be > 0") }
+    } else {
+        LS_DEFAULT_BPS
+    }
+
+    let faults = StandInFaults {}
+    if std.sys.Env.var_non_empty("STANDIN_TAMPER_KEY") is .Some(tk) {
+        if page_key(std.bytes.of_str(tk)) is .Some(k) {
+            faults.tamper_key = .Some(k)
+        }
+    }
+    if std.sys.Env.var_non_empty("STANDIN_TAMPER_ADD") is .Some(v) {
+        faults.tamper_add_lamports = (try { std.num.parse_u64(v)? } catch { _ => 0u64 })
+    }
+    if std.sys.Env.var_non_empty("STANDIN_TAMPER_ONCE") == .Some("1") {
+        faults.tamper_once = true
+    }
+    if std.sys.Env.var_non_empty("STANDIN_DROP_TO_AFTER") is .Some(v) {
+        faults.drop_to_layer_after_slot = (try { std.num.parse_u64(v)? } catch { _ => 0u64 })
+    }
+    if std.sys.Env.var_non_empty("STANDIN_DROP_KIND7_SLOT") is .Some(v) {
+        faults.drop_kind7_slot = (try { std.num.parse_u64(v)? } catch { _ => 0u64 })
+    }
+    if std.sys.Env.var_non_empty("STANDIN_DROP_SHRED_SLOT") is .Some(v) {
+        faults.drop_shred_slot = (try { std.num.parse_u64(v)? } catch { _ => 0u64 })
+    }
+    if std.sys.Env.var_non_empty("STANDIN_RESTART_WRITER_SLOT") is .Some(v) {
+        faults.restart_writer_at_slot = (try { std.num.parse_u64(v)? } catch { _ => 0u64 })
+    }
+    if std.sys.Env.var_non_empty("STANDIN_FUTURE_SLOT") is .Some(v) {
+        faults.future_changed_slot_for_slot = (try { std.num.parse_u64(v)? } catch { _ => 0u64 })
+    }
+    if std.sys.Env.var_non_empty("STANDIN_FUTURE_VAL") is .Some(v) {
+        faults.future_changed_slot_val = (try { std.num.parse_u64(v)? } catch { _ => 0u64 })
+    }
+    if std.sys.Env.var_non_empty("STANDIN_UNKNOWN_SLOT") is .Some(v) {
+        faults.unknown_for_slot = (try { std.num.parse_u64(v)? } catch { _ => 0u64 })
+    }
+    if std.sys.Env.var_non_empty("STANDIN_SILENT_MS") is .Some(v) {
+        faults.silent_door_ms = (try { std.num.parse_u64(v)? } catch { _ => 0u64 })
+    }
+    if std.sys.Env.var_non_empty("STANDIN_SILENT_AFTER_SLOT") is .Some(v) {
+        faults.silent_door_after_slot = (try { std.num.parse_u64(v)? } catch { _ => 0u64 })
+    }
+    if std.sys.Env.var_non_empty("STANDIN_ROTATE_LAYER_MS") is .Some(v) {
+        faults.rotate_layer_every_ms = (try { std.num.parse_u64(v)? } catch { _ => 0u64 })
+    }
+    if std.sys.Env.var_non_empty("STANDIN_MAX_BLOCKS") is .Some(v) {
+        faults.max_blocks = (try { std.num.parse_u64(v)? } catch { _ => 0u64 })
+    }
+
+    let sigs = match (try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])) {
+        .Ok(w) => move w,
+        .Err(err) => return .Err("open signal watcher failed: ${err.kind}"),
+    }
+    defer { let _ = try std.sys.Signals.close(move sigs) }
+
+    let handle = StandInHandle.start(case_dir, out_dir, ring_path, port, bps, faults)?
+    defer handle.stop()
+
+    std.sys.Stdio.eprintln("full-replay-stand-in serving ${handle.url()} ring=$ring_path dir=$out_dir rate=$bps blk/s")
+    while true {
+        match (try std.sys.Signals.wait(sigs, .Some(50_000_000u64))) {
+            .Ok(.Some(_)) => break,
+            .Ok(.None) => {},
+            .Err(_) => break,
+        }
+    }
+    .Ok(())
+}

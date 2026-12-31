@@ -1,0 +1,941 @@
+/// Tests for `svm/live_ring.blood`, `svm/live_door.blood`, and `svm/live_standin.blood`:
+///   - Recorded mainnet frames (`frames-488066764/ring-1.bin`, all 65 blocks / 195 frames), if `REPLAY_CASES` names the folder that holds them
+///   - Negative/fault cases for BTAP kinds 1/6/7 and shred assembly
+///   - `LiveRingWriter` -> `LiveRingTap` round-trip, missing kind 7, missing shred, writer restart, ring overrun
+///   - `live_door` validation rules, non-local rejection, batch/chunked/stake-pagination/timeout/HTTP-error tests
+///   - `StandInHandle` end-to-end synthetic case + fault injection test
+namespace svm
+
+// ---------------------------------------------------------------------------
+// Synthetic Test Fixture Builders (prefixed `lrt_`)
+// ---------------------------------------------------------------------------
+
+priv fn lrt_make_key(seed: u8) -> Key {
+    Key { bytes: std.crypto.sha256([0x6c, 0x72, 0x74, seed]) }
+}
+
+priv fn lrt_make_bytes32(seed: u8) -> [u8; 32] {
+    std.crypto.sha256([0x42, 0x48, seed, seed ^ 0x55])
+}
+
+/// Builds a valid minimal tick part (`count=1`, `num_hashes=1`, `hash=tick_hash`, `tx_count=0`).
+priv fn lrt_make_tick_part(tick_hash: Key) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(56)
+    out.push_u64_le(1u64)
+    out.push_u64_le(1u64)
+    out.push_bytes(tick_hash.bytes)
+    out.push_u64_le(0u64)
+    out.into_vec()
+}
+
+/// Builds a valid `CaseBlock` with arbitrary data parts + final tick part.
+priv fn lrt_make_case_block(slot: u64, parent: u64, data_parts: Vec<Vec<u8>>, last_bh: Key) -> CaseBlock {
+    let parts = data_parts.clone()
+    parts.push(lrt_make_tick_part(last_bh))
+    CaseBlock {
+        slot,
+        parent,
+        made_ms: 1_798_692_674_000u64 + slot,
+        signatures: 0,
+        leader: lrt_make_key(1),
+        block_id: lrt_make_key(2),
+        bank_hash: lrt_make_bytes32(3),
+        last_blockhash: last_bh,
+        parts: move parts,
+    }
+}
+
+/// Builds a raw BTAP Kind 7 frame from explicit `(w_set, sh_idx, sh_fset, flags, payload)` shreds
+/// and explicit tick shred header for targeted negative tests.
+priv fn lrt_build_custom_kind7(
+    slot: u64,
+    tick_sh_fset: u32,
+    tick_payload: [u8],
+    shreds: [(u32, u32, u32, u8, Vec<u8>)],
+) -> Vec<u8> {
+    let tick_sh = lrg_build_raw_shred(slot, slot - 1, tick_sh_fset, tick_sh_fset, 0xc0u8, tick_payload)
+    let out = std.bytes.Bytes.with_capacity(256 + shreds.len() * 128)
+    out.push_bytes(LRG_TAP_MAGIC)
+    out.push_u32_le(0u32)
+    out.push_byte(7u8)
+    out.push_u64_le(slot)
+    out.push_u32_le(tick_sh_fset / 32u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u16_le(tick_sh.len().to_u16())
+    out.push_bytes(tick_sh)
+    out.push_byte(0u8)
+    out.push_u16_le(shreds.len().to_u16())
+    let zero32: [u8; 32] = [0u8; 32]
+    let zero64: [u8; 64] = [0u8; 64]
+    for rec in shreds {
+        let sh = lrg_build_raw_shred(slot, slot - 1, rec.1, rec.2, rec.3, rec.4)
+        out.push_u32_le(rec.0)
+        out.push_u32_le(rec.1 - rec.2)
+        out.push_bytes(zero32)
+        out.push_bytes(zero64)
+        out.push_byte(0u8)
+        out.push_u16_le(sh.len().to_u16())
+        out.push_bytes(sh)
+    }
+    out.put_u32_le(4, (out.len() - 8).to_u32())
+    out.into_vec()
+}
+
+/// Builds a tiny valid POSIX/USTAR tar entry (512B header + 512B-padded payload).
+priv fn lrt_push_tar_entry(mut tar: std.bytes.Bytes, name: str, payload: [u8]) {
+    let hdr = Vec.zeroed_u8(512)
+    let nb = std.bytes.of_str(name)
+    for i in 0..std.num.min(nb.len(), 100u64) { hdr[i] = nb[i] }
+    // mode "0000644\0"
+    let mode = b"0000644"
+    for i in 0..7 { hdr[100 + i] = mode[i] }
+    let zero_oct = b"0000000"
+    for i in 0..7 { hdr[108 + i] = zero_oct[i]; hdr[116 + i] = zero_oct[i] }
+    // size in 11 octal digits at 124..135
+    let sz = payload.len()
+    let di: u64 = 11
+    while di > 0 {
+        di -= 1
+        hdr[124 + di] = (48u64 + (sz & 7u64)).to_u8()
+        sz >>= 3
+    }
+    // mtime
+    let mt = b"00000000000"
+    for i in 0..11 { hdr[136 + i] = mt[i] }
+    // checksum spaces at 148..156
+    for i in 148..156 { hdr[i] = ' ' }
+    hdr[156] = '0' // regular file
+    let ustar = b"ustar"
+    for i in 0..5 { hdr[257 + i] = ustar[i] }
+    hdr[263] = '0'
+    hdr[264] = '0'
+    let sum: u64 = 0
+    for b in hdr { sum += b.to_u64() }
+    let ci: u64 = 6
+    while ci > 0 {
+        ci -= 1
+        hdr[148 + ci] = (48u64 + (sum & 7u64)).to_u8()
+        sum >>= 3
+    }
+    hdr[154] = 0
+    hdr[155] = ' '
+    tar.push_bytes(hdr)
+    tar.push_bytes(payload)
+    let rem = payload.len() % 512
+    if rem != 0 {
+        for _ in 0..(512 - rem) { tar.push_byte(0) }
+    }
+}
+
+/// Builds a minimal valid `AppendVec` record for one account (136B header + 8-byte aligned data).
+priv fn lrt_make_appendvec(entries: [(Key, Account)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(entries.len() * 256)
+    for pair in entries {
+        let k = pair.0
+        let acc: view Account = pair.1
+        let dlen = acc.data.len()
+        // 48B StoredMeta: write_version(8) + data_len(8) + pubkey(32)
+        out.push_u64_le(1u64)
+        out.push_u64_le(dlen)
+        out.push_bytes(k.bytes)
+        // 56B AccountMeta: lamports(8) + rent_epoch(8) + owner(32) + executable(1) + pad(7)
+        out.push_u64_le(acc.lamports)
+        out.push_u64_le(0u64)
+        out.push_bytes(acc.owner.bytes)
+        out.push_byte(if acc.executable { 1u8 } else { 0u8 })
+        for _ in 0..7 { out.push_byte(0) }
+        // 32B AccountHash (unused/zero)
+        for _ in 0..32 { out.push_byte(0) }
+        out.push_bytes(acc.data)
+        let aligned = (dlen + 7) & 0xffff_ffff_ffff_fff8u64
+        for _ in dlen..aligned { out.push_byte(0) }
+    }
+    out.into_vec()
+}
+
+/// Builds a minimal valid `from.tar` snapshot archive readable by `read_snapshot_tar_bytes`.
+priv fn lrt_make_minimal_snapshot_tar(slot: u64, accounts: [(Key, Account)]) -> Vec<u8> {
+    let vote_pk = lrt_make_key(88)
+    let node_pk = lrt_make_key(89)
+    let vote_data = mft_make_vote_v4(node_pk, node_pk, node_pk, 500u16, 500u16, .None, 256u64)
+    let votes: Vec<MftVoteSpec> = [
+        MftVoteSpec { vote_pubkey: vote_pk, node_pubkey: node_pk, stake: 1_000_000_000u64, data: move vote_data },
+    ]
+    let m = mft_encode_agave452_manifest(
+        slot,
+        slot - 1,
+        1129u64,
+        lrt_make_bytes32(10),
+        lrt_make_bytes32(11),
+        lrt_make_key(99),
+        [],
+        move votes,
+        .Some(LtHash.identity()),
+    )
+
+    let tar = std.bytes.Bytes.with_capacity(4096)
+    lrt_push_tar_entry(mut tar, "version", b"1.2.0\n")
+    lrt_push_tar_entry(mut tar, "snapshots/$slot/$slot", m)
+    lrt_push_tar_entry(mut tar, "accounts/$slot.0", lrt_make_appendvec(accounts))
+    // Two 512-byte zero blocks terminate tar archive.
+    for _ in 0..1024 { tar.push_byte(0) }
+    tar.into_vec()
+}
+
+priv fn lrt_encode_accounts_bin(entries: [(Key, Option<Account>)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(entries.len() * 128)
+    for pair in entries {
+        out.push_bytes(pair.0.bytes)
+        match pair.1 {
+            .Some(acc) => {
+                out.push_bytes(acc.owner.bytes)
+                out.push_u64_le(acc.lamports)
+                out.push_byte(if acc.executable { 1u8 } else { 0u8 })
+                out.push_byte(1u8)
+                out.push_u32_le(acc.data.len().to_u32())
+                out.push_bytes(acc.data)
+            },
+            .None => {
+                out.push_bytes(SYSTEM.bytes)
+                out.push_u64_le(0u64)
+                out.push_byte(0u8)
+                out.push_byte(0u8)
+                out.push_u32_le(0u32)
+            },
+        }
+    }
+    out.into_vec()
+}
+
+priv fn lrt_encode_blocks_bin(blocks: [CaseBlock]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(blocks.len() * 512)
+    for b in blocks {
+        out.push_bytes(b"BRB1")
+        out.push_u64_le(b.slot)
+        out.push_u64_le(b.parent)
+        out.push_u64_le(b.made_ms)
+        out.push_u64_le(b.signatures)
+        out.push_bytes(b.leader.bytes)
+        out.push_bytes(b.block_id.bytes)
+        out.push_bytes(b.bank_hash)
+        out.push_bytes(b.last_blockhash.bytes)
+        out.push_u32_le(b.parts.len().to_u32())
+        for p in b.parts {
+            out.push_u32_le(p.len().to_u32())
+            out.push_bytes(p)
+        }
+    }
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Recorded Mainnet Frames (`frames-488066764/ring-1.bin`, 65 blocks)
+// ---------------------------------------------------------------------------
+
+test "live_ring: all 65 recorded mainnet blocks of frames-488066764 assemble exact txs and last_blockhash" {
+    provide { std.sys.Host } {
+        // `REPLAY_CASES` names a folder with recorded cases. Without one there is nothing to read here.
+        let .Some(cases) = std.sys.Env.var_non_empty("REPLAY_CASES") else { return }
+        let bin_path = "$cases/frames-488066764/ring-1.bin"
+        let idx_path = "$cases/frames-488066764/ring-1.bin.txt"
+        let has_bin = (try std.sys.Fs.exists(bin_path)) is .Ok(true)
+        let has_idx = (try std.sys.Fs.exists(idx_path)) is .Ok(true)
+        if !has_bin || !has_idx { return }
+
+        let idx_text = std.sys.Fs.read_text(idx_path)?
+        let lines = idx_text.lines()
+        let entries: Vec<(u64, u64, u64, u64)> = []
+        for raw_line in lines {
+            let line = raw_line.trim()
+            if line.is_empty() { continue }
+            let cols = line.split(" ")
+            assert cols.len() >= 4
+            let kind = std.num.parse_u64(cols[0])?
+            let slot = std.num.parse_u64(cols[1])?
+            let off = std.num.parse_u64(cols[2])?
+            let flen = std.num.parse_u64(cols[3])?
+            entries.push((kind, slot, off, flen))
+        }
+        assert entries.len() == 195
+
+        let fd = std.sys.Fs.open(bin_path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+
+        let blocks_ok: u64 = 0
+        let total_txs: u64 = 0
+        let bi: u64 = 0
+        while bi < entries.len() {
+            let (k1, s1, off1, len1) = entries[bi]
+            let (k6, s6, off6, len6) = entries[bi + 1]
+            let (k7, s7, off7, len7) = entries[bi + 2]
+            assert k1 == 1 && k6 == 6 && k7 == 7
+            assert s1 == s6 && s6 == s7
+
+            let f1 = std.sys.Fs.read_exact_at(fd, off1, len1)?
+            let f6 = std.sys.Fs.read_exact_at(fd, off6, len6)?
+            let f7 = std.sys.Fs.read_exact_at(fd, off7, len7)?
+
+            let .Some((slot1, bh1, txs1)) = parse_btap_kind1_txs(f1) else { assert false; return }
+            let .Some(proof) = parse_btap_kind6(f6) else { assert false; return }
+            let .Ok((slot7, parts)) = assemble_kind7_parts(f7) else { assert false; return }
+
+            assert slot1 == s1 && proof.slot == s6 && slot7 == s7
+            assert bh1 == proof.last_blockhash
+
+            let .Ok(parsed) = parse_block_parts(parts) else { assert false; return }
+            assert parsed.txs.len() == txs1.len()
+            let ti: u64 = 0
+            while ti < txs1.len() {
+                assert std.bytes.eq(parsed.txs[ti], txs1[ti])
+                ti += 1
+            }
+            assert parsed.last_tick_hash == .Some(proof.last_blockhash)
+
+            let combined = combine_ring_block(proof, parts)
+            assert combined.slot == proof.slot
+            assert combined.parent == proof.parent
+            assert combined.last_blockhash == proof.last_blockhash
+            assert combined.parts.len() == parts.len()
+
+            blocks_ok += 1
+            total_txs += txs1.len()
+            bi += 3
+        }
+        assert blocks_ok == 65
+        assert total_txs > 0
+        std.sys.Stdio.eprintln("frames-488066764: $blocks_ok/65 blocks exact ($total_txs txs verified)")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Negative / Fault Cases for Kind 1, Kind 6, and Kind 7 Assembly
+// ---------------------------------------------------------------------------
+
+test "live_ring assemble_kind7_parts rejects missing FEC set, shred gap, duplicate, open end part, truncation, and slot mismatch" {
+    let slot: u64 = 500_000_010
+    let tick = lrt_make_tick_part(lrt_make_key(7))
+
+    // 1. Missing FEC set (set 0 absent, set 32 present, tick at 64)
+    let missing_set = lrt_build_custom_kind7(slot, 64u32, tick, [
+        (1u32, 32u32, 32u32, 0x40u8, b"hello".to_vec()),
+    ])
+    assert assemble_kind7_parts(missing_set) is .Err(_)
+
+    // 2. Shred index gap within set 0 (rel_idx 0 and 2, missing 1)
+    let gap_set = lrt_build_custom_kind7(slot, 32u32, tick, [
+        (0u32, 0u32, 0u32, 0x00u8, b"aaa".to_vec()),
+        (0u32, 2u32, 0u32, 0x40u8, b"ccc".to_vec()),
+    ])
+    assert assemble_kind7_parts(gap_set) is .Err(_)
+
+    // 3. Duplicate shred index within set 0 (two rel_idx 0)
+    let dup_set = lrt_build_custom_kind7(slot, 32u32, tick, [
+        (0u32, 0u32, 0u32, 0x00u8, b"aaa".to_vec()),
+        (0u32, 0u32, 0u32, 0x40u8, b"bbb".to_vec()),
+    ])
+    assert assemble_kind7_parts(dup_set) is .Err(_)
+
+    // 4. Open part at end of block (32 shreds in final data set with flags == 0x00)
+    let full_open: Vec<(u32, u32, u32, u8, Vec<u8>)> = []
+    for i in 0u32..32u32 {
+        full_open.push((0u32, i, 0u32, 0x00u8, b"x".to_vec()))
+    }
+    let open_end = lrt_build_custom_kind7(slot, 32u32, tick, full_open)
+    assert assemble_kind7_parts(open_end) is .Err(_)
+
+    // 5. Same 32 shreds WITH 0x40 on shred 31 succeeds!
+    full_open[31].3 = 0x40u8
+    let closed_32 = lrt_build_custom_kind7(slot, 32u32, tick, full_open)
+    let .Ok((ok_slot, ok_parts)) = assemble_kind7_parts(closed_32) else { assert false; return }
+    assert ok_slot == slot && ok_parts.len() == 2 && ok_parts[0].len() == 32 && std.bytes.eq(ok_parts[1], tick)
+
+    // 6. Truncated kind 7 frame -> Err
+    let trunc = closed_32[0..closed_32.len() - 5].to_vec()
+    assert assemble_kind7_parts(trunc) is .Err(_)
+
+    // 7. Trailing extra byte -> Err (even if header frame_len updated)
+    let trailing = closed_32.clone()
+    trailing.push(0x99u8)
+    let new_len = (trailing.len() - 8).to_u32()
+    trailing[4] = (new_len & 0xff).to_u8()
+    trailing[5] = ((new_len >> 8) & 0xff).to_u8()
+    trailing[6] = ((new_len >> 16) & 0xff).to_u8()
+    trailing[7] = ((new_len >> 24) & 0xff).to_u8()
+    assert assemble_kind7_parts(trailing) is .Err(_)
+
+    // 8. Kind 6 exact length check rejects trailing bytes
+    let blk = lrt_make_case_block(slot, slot - 1, [b"part0".to_vec()], lrt_make_key(9))
+    let (k6, _) = encode_case_block_to_kind6_kind7(blk, false)
+    assert parse_btap_kind6(k6) is .Some(_)
+    let bad_k6 = k6.clone()
+    bad_k6.push(0u8)
+    assert parse_btap_kind6(bad_k6) is .None
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: `encode_case_block_to_kind6_kind7` + `LiveRingWriter` -> `LiveRingTap`
+//         (multi-set parts, exact 32-shred part, missing kind 7, missing shred,
+//          epoch restart, and ring overrun)
+// ---------------------------------------------------------------------------
+
+test "live_ring writer -> tap round-trips multi-set blocks, detects missing kind 7, missing shred, restart, and overrun" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let ring_path = "/tmp/blood-live-ring-test-${std.perf.now_ns()}.ring"
+        defer { let _ = try std.sys.Fs.remove(ring_path) }
+
+        // Build blocks exercising:
+        //   - small part (< 1 shred)
+        //   - exact 32-shred part (32 * 995 = 31,840 bytes -> flags=0x40 required to close!)
+        //   - multi-set part (40,000 bytes -> 41 shreds across 2 FEC sets)
+        let exact32 = Vec.with_capacity<u8>(32 * 995)
+        for i in 0..(32 * 995) { exact32.push((i & 0xff).to_u8()) }
+        let multi_set = Vec.with_capacity<u8>(40_000)
+        for i in 0..40_000 { multi_set.push(((i * 7 + 3) & 0xff).to_u8()) }
+
+        let b1 = lrt_make_case_block(1001, 1000, [b"header".to_vec(), exact32.clone(), multi_set.clone()], lrt_make_key(11))
+        let b2 = lrt_make_case_block(1002, 1001, [b"small-b2".to_vec()], lrt_make_key(12))
+        let b3 = lrt_make_case_block(1003, 1002, [b"small-b3".to_vec()], lrt_make_key(13))
+        let b4 = lrt_make_case_block(1004, 1003, [b"partA".to_vec(), b"partB".to_vec()], lrt_make_key(14))
+        let b5 = lrt_make_case_block(1005, 1004, [b"post-restart".to_vec()], lrt_make_key(15))
+
+        let .Ok(writer) = LiveRingWriter.open_sized(ring_path, 4 * 1024 * 1024, 77u64) else { assert false; return }
+        defer { let _ = writer.close() }
+
+        // Publish b1 BEFORE tap starts (verifying initial catch-up from valid mcache entries!)
+        // Also publish a kind-1 dummy frame first to confirm kinds 1..5 are ignored.
+        assert writer.publish(1u8, 1001, 100, b"BTAP\x09\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00")
+        assert writer.publish_case_block(b1, 200, false, false)
+
+        let .Ok(tap) = LiveRingTap.start(ring_path) else { assert false; return }
+        defer tap.stop()
+
+        let .Some(ev1) = tap.recv_timeout(3_000) else { assert false; return }
+        match move ev1 {
+            .Block { block, .. } => {
+                assert block.slot == 1001 && block.parent == 1000
+                assert block.parts.len() == 4
+                assert std.bytes.eq(block.parts[0], b"header")
+                assert std.bytes.eq(block.parts[1], exact32)
+                assert std.bytes.eq(block.parts[2], multi_set)
+                assert std.bytes.eq(block.parts[3], b1.parts[3])
+            },
+            _ => { assert false; return },
+        }
+        assert tap.latest_slot() == 1001
+
+        // Missing kind 7 for b2 followed by normal b3 -> Incomplete(1002) then Block(1003)
+        assert writer.publish_case_block(b2, 300, true, false)
+        assert writer.publish_case_block(b3, 400, false, false)
+
+        let .Some(ev2) = tap.recv_timeout(3_000) else { assert false; return }
+        match move ev2 {
+            .Incomplete { slot, why } => {
+                assert slot == 1002 && why.contains("kind 7")
+            },
+            _ => { assert false; return },
+        }
+        let .Some(ev3) = tap.recv_timeout(3_000) else { assert false; return }
+        match move ev3 {
+            .Block { block, .. } => { assert block.slot == 1003 },
+            _ => { assert false; return },
+        }
+
+        // Missing data shred in b4 -> Incomplete(1004)
+        assert writer.publish_case_block(b4, 500, false, true)
+        let .Some(ev4) = tap.recv_timeout(3_000) else { assert false; return }
+        match move ev4 {
+            .Incomplete { slot, .. } => { assert slot == 1004 },
+            _ => { assert false; return },
+        }
+
+        // Writer restart (`reset_epoch`) -> WriterRestarted(77 -> 78) then Block(1005)
+        writer.reset_epoch(78u64)
+        let .Some(ev_rst) = tap.recv_timeout(3_000) else { assert false; return }
+        match move ev_rst {
+            .WriterRestarted { old_epoch, new_epoch } => {
+                assert old_epoch == 77 && new_epoch == 78
+            },
+            _ => { assert false; return },
+        }
+        assert writer.publish_case_block(b5, 600, false, false)
+        let .Some(ev5) = tap.recv_timeout(3_000) else { assert false; return }
+        match move ev5 {
+            .Block { block, .. } => {
+                assert block.slot == 1005 && std.bytes.eq(block.parts[0], b"post-restart")
+            },
+            _ => { assert false; return },
+        }
+
+        // Trigger ring overrun (> 256 frames in a tight burst on a separate tiny ring)
+        let ov_path = "/tmp/blood-live-ring-overrun-${std.perf.now_ns()}.ring"
+        defer { let _ = try std.sys.Fs.remove(ov_path) }
+        let .Ok(ov_w) = LiveRingWriter.open_sized(ov_path, 65_536, 10u64) else { assert false; return }
+        defer { let _ = ov_w.close() }
+        // Start tap on empty ring first so it sits at next_seq = 0.
+        let .Ok(ov_tap) = LiveRingTap.start(ov_path) else { assert false; return }
+        defer ov_tap.stop()
+        // Wait briefly so tap maps the ring at next_seq = 0.
+        std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 })
+        // Blast 600 kind-1 frames (> 256 mcache entries) without yielding -> forces mcache overrun!
+        let dummy = b"BTAP\x09\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00"
+        let fi: u64 = 0
+        while fi < 600 {
+            let _ = ov_w.publish(1u8, 2000 + fi, 1000 + fi, dummy)
+            fi += 1
+        }
+        // Then publish a real block so even if tap saw some frames before overrun, it eventually delivers block 2600.
+        let b_ov = lrt_make_case_block(2600, 2599, [b"after-ov".to_vec()], lrt_make_key(16))
+        assert ov_w.publish_case_block(b_ov, 9000, false, false)
+
+        let saw_overrun = false
+        let saw_block_2600 = false
+        let attempts: u64 = 0
+        while attempts < 20 && !saw_block_2600 {
+            match ov_tap.recv_timeout(2_000) {
+                .Some(.Overrun { lost }) => { assert lost > 0; saw_overrun = true },
+                .Some(.Block { block, .. }) => { if block.slot == 2600 { saw_block_2600 = true } },
+                .Some(_) => {},
+                .None => break,
+            }
+            attempts += 1
+        }
+        assert saw_overrun && saw_block_2600
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: `live_door` Validation, Non-Local Refusal, Chunking, Stake Paging, Timeout/HTTP Errors
+// ---------------------------------------------------------------------------
+
+test "live_ring door validates records strictly and refuses non-local URLs without touching network" {
+    let k = lrt_make_key(20)
+    let acc = Account { owner: SYSTEM, lamports: 42_000, data: [1, 2, 3], executable: false }
+
+    // Valid live account with changedSlot <= finished_slot
+    let rec_ok = DoorAccountRecord { key: k, slot: 100, known: true, exact: true, changed_slot: .Some(95), account: .Some(acc.clone()) }
+    let .Ok(.Some(got)) = door_validate_record(rec_ok, 95) else { assert false; return }
+    assert got.lamports == 42_000 && std.bytes.eq(got.data, [1, 2, 3])
+
+    // Valid known-empty account with changedSlot == None
+    let rec_empty = DoorAccountRecord { key: k, slot: 100, known: true, exact: true, changed_slot: .None, account: .None }
+    let .Ok(.None) = door_validate_record(rec_empty, 95) else { assert false; return }
+
+    // Rejects known == false
+    let rec_unk = DoorAccountRecord { key: k, slot: 100, known: false, exact: true, changed_slot: .None, account: .None }
+    assert door_validate_record(rec_unk, 95) is .Err(_)
+
+    // Rejects exact == false
+    let rec_inexact = DoorAccountRecord { key: k, slot: 100, known: true, exact: false, changed_slot: .Some(90), account: .Some(acc.clone()) }
+    assert door_validate_record(rec_inexact, 95) is .Err(_)
+
+    // Rejects changedSlot > finished_slot (from future!)
+    let rec_future = DoorAccountRecord { key: k, slot: 100, known: true, exact: true, changed_slot: .Some(96), account: .Some(acc.clone()) }
+    let .Err(why) = door_validate_record(rec_future, 95) else { assert false; return }
+    assert why.contains("future")
+
+    // Refuses non-local URLs on all endpoints
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        for bad_url in ["https://api.mainnet-beta.solana.com", "http://example.com:8090", "http://127.0.0.1@evil.com:8090"] {
+            assert door_fetch_accounts_batch(bad_url, [k], 1_000) is .Err(.NonLocalUrl { .. })
+            assert door_fetch_accounts_chunked(bad_url, [k], 1_000, 2) is .Err(.NonLocalUrl { .. })
+            assert door_fetch_stake_keys_page(bad_url, .None, 100, 1_000) is .Err(.NonLocalUrl { .. })
+        }
+    }
+}
+
+priv linear struct LrtMockDoorEnv {
+    listener: std.os.Fd
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    mode: u8 // 0 = normal (accounts + both stake shapes), 1 = HTTP 500, 2 = slow 600ms
+}
+
+priv fn lrt_mock_door_server(move env: LrtMockDoorEnv) needs { std.sys.Net, std.sys.Clock } {
+    let LrtMockDoorEnv { listener, stop_flag, mode } = move env
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    defer {
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+    let k_live = lrt_make_key(31)
+    let s1 = lrt_make_key(41)
+    let s2 = lrt_make_key(42)
+    let s3 = lrt_make_key(43)
+
+    while !ls_should_stop(stop_flag) {
+        let guest = match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(g) => move g,
+            .Err(_) => {
+                std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+                continue
+            },
+        }
+        let _ = try std.sys.Net.set_nonblocking(guest, false)
+        if ls_read_http_request(guest) is .Some((req_line, body)) {
+            if mode == 1u8 {
+                ls_send_http_json(guest, "500 Internal Server Error", b"{\"error\":\"boom\"}")
+            } else if mode == 2u8 {
+                ls_sleep_interruptible_ms(stop_flag, 600u64)
+                ls_send_http_json(guest, "200 OK", b"{}")
+            } else if req_line.starts_with("POST /state/accounts") {
+                let text = std.text.from_utf8_lossy(body)
+                let lines = text.lines()
+                let out = std.bytes.Bytes.with_capacity(256 + lines.len() * 140)
+                out.push_str("{\"slot\":500100,\"exactSlot\":500050,\"accounts\":[")
+                let idx: u64 = 0
+                for raw_l in lines {
+                    let line = raw_l.trim()
+                    if line.is_empty() { continue }
+                    if idx > 0 { out.push_byte(',') }
+                    if line == k_live.text() {
+                        out.push_str("{\"slot\":500100,\"known\":true,\"sure\":true,\"stale\":false,\"exact\":true,\"partial\":false,\"changedSlot\":500010,\"account\":{\"lamports\":777,\"owner\":\"${SYSTEM.text()}\",\"executable\":false,\"space\":4,\"dataBase64\":\"AQIDBA==\"}}")
+                    } else {
+                        out.push_str("{\"slot\":500100,\"known\":true,\"sure\":true,\"stale\":false,\"exact\":true,\"partial\":false,\"changedSlot\":null,\"account\":null}")
+                    }
+                    idx += 1
+                }
+                out.push_str("]}")
+                ls_send_http_json(guest, "200 OK", out.view_of())
+            } else if req_line.starts_with("POST /state/rpc") {
+                let bstr = std.text.from_utf8_lossy(body)
+                if bstr.contains("\"paginationKey\":\"page2\"") {
+                    // Test direct `result.{accounts, paginationKey}` shape (state/src/rpc.rs)
+                    let resp = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"accounts\":[{\"pubkey\":\"${s3.text()}\"}],\"paginationKey\":null}}"
+                    ls_send_http_json(guest, "200 OK", std.bytes.of_str(resp))
+                } else {
+                    // Test `result.context + result.value.{accounts, paginationKey}` shape
+                    let resp = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"context\":{\"slot\":500100},\"value\":{\"accounts\":[{\"pubkey\":\"${s1.text()}\"},{\"pubkey\":\"${s2.text()}\"}],\"paginationKey\":\"page2\"}}}"
+                    ls_send_http_json(guest, "200 OK", std.bytes.of_str(resp))
+                }
+            } else {
+                ls_send_http_json(guest, "404 Not Found", b"{}")
+            }
+        }
+        std.sys.Net.close_quiet(move guest)
+    }
+}
+
+priv linear struct LrtMockDoorHandle {
+    thread: std.sys.Thread<()>
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    port: u16
+}
+
+priv fn LrtMockDoorHandle.start(mode: u8) -> Result<LrtMockDoorHandle, str> needs { std.sys.Threads, std.sys.Net, std.sys.Clock } {
+    let l = match (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})) {
+        .Ok(fd) => move fd,
+        .Err(err) => return .Err("listen failed: ${err.kind}"),
+    }
+    let port = match (try std.sys.Net.local_port(l)) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move l)
+            return .Err("local_port failed: ${err.kind}")
+        },
+    }
+    let sf = std.sync.Shared.new_atomic(0u64)
+    match std.sys.Thread.spawn(
+        LrtMockDoorEnv { listener: move l, stop_flag: std.sync.Shared.share(sf), mode },
+        std.sys.Thread.Options {},
+        { move e => lrt_mock_door_server(move e) },
+    ) {
+        .Ok(th) => .Ok(LrtMockDoorHandle { thread: move th, stop_flag: move sf, port }),
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let LrtMockDoorEnv { listener: l2, stop_flag: sf2, mode: _ } = move arg
+            std.sys.Net.close_quiet(move l2)
+            std.sync.Shared.release_atomic(move sf2)
+            std.sync.Shared.release_atomic(move sf)
+            .Err("spawn failed: ${error.kind}")
+        },
+    }
+}
+
+priv fn LrtMockDoorHandle.stop(move h: LrtMockDoorHandle) {
+    let LrtMockDoorHandle { thread, stop_flag, port: _ } = move h
+    std.sync.Shared.with(stop_flag, { a => a.store(1u64, std.sync.Ordering.Release) })
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release_atomic(move stop_flag)
+}
+
+test "live_ring door fetches batch, parallel >1000 chunked batches in exact order, paginated stake keys, HTTP 500, and timeout" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        // 1. Normal mock server
+        let .Ok(m0) = LrtMockDoorHandle.start(0u8) else { assert false; return }
+        defer m0.stop()
+        let url0 = "http://127.0.0.1:${m0.port}"
+
+        // Batch fetch
+        let k_live = lrt_make_key(31)
+        let k_empty = lrt_make_key(32)
+        let .Ok(rep) = door_fetch_accounts_batch(url0, [k_live, k_empty], 3_000) else { assert false; return }
+        assert rep.slot == 500_100 && rep.exact_slot == 500_050 && rep.records.len() == 2
+        assert rep.records[0].key == k_live && rep.records[0].changed_slot == .Some(500_010)
+        let .Some(a0) = rep.records[0].account else { assert false; return }
+        assert a0.lamports == 777 && std.bytes.eq(a0.data, [1, 2, 3, 4])
+        assert rep.records[1].key == k_empty && rep.records[1].known && rep.records[1].exact && rep.records[1].account is .None
+
+        // Chunked parallel fetch (> 1,000 keys = 2,050 keys across 3 chunks)
+        let many: Vec<Key> = Vec.with_capacity(2_050)
+        let i: u64 = 0
+        while i < 2_050 {
+            if i == 0 || i == 1_000 || i == 2_049 {
+                many.push(k_live)
+            } else {
+                many.push(k_empty)
+            }
+            i += 1
+        }
+        let .Ok(creply) = door_fetch_accounts_chunked(url0, many, 5_000, 4) else { assert false; return }
+        assert creply.records.len() == 2_050 && creply.slot == 500_100 && creply.exact_slot == 500_050
+        assert creply.records[0].account is .Some(_)
+        assert creply.records[500].account is .None
+        assert creply.records[1_000].account is .Some(_)
+        assert creply.records[2_049].account is .Some(_)
+
+        // Paginated Stake keys (both `result.value` AND direct `result` shapes)
+        let .Ok(pg1) = door_fetch_stake_keys_page(url0, .None, 2, 3_000) else { assert false; return }
+        assert pg1.slot == 500_100 && pg1.keys.len() == 2
+        assert pg1.keys[0] == lrt_make_key(41) && pg1.keys[1] == lrt_make_key(42)
+        assert pg1.next_pagination_key == .Some("page2")
+
+        let .Ok(pg2) = door_fetch_stake_keys_page(url0, pg1.next_pagination_key, 2, 3_000) else { assert false; return }
+        assert pg2.keys.len() == 1 && pg2.keys[0] == lrt_make_key(43) && pg2.next_pagination_key is .None
+
+        // 2. HTTP 500 error server
+        let .Ok(m1) = LrtMockDoorHandle.start(1u8) else { assert false; return }
+        defer m1.stop()
+        assert door_fetch_accounts_batch("http://127.0.0.1:${m1.port}", [k_live], 3_000) is .Err(.Http { status: 500, .. })
+
+        // 3. Timeout server (delays 600ms vs 120ms client timeout)
+        let .Ok(m2) = LrtMockDoorHandle.start(2u8) else { assert false; return }
+        defer m2.stop()
+        assert door_fetch_accounts_batch("http://127.0.0.1:${m2.port}", [k_live], 120) is .Err(.Timeout { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: `StandInHandle` End-to-End Synthetic Case + Fault Injection
+// ---------------------------------------------------------------------------
+
+test "live_ring StandInHandle serves snapshot + accounts.bin door, paginated stake RPC, ring stream, tamper_once, and publish_layer" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let base_tmp = "/tmp/blood-live-standin-test-${std.perf.now_ns()}"
+        let case_dir = "$base_tmp/case"
+        let out_dir = "$base_tmp/layers"
+        let ring_path = "$base_tmp/btap.ring"
+        defer { let _ = try std.sys.Fs.remove_tree(base_tmp) }
+        std.sys.Fs.make_dir_all(case_dir)?
+
+        let k_from = lrt_make_key(61)
+        let k_extra = lrt_make_key(62)
+        let k_stake1 = lrt_make_key(63)
+        let k_stake2 = lrt_make_key(64)
+        let k_absent = lrt_make_key(65)
+
+        let from_tar = lrt_make_minimal_snapshot_tar(10_000, [
+            (k_from, Account { owner: SYSTEM, lamports: 1_000, data: [9, 8], executable: false }),
+            (k_stake1, Account { owner: STAKE_PROGRAM_ID, lamports: 5_000_000, data: [1, 2, 3, 4], executable: false }),
+        ])
+        std.sys.Fs.write("$case_dir/from.tar", from_tar)?
+        let to_tar = lrt_make_minimal_snapshot_tar(10_003, [
+            (k_from, Account { owner: SYSTEM, lamports: 2_000, data: [9, 8], executable: false }),
+        ])
+        std.sys.Fs.write("$case_dir/to.tar", to_tar)?
+
+        let ab = lrt_encode_accounts_bin([
+            (k_extra, .Some(Account { owner: SYSTEM, lamports: 9_999, data: [5, 6, 7], executable: false })),
+            (k_stake2, .Some(Account { owner: STAKE_PROGRAM_ID, lamports: 8_000_000, data: [4, 3], executable: false })),
+            (k_absent, .None),
+        ])
+        std.sys.Fs.write("$case_dir/accounts.bin", ab)?
+
+        let blk1 = lrt_make_case_block(10_001, 10_000, [b"blk1-p0".to_vec()], lrt_make_key(71))
+        let blk2 = lrt_make_case_block(10_002, 10_001, [b"blk2-p0".to_vec()], lrt_make_key(72))
+        let blk3 = lrt_make_case_block(10_003, 10_002, [b"blk3-p0".to_vec()], lrt_make_key(73))
+        std.sys.Fs.write("$case_dir/blocks.bin", lrt_encode_blocks_bin([blk1, blk2, blk3]))?
+        std.sys.Fs.write(
+            "$case_dir/case.json",
+            std.bytes.of_str("{\"S\":10000,\"T\":10003,\"base\":9000,\"blocks\":3,\"accounts\":3}"),
+        )?
+
+        let faults = StandInFaults {
+            tamper_key: .Some(k_extra),
+            tamper_add_lamports: 1,
+            tamper_once: true,
+            ring_dcache_size: 1024 * 1024,
+        }
+        let .Ok(standin) = StandInHandle.start(case_dir, out_dir, ring_path, 0u16, 200.0, faults) else {
+            assert false
+            return
+        }
+        defer standin.stop()
+        assert standin.port() > 0
+
+        // 1. Atomic `from` layer appeared in `out_dir` with expected prefix.
+        let listed = std.sys.Fs.list(out_dir)?
+        let saw_from_layer = false
+        for ent in listed {
+            if ent.name.starts_with("incremental-snapshot-9000-10000-") { saw_from_layer = true }
+        }
+        assert saw_from_layer
+
+        // 2. First door fetch tampers `k_extra` (+1 lamport = 10_000), returns `k_from` and absent `k_absent`.
+        let .Ok(r1) = door_fetch_accounts_batch(standin.url(), [k_from, k_extra, k_absent], 3_000) else {
+            assert false
+            return
+        }
+        assert r1.exact_slot == 10_000 && r1.records.len() == 3
+        let .Some(af) = r1.records[0].account else { assert false; return }
+        let .Some(ae1) = r1.records[1].account else { assert false; return }
+        assert af.lamports == 1_000 && ae1.lamports == 10_000 // 9_999 + 1 tamper!
+        assert r1.records[2].known && r1.records[2].exact && r1.records[2].changed_slot is .None && r1.records[2].account is .None
+
+        // Second door fetch clears tamper (`tamper_once: true`) -> returns original 9_999!
+        let .Ok(r2) = door_fetch_accounts_batch(standin.url(), [k_extra], 3_000) else { assert false; return }
+        let .Some(ae2) = r2.records[0].account else { assert false; return }
+        assert ae2.lamports == 9_999
+
+        // 3. Paginated Stake RPC returns both stake keys across 2 pages of limit=1.
+        let .Ok(sp1) = door_fetch_stake_keys_page(standin.url(), .None, 1, 3_000) else { assert false; return }
+        assert sp1.keys.len() == 1 && sp1.next_pagination_key is .Some(_)
+        let .Ok(sp2) = door_fetch_stake_keys_page(standin.url(), sp1.next_pagination_key, 1, 3_000) else { assert false; return }
+        assert sp2.keys.len() == 1 && sp2.next_pagination_key is .None
+        assert (sp1.keys[0] == k_stake1 && sp2.keys[0] == k_stake2) || (sp1.keys[0] == k_stake2 && sp2.keys[0] == k_stake1)
+
+        // 4. `LiveRingTap` receives all 3 blocks from `RING`.
+        let .Ok(tap) = LiveRingTap.start(ring_path) else { assert false; return }
+        defer tap.stop()
+        let got_slots: Vec<u64> = []
+        while got_slots.len() < 3 {
+            let .Some(ev) = tap.recv_timeout(3_000) else { assert false; return }
+            match move ev {
+                .Block { block, .. } => { got_slots.push(block.slot) },
+                _ => { assert false; return },
+            }
+        }
+        assert got_slots[0] == 10_001 && got_slots[1] == 10_002 && got_slots[2] == 10_003
+
+        // 5. `publish_layer` drops `to.tar` atomically and advances `exactSlot` to 10_003.
+        let .Ok(layer_path) = standin.publish_layer("$case_dir/to.tar", 9_000, 10_003) else { assert false; return }
+        assert (try std.sys.Fs.exists(layer_path)) is .Ok(true)
+        let .Ok(r3) = door_fetch_accounts_batch(standin.url(), [k_from], 3_000) else { assert false; return }
+        assert r3.exact_slot == 10_003
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: `StandInFaults` (drop_kind7, drop_shred, restart_writer, future/unknown/silent door, drop_to_layer)
+// ---------------------------------------------------------------------------
+
+test "live_ring StandInFaults injects ring faults, door faults, silent timeout, and automatic to-layer drop" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let base_tmp = "/tmp/blood-live-standin-faults-${std.perf.now_ns()}"
+        let case_dir = "$base_tmp/case"
+        let out_dir = "$base_tmp/layers"
+        let ring_path = "$base_tmp/btap.ring"
+        defer { let _ = try std.sys.Fs.remove_tree(base_tmp) }
+        std.sys.Fs.make_dir_all(case_dir)?
+
+        let k_from = lrt_make_key(81)
+        std.sys.Fs.write(
+            "$case_dir/from.tar",
+            lrt_make_minimal_snapshot_tar(20_000, [
+                (k_from, Account { owner: SYSTEM, lamports: 5_000, data: [1, 2], executable: false }),
+            ]),
+        )?
+        std.sys.Fs.write(
+            "$case_dir/to.tar",
+            lrt_make_minimal_snapshot_tar(20_004, [
+                (k_from, Account { owner: SYSTEM, lamports: 6_000, data: [1, 2], executable: false }),
+            ]),
+        )?
+        std.sys.Fs.write("$case_dir/accounts.bin", [])?
+
+        let b1 = lrt_make_case_block(20_001, 20_000, [b"b1".to_vec()], lrt_make_key(91))
+        let b2 = lrt_make_case_block(20_002, 20_001, [b"b2".to_vec()], lrt_make_key(92))
+        let b3 = lrt_make_case_block(20_003, 20_002, [b"b3".to_vec()], lrt_make_key(93))
+        let b4 = lrt_make_case_block(20_004, 20_003, [b"b4".to_vec()], lrt_make_key(94))
+        std.sys.Fs.write("$case_dir/blocks.bin", lrt_encode_blocks_bin([b1, b2, b3, b4]))?
+        std.sys.Fs.write(
+            "$case_dir/case.json",
+            std.bytes.of_str("{\"S\":20000,\"T\":20004,\"base\":19000,\"blocks\":4,\"accounts\":1}"),
+        )?
+
+        let faults = StandInFaults {
+            drop_kind7_slot: 20_001,
+            drop_shred_slot: 20_002,
+            restart_writer_at_slot: 20_004,
+            future_changed_slot_for_slot: 20_000,
+            future_changed_slot_val: 99_999,
+            unknown_for_slot: 20_000,
+            silent_door_ms: 450,
+            silent_door_trigger_count: 1,
+            drop_to_layer_after_slot: 20_004,
+            ring_dcache_size: 1024 * 1024,
+        }
+        // Start tap first (verifying it waits cleanly for `ring_path` to be created!).
+        let .Ok(tap) = LiveRingTap.start(ring_path) else { assert false; return }
+        defer tap.stop()
+
+        let .Ok(standin) = StandInHandle.start(case_dir, out_dir, ring_path, 0u16, 15.0, faults) else {
+            assert false
+            return
+        }
+        defer standin.stop()
+
+        // 1. Request #1 triggers silent_door_ms=450 -> 150ms client timeout fails with DoorError.Timeout!
+        assert door_fetch_accounts_batch(standin.url(), [k_from], 150) is .Err(.Timeout { .. })
+        // Request #2 triggers unknown_for_slot -> known: false, exact: false (rejected by door_validate_record)
+        let .Ok(rep_unk) = door_fetch_accounts_batch(standin.url(), [k_from], 3_000) else { assert false; return }
+        assert rep_unk.records.len() == 1 && !rep_unk.records[0].known && !rep_unk.records[0].exact
+        assert door_validate_record(rep_unk.records[0], 20_000) is .Err(_)
+        // Request #3 triggers future_changed_slot_val=99_999 (rejected by door_validate_record)
+        let .Ok(rep_fut) = door_fetch_accounts_batch(standin.url(), [k_from], 3_000) else { assert false; return }
+        assert rep_fut.records.len() == 1 && rep_fut.records[0].changed_slot == .Some(99_999)
+        assert door_validate_record(rep_fut.records[0], 20_000) is .Err(_)
+        // Request #4 succeeds cleanly!
+        let .Ok(rep_after) = door_fetch_accounts_batch(standin.url(), [k_from], 3_000) else { assert false; return }
+        assert rep_after.records.len() == 1 && rep_after.records[0].known && rep_after.records[0].exact
+        assert door_validate_record(rep_after.records[0], 20_000) is .Ok(.Some(_))
+
+        // 2. Drain ring events: verify drop_kind7 (20001), drop_shred (20002), Block (20003), WriterRestarted, Block (20004)!
+        let saw_inc_20001 = false
+        let saw_inc_20002 = false
+        let saw_blk_20003 = false
+        let saw_restart = false
+        let saw_blk_20004 = false
+        let tries: u64 = 0
+        while tries < 20 && !saw_blk_20004 {
+            match tap.recv_timeout(2_000) {
+                .Some(.Incomplete { slot, .. }) => {
+                    if slot == 20_001 { saw_inc_20001 = true }
+                    if slot == 20_002 { saw_inc_20002 = true }
+                },
+                .Some(.Block { block, .. }) => {
+                    if block.slot == 20_003 { saw_blk_20003 = true }
+                    if block.slot == 20_004 { saw_blk_20004 = true }
+                },
+                .Some(.WriterRestarted { old_epoch, new_epoch }) => {
+                    if new_epoch == old_epoch + 1 { saw_restart = true }
+                },
+                .Some(_) => {},
+                .None => break,
+            }
+            tries += 1
+        }
+        assert saw_inc_20001 && saw_inc_20002 && saw_blk_20003 && saw_restart && saw_blk_20004
+
+        // 3. Automatic `drop_to_layer_after_slot: 20_004` dropped `incremental-snapshot-19000-20004-...` into `out_dir`!
+        let saw_to_layer = false
+        let poll: u64 = 0
+        while poll < 20 && !saw_to_layer {
+            for ent in std.sys.Fs.list(out_dir)? {
+                if ent.name.starts_with("incremental-snapshot-19000-20004-") { saw_to_layer = true }
+            }
+            if !saw_to_layer { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }) }
+            poll += 1
+        }
+        assert saw_to_layer
+    }
+}

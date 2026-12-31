@@ -1,0 +1,1373 @@
+/// Agave 4.5.2 Alpenglow block footer parser, `solana-signer-store` Base2/Base3 bitmap decoders,
+/// Alpenglow & TowerBFT clock updaters, exact 2,048-byte `LtHash` bank hash, incinerator,
+/// SIMD-0232 / SIMD-0123 block fee distribution, `BlockCostTracker`, and ChaCha20 + XXH64 `LeaderSchedule`.
+///
+/// 100% pure Blood 0.0.28. All private symbols are prefixed with `ftr_` / `FTR_`.
+namespace svm
+
+// ---------------------------------------------------------------------------
+// 1. Alpenglow Consensus Program & PDA Constants
+// ---------------------------------------------------------------------------
+
+/// Alpenglow feature / PDA program ID (`A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS`).
+pub const ALPENGLOW_ID: Key = key("A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS")
+
+/// PDA `["alpenclock", ALPENGLOW_ID]` (bump 254): stores 8-byte LE `i64` block producer nanosecond clock.
+pub const NANOSECOND_CLOCK_ACCOUNT: Key = key("GaGQ2vyb3xuUwjKiq9tQQWoqhzWYh7LbiLXvqG2sUzzG")
+
+/// PDA `["vote_reward_account", ALPENGLOW_ID]` (bump 253): stores `EpochInflationAccountState`.
+pub const VOTE_REWARD_ACCOUNT_ADDR: Key = key("3vJzniWALu2qGFJ1ZY6JD3Y2ZmA5zWqmVdDX7yBXHgu7")
+
+/// PDA `["carlgration", ALPENGLOW_ID]` (bump 254): stores Alpenglow `WireBlockCertMessage` genesis cert.
+pub const GENESIS_CERTIFICATE_ACCOUNT: Key = key("42Ym56TQ7AKFThRv5nyoSABq5ZPgE2TLKo8BALZEtoU1")
+
+/// Hardcoded `Rent::default().minimum_balance(8)` in Agave 4.5.2 (`(128 + 8) * 6960 = 946_560`).
+priv const FTR_ALPENCLOCK_RENT_LAMPORTS: u64 = 946_560
+
+/// Agave `stake_weighted_timestamp` drift bounds (percentages).
+priv const FTR_DRIFT_FAST_PCT: u64 = 25
+priv const FTR_DRIFT_SLOW_PCT: u64 = 150
+
+/// Agave `CostModel` unit multipliers (`COMPUTE_UNIT_TO_US_RATIO = 30`).
+priv const FTR_COST_TX_SIG: u64 = 720
+priv const FTR_COST_SECP256K1_SIG: u64 = 6_690
+priv const FTR_COST_ED25519_SIG: u64 = 2_400
+priv const FTR_COST_SECP256R1_SIG: u64 = 4_800
+priv const FTR_COST_WRITE_LOCK: u64 = 300
+priv const FTR_COST_DATA_DIVISOR: u64 = 4
+priv const FTR_COST_PAGE_SIZE: u64 = 32_768
+priv const FTR_COST_HEAP_PER_PAGE: u64 = 8
+
+/// Agave `NUM_CONSECUTIVE_LEADER_SLOTS` and Firedancer `LEADER_SCHEDULE_HASH_SEED`.
+priv const FTR_LEADER_REPEAT: u64 = 4
+priv const FTR_LEADER_HASH_SEED: u64 = 0xDEADFACE
+
+/// Derives a Solana PDA `find_program_address(&[seed], program_id)`, returning `(pubkey, bump)`.
+pub fn derive_pda_seed(seed: [u8], program_id: Key) -> Option<(Key, u8)> {
+    let buf = Vec.with_capacity_u8(seed.len() + 1 + 32 + 21)
+    buf.push_bytes(seed)
+    let bump_pos = seed.len()
+    buf.push(255u8)
+    buf.push_bytes(program_id.bytes)
+    buf.push_str("ProgramDerivedAddress")
+    let bump: u64 = 255
+    while true {
+        buf[bump_pos] = bump.to_u8()
+        let hash = std.crypto.sha256(buf)
+        if !on_curve(hash) {
+            return .Some((Key { bytes: hash }, bump.to_u8()))
+        }
+        if bump == 0 { break }
+        bump -= 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 2. Small Internal Helpers (128-bit arithmetic, bytes, SipKey)
+// ---------------------------------------------------------------------------
+
+priv fn ftr_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0x66, 0x74, 0x72, 0x5f, 0x73, 0x76, 0x6d, 0x5f, 0x34, 0x35, 0x32, 0x5f, 0x6b, 0x65, 0x79, 0x05])
+}
+
+priv fn ftr_bytes32_at(buf: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        out[i] = buf[at + i]
+        i += 1
+    }
+    out
+}
+
+priv fn ftr_bytes96_at(buf: [u8], at: u64) -> [u8; 96] {
+    let out: [u8; 96] = [0u8; 96]
+    let i: u64 = 0
+    while i < 96 {
+        out[i] = buf[at + i]
+        i += 1
+    }
+    out
+}
+
+priv fn ftr_cmp_bytes32(a: [u8; 32], b: [u8; 32]) -> std.Ordering {
+    let i: u64 = 0
+    while i < 32 {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+        i += 1
+    }
+    .Equal
+}
+
+/// Exact unsigned 128-bit addition `(a_hi, a_lo) + (b_hi, b_lo)` saturating at `u128::MAX`.
+priv fn ftr_u128_sat_add(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> (u64, u64) {
+    let (lo, c1) = std.u64.carrying_add(a_lo, b_lo, false)
+    let (hi, c2) = std.u64.carrying_add(a_hi, b_hi, c1)
+    if c2 { (std.u64.MAX, std.u64.MAX) } else { (hi, lo) }
+}
+
+/// Exact unsigned 128-bit subtraction `(a_hi, a_lo) - (b_hi, b_lo)` saturating at `0`.
+priv fn ftr_u128_sat_sub(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> (u64, u64) {
+    let (lo, w1) = std.u64.borrowing_sub(a_lo, b_lo, false)
+    let (hi, w2) = std.u64.borrowing_sub(a_hi, b_hi, w1)
+    if w2 { (0, 0) } else { (hi, lo) }
+}
+
+/// Returns true iff unsigned 128-bit `a > b`.
+priv fn ftr_u128_gt(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> bool {
+    a_hi > b_hi || (a_hi == b_hi && a_lo > b_lo)
+}
+
+/// Exact unsigned 128-bit `a * k` saturating at `u128::MAX`.
+priv fn ftr_u128_sat_mul_u64(a_hi: u64, a_lo: u64, k: u64) -> (u64, u64) {
+    let p_lo = a_lo.mul_wide(k)
+    let p_hi = a_hi.mul_wide(k)
+    if p_hi.hi != 0 { return (std.u64.MAX, std.u64.MAX) }
+    let (hi, ov) = std.u64.carrying_add(p_lo.hi, p_hi.lo, false)
+    if ov { (std.u64.MAX, std.u64.MAX) } else { (hi, p_lo.lo) }
+}
+
+/// Exact unsigned 128-bit division `(n_hi:n_lo) / (d_hi:d_lo)` returning `(q_hi, q_lo)`.
+priv fn ftr_u128_div(n_hi: u64, n_lo: u64, d_hi: u64, d_lo: u64) -> (u64, u64) {
+    if d_hi == 0 && d_lo == 0 { return (0, 0) }
+    let q_hi: u64 = 0
+    let q_lo: u64 = 0
+    let r_hi: u64 = 0
+    let r_lo: u64 = 0
+    let i: u64 = 128
+    while i > 0 {
+        i -= 1
+        let bit = if i >= 64 { (n_hi >> (i - 64)) & 1 } else { (n_lo >> i) & 1 }
+        let r_top = r_hi >> 63
+        r_hi = (r_hi << 1) | (r_lo >> 63)
+        r_lo = (r_lo << 1) | bit
+        if r_top != 0 || r_hi > d_hi || (r_hi == d_hi && r_lo >= d_lo) {
+            let (new_lo, w) = std.u64.borrowing_sub(r_lo, d_lo, false)
+            let (new_hi, _) = std.u64.borrowing_sub(r_hi, d_hi, w)
+            r_lo = new_lo
+            r_hi = new_hi
+            if i >= 64 {
+                q_hi = q_hi | (1u64 << (i - 64))
+            } else {
+                q_lo = q_lo | (1u64 << i)
+            }
+        }
+    }
+    (q_hi, q_lo)
+}
+
+/// Exact `floor((a * b) / denom)` using 128-bit numerator and `u64` denominator.
+priv fn ftr_mul_div_u64(a: u64, b: u64, denom: u64) -> u64 {
+    if denom == 0 { return 0 }
+    let prod = a.mul_wide(b)
+    let (q_hi, q_lo) = ftr_u128_div(prod.hi, prod.lo, 0, denom)
+    if q_hi > 0 { std.u64.MAX } else { q_lo }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Agave 4.5.2 `BlockFooterV1` & `solana-signer-store` Base2/Base3 Parser
+// ---------------------------------------------------------------------------
+
+/// `VotesAggregate` inside `BlockFinalizationCert` (`entry/src/block_component.rs:324-330`).
+pub struct FooterVotesAggregate {
+    signature: [u8; 96]
+    bitmap: Vec<u8>
+}
+
+/// `BlockFinalizationCert` inside `BlockFooterV1` (`entry/src/block_component.rs:299-305`).
+/// `notar_aggregate == None` denotes fast finalization (`FinalizeFast`); `Some` denotes slow finalization.
+pub struct FooterFinalizationCert {
+    slot: u64
+    block_id: Key
+    final_aggregate: FooterVotesAggregate
+    notar_aggregate: Option<FooterVotesAggregate>
+}
+
+/// `SkipRewardCertificate` inside `BlockFooterV1` (`votor-messages/src/reward_certificate.rs:33-43`).
+pub struct FooterSkipRewardCert {
+    slot: u64
+    signature: [u8; 96]
+    bitmap: Vec<u8>
+}
+
+/// `NotarRewardCertificate` inside `BlockFooterV1` (`votor-messages/src/reward_certificate.rs:87-99`).
+pub struct FooterNotarRewardCert {
+    slot: u64
+    block_id: Key
+    signature: [u8; 96]
+    bitmap: Vec<u8>
+}
+
+/// Decoded Agave 4.5.2 `VersionedBlockFooter::V1(BlockFooterV1)`.
+pub struct BlockFooter {
+    bank_hash: [u8; 32]
+    block_producer_time_nanos: u64
+    block_user_agent: Vec<u8>
+    block_final_cert: Option<FooterFinalizationCert>
+    skip_reward_cert: Option<FooterSkipRewardCert>
+    notar_reward_cert: Option<FooterNotarRewardCert>
+}
+
+/// Canonical Solana `short_u16` decoder (rejects non-canonical trailing zeros and values > 65535).
+priv fn ftr_read_short_u16(mut r: std.bytes.Reader) -> Option<u64> {
+    let b0 = r.u8()?.to_u64()
+    if b0 < 0x80 { return .Some(b0) }
+    let b1 = r.u8()?.to_u64()
+    if b1 == 0 { return .None }
+    if b1 < 0x80 { return .Some((b0 & 0x7f) | (b1 << 7)) }
+    let b2 = r.u8()?.to_u64()
+    if b2 == 0 || b2 > 3 { return .None }
+    .Some((b0 & 0x7f) | ((b1 & 0x7f) << 7) | (b2 << 14))
+}
+
+priv fn ftr_read_votes_aggregate(mut r: std.bytes.Reader) -> Option<FooterVotesAggregate> {
+    let sig_raw = r.take(96)?
+    let sig = ftr_bytes96_at(sig_raw, 0)
+    let bm_len = r.u16_le()?.to_u64()
+    let bm = r.take(bm_len)?.to_vec()
+    .Some(FooterVotesAggregate { signature: sig, bitmap: move bm })
+}
+
+/// Parses an Agave 4.5.2 `VersionedBlockFooter` payload (starting with version byte `1u8`),
+/// handling `FixIntLen<u8>` user agent, `FixIntLen<u16>` `VotesAggregate.bitmap`, and `ShortU16`
+/// reward certificate bitmaps. Rejects truncated buffers, invalid tags, and trailing garbage bytes.
+pub fn parse_block_footer(payload: [u8]) -> Option<BlockFooter> {
+    let r = std.bytes.Reader.new(payload)
+    let version = r.u8()?
+    if version != 1u8 { return .None }
+
+    let bh_raw = r.take(32)?
+    let bank_hash = ftr_bytes32_at(bh_raw, 0)
+    let block_producer_time_nanos = r.u64_le()?
+
+    let ua_len = r.u8()?.to_u64()
+    let block_user_agent = r.take(ua_len)?.to_vec()
+
+    // Option<BlockFinalizationCert>
+    let fc_tag = r.u8()?
+    let block_final_cert: Option<FooterFinalizationCert> = if fc_tag == 0u8 {
+        .None
+    } else if fc_tag == 1u8 {
+        let slot = r.u64_le()?
+        let bid_raw = r.take(32)?
+        let block_id = key_at(bid_raw, 0)
+        let final_aggregate = ftr_read_votes_aggregate(mut r)?
+        let na_tag = r.u8()?
+        let notar_aggregate: Option<FooterVotesAggregate> = if na_tag == 0u8 {
+            .None
+        } else if na_tag == 1u8 {
+            .Some(ftr_read_votes_aggregate(mut r)?)
+        } else {
+            return .None
+        }
+        .Some(FooterFinalizationCert {
+            slot,
+            block_id,
+            final_aggregate: move final_aggregate,
+            notar_aggregate: move notar_aggregate,
+        })
+    } else {
+        return .None
+    }
+
+    // Option<SkipRewardCertificate>
+    let sr_tag = r.u8()?
+    let skip_reward_cert: Option<FooterSkipRewardCert> = if sr_tag == 0u8 {
+        .None
+    } else if sr_tag == 1u8 {
+        let slot = r.u64_le()?
+        let sig_raw = r.take(96)?
+        let signature = ftr_bytes96_at(sig_raw, 0)
+        let bm_len = ftr_read_short_u16(mut r)?
+        let bitmap = r.take(bm_len)?.to_vec()
+        .Some(FooterSkipRewardCert { slot, signature, bitmap: move bitmap })
+    } else {
+        return .None
+    }
+
+    // Option<NotarRewardCertificate>
+    let nr_tag = r.u8()?
+    let notar_reward_cert: Option<FooterNotarRewardCert> = if nr_tag == 0u8 {
+        .None
+    } else if nr_tag == 1u8 {
+        let slot = r.u64_le()?
+        let bid_raw = r.take(32)?
+        let block_id = key_at(bid_raw, 0)
+        let sig_raw = r.take(96)?
+        let signature = ftr_bytes96_at(sig_raw, 0)
+        let bm_len = ftr_read_short_u16(mut r)?
+        let bitmap = r.take(bm_len)?.to_vec()
+        .Some(FooterNotarRewardCert { slot, block_id, signature, bitmap: move bitmap })
+    } else {
+        return .None
+    }
+
+    if r.remaining() != 0 { return .None }
+
+    .Some(BlockFooter {
+        bank_hash,
+        block_producer_time_nanos,
+        block_user_agent: move block_user_agent,
+        block_final_cert: move block_final_cert,
+        skip_reward_cert: move skip_reward_cert,
+        notar_reward_cert: move notar_reward_cert,
+    })
+}
+
+/// Decodes a `solana-signer-store` Base2 bitmap (`[version=0, total_bits u16 LE, ceil(total_bits/8) LSB-first bytes]`).
+/// Returns sorted rank indices whose bit is set, or `None` on malformed header/length/overflow.
+pub fn decode_signer_bitmap_base2(bytes: [u8], max_len: u64) -> Option<Vec<u64>> {
+    if bytes.len() < 3 || bytes[0] != 0u8 { return .None }
+    let total_bits = std.bytes.load_u16_le(bytes, 1).to_u64()
+    if total_bits > max_len { return .None }
+    let expected_bytes = (total_bits + 7) / 8
+    if bytes.len() - 3 != expected_bytes { return .None }
+
+    let ranks: Vec<u64> = []
+    let i: u64 = 0
+    while i < total_bits {
+        let b = bytes[3 + (i >> 3)]
+        if ((b >> (i & 7).to_u8()) & 1u8) != 0u8 {
+            ranks.push(i)
+        }
+        i += 1
+    }
+    .Some(move ranks)
+}
+
+/// Decodes a `solana-signer-store` Base3 bitmap (`[version=1, total_bits u16 LE, ceil(total_bits/5) base-3 bytes]`).
+/// Returns `(primary_ranks, fallback_ranks)`, where digit `1` maps to primary and digit `2` maps to fallback.
+pub fn decode_signer_bitmap_base3(bytes: [u8], max_len: u64) -> Option<(Vec<u64>, Vec<u64>)> {
+    if bytes.len() < 3 || bytes[0] != 1u8 { return .None }
+    let total_bits = std.bytes.load_u16_le(bytes, 1).to_u64()
+    if total_bits > max_len { return .None }
+    let expected_chunks = (total_bits + 4) / 5
+    if bytes.len() - 3 != expected_chunks { return .None }
+
+    let base_ranks: Vec<u64> = []
+    let fallback_ranks: Vec<u64> = []
+    let c: u64 = 0
+    while c < expected_chunks {
+        let block_num = bytes[3 + c].to_u64()
+        let start = c * 5
+        let end = std.num.min(start + 5, total_bits)
+        let i = start
+        while i < end {
+            let digit = block_num % 3
+            block_num = block_num / 3
+            if digit == 1 {
+                base_ranks.push(i)
+            } else if digit == 2 {
+                fallback_ranks.push(i)
+            }
+            i += 1
+        }
+        c += 1
+    }
+    .Some((move base_ranks, move fallback_ranks))
+}
+
+// ---------------------------------------------------------------------------
+// 4. Exact Clock Updaters (Alpenglow Block Start, Alpenglow Footer, TowerBFT)
+// ---------------------------------------------------------------------------
+
+/// Writes `SysvarClock` into `store` (matching Agave `update_sysvar_account` with `inherit_lamports`
+/// and rent-exempt balance floor) and synchronizes `store.sysvars`.
+priv fn ftr_write_clock_sysvar(mut store: Store, slot: u64, clock: ClockSysvar) {
+    let data = encode_clock(clock)
+    let min_rent = std.num.max(1u64, store.rent(CLOCK_BYTES))
+    let place = store.place(CLOCK)
+    let lamports = if place != NO_PLACE {
+        std.num.max(store.kept[place].account.lamports, min_rent)
+    } else {
+        min_rent
+    }
+    store.put_at(
+        CLOCK,
+        Account { owner: SYSVAR, lamports, data: data.clone(), executable: false },
+        slot,
+    )
+    if place == NO_PLACE {
+        store.pin(CLOCK)
+    }
+    let updated = false
+    for i in 0..store.sysvars.len() {
+        if store.sysvars[i].0 == CLOCK {
+            store.sysvars[i].1 = data.clone()
+            updated = true
+            break
+        }
+    }
+    if !updated {
+        store.sysvars.push((CLOCK, move data))
+    }
+}
+
+/// Reads current `SysvarClock` from `store` (checking `store.account(CLOCK)` first, then `store.sysvar(CLOCK)`).
+priv fn ftr_read_clock_sysvar(store: Store) -> Option<ClockSysvar> {
+    if store.account(CLOCK) is .Some(acc) {
+        if acc.lamports > 0 {
+            if decode_clock(acc.data) is .Some(c) { return .Some(c) }
+        }
+    }
+    store.clock_sysvar()
+}
+
+/// Updates `SysvarClock` at the start of an Alpenglow block (`Bank::update_clock_slot_for_alpenglow`):
+/// updates `slot`, `epoch`, and `leader_schedule_epoch`, preserves parent `unix_timestamp`,
+/// and sets `epoch_start_timestamp` on epoch boundaries (or `genesis_time` at slot 0).
+pub fn update_clock_slot_for_alpenglow(mut store: Store, slot: u64, parent_epoch: u64, genesis_time: i64) {
+    store.require_known(CLOCK, slot, "footer.update_clock_slot_for_alpenglow")
+    store.require_known(SCHEDULE, slot, "footer.update_clock_slot_for_alpenglow")
+    store.require_known(RENT, slot, "footer.update_clock_slot_for_alpenglow")
+    let schedule = store.epoch_schedule()
+    let epoch = schedule.get_epoch(slot)
+    let leader_schedule_epoch = schedule.get_leader_schedule_epoch(slot)
+    let prev = ftr_read_clock_sysvar(store) ?? ClockSysvar {
+        slot: 0,
+        epoch_start_timestamp: genesis_time,
+        epoch: 0,
+        leader_schedule_epoch: 0,
+        unix_timestamp: genesis_time,
+    }
+    let unix_timestamp = if slot == 0 { genesis_time } else { prev.unix_timestamp }
+    let epoch_start_timestamp = if slot == 0 {
+        genesis_time
+    } else if parent_epoch != epoch {
+        prev.unix_timestamp
+    } else {
+        prev.epoch_start_timestamp
+    }
+    ftr_write_clock_sysvar(
+        mut store,
+        slot,
+        ClockSysvar { slot, epoch_start_timestamp, epoch, leader_schedule_epoch, unix_timestamp },
+    )
+}
+
+/// Updates `SysvarClock` from an Alpenglow block footer's nanosecond timestamp AND writes
+/// `NANOSECOND_CLOCK_ACCOUNT` (`owner = SYSTEM`, 8-byte LE `i64` `time_nanos`,
+/// `lamports = Rent::default().minimum_balance(8) = 946_560`).
+/// Returns the capitalization delta `new_lamports - old_lamports` for `NANOSECOND_CLOCK_ACCOUNT`.
+pub fn update_clock_from_footer(mut store: Store, slot: u64, parent_epoch: u64, time_nanos: i64, genesis_time: i64) -> i64 {
+    store.require_known(CLOCK, slot, "footer.update_clock_from_footer")
+    store.require_known(SCHEDULE, slot, "footer.update_clock_from_footer")
+    store.require_known(RENT, slot, "footer.update_clock_from_footer")
+    store.require_known(NANOSECOND_CLOCK_ACCOUNT, slot, "footer.update_clock_from_footer")
+    let schedule = store.epoch_schedule()
+    let epoch = schedule.get_epoch(slot)
+    let leader_schedule_epoch = schedule.get_leader_schedule_epoch(slot)
+    let unix_timestamp_s = time_nanos / 1_000_000_000
+    let prev_epoch_start = match ftr_read_clock_sysvar(store) {
+        .Some(c) => c.epoch_start_timestamp,
+        .None => genesis_time,
+    }
+    let epoch_start_timestamp = if slot == 0 {
+        genesis_time
+    } else if parent_epoch != epoch {
+        unix_timestamp_s
+    } else {
+        prev_epoch_start
+    }
+    ftr_write_clock_sysvar(
+        mut store,
+        slot,
+        ClockSysvar {
+            slot,
+            epoch_start_timestamp,
+            epoch,
+            leader_schedule_epoch,
+            unix_timestamp: unix_timestamp_s,
+        },
+    )
+
+    // Write NANOSECOND_CLOCK_ACCOUNT using Agave's hardcoded `Rent::default().minimum_balance(8)`.
+    let old_lamports = store.balance(NANOSECOND_CLOCK_ACCOUNT)
+    let new_lamports = FTR_ALPENCLOCK_RENT_LAMPORTS
+    let ns_data = Vec.with_capacity_u8(8)
+    ns_data.push_u64_le(time_nanos.cast_unsigned())
+    store.put_at(
+        NANOSECOND_CLOCK_ACCOUNT,
+        Account { owner: SYSTEM, lamports: new_lamports, data: move ns_data, executable: false },
+        slot,
+    )
+    if new_lamports >= old_lamports {
+        (new_lamports - old_lamports).to_i64()
+    } else {
+        0i64 - (old_lamports - new_lamports).to_i64()
+    }
+}
+
+/// Extracts `last_timestamp: (slot, unix_timestamp)` from any serialized Solana `VoteStateVersions`
+/// (`V1_14_11` tag=1, `V3` tag=2, or `V4` tag=3).
+priv fn ftr_vote_last_timestamp(data: [u8]) -> Option<(u64, i64)> {
+    let r = std.bytes.Reader.new(data)
+    let tag = r.u32_le()?
+    if tag == 1u32 || tag == 2u32 {
+        // V1_14_11 (tag=1) or V3 (tag=2):
+        // node_pubkey(32) + authorized_withdrawer(32) + commission(1)
+        r.skip(65)?
+        let votes_len = r.u64_le()?
+        let vote_stride = if tag == 1u32 { 12u64 } else { 13u64 }
+        if votes_len > r.remaining() / vote_stride { return .None }
+        r.skip(votes_len * vote_stride)?
+        let root_tag = r.u8()?
+        if root_tag == 1u8 { r.skip(8)? } else if root_tag != 0u8 { return .None }
+        let av_len = r.u64_le()?
+        if av_len > r.remaining() / 40 { return .None }
+        r.skip(av_len * 40)?
+        // prior_voters: CircBuf<(Pubkey, Epoch, Epoch)> = 32 * 48 + 8 (idx) + 1 (is_empty) = 1545 bytes
+        r.skip(1545)?
+        let ec_len = r.u64_le()?
+        if ec_len > r.remaining() / 24 { return .None }
+        r.skip(ec_len * 24)?
+        let ts_slot = r.u64_le()?
+        let ts_val = r.i64_le()?
+        return .Some((ts_slot, ts_val))
+    } else if tag == 3u32 {
+        // V4 (tag=3):
+        // 4*Pubkey(128) + inf_bps(2) + rev_bps(2) + pending(8) = 140 bytes
+        r.skip(140)?
+        let bls_tag = r.u8()?
+        if bls_tag == 1u8 { r.skip(48)? } else if bls_tag != 0u8 { return .None }
+        let votes_len = r.u64_le()?
+        if votes_len > r.remaining() / 13 { return .None }
+        r.skip(votes_len * 13)?
+        let root_tag = r.u8()?
+        if root_tag == 1u8 { r.skip(8)? } else if root_tag != 0u8 { return .None }
+        let av_len = r.u64_le()?
+        if av_len > r.remaining() / 40 { return .None }
+        r.skip(av_len * 40)?
+        let ec_len = r.u64_le()?
+        if ec_len > r.remaining() / 24 { return .None }
+        r.skip(ec_len * 24)?
+        let ts_slot = r.u64_le()?
+        let ts_val = r.i64_le()?
+        return .Some((ts_slot, ts_val))
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct FtrTsStake {
+    estimate: i64
+    stake: u64
+}
+
+/// Exact Agave TowerBFT `Bank::update_clock` + `stake_weighted_timestamp` updater:
+/// collects vote `last_timestamp`s within `slots_per_epoch`, computes the stake-weighted median
+/// (strict `>` of `total_stake / 2`), clamps drift to `[−25%, +150%]` relative to PoH since
+/// `first_slot_in_epoch(parent_epoch)`, enforces monotonicity `>= ancestor_timestamp`, and
+/// handles epoch boundaries and slot 0.
+pub fn update_clock_tower(
+    mut store: Store,
+    slot: u64,
+    parent_epoch: u64,
+    epoch_vote_stakes: [(Key, u64)],
+    ns_per_slot: u64,
+    genesis_time: i64,
+) {
+    store.require_known(CLOCK, slot, "footer.update_clock_tower")
+    store.require_known(SCHEDULE, slot, "footer.update_clock_tower")
+    store.require_known(RENT, slot, "footer.update_clock_tower")
+    let schedule = store.epoch_schedule()
+    let epoch = schedule.get_epoch(slot)
+    let leader_schedule_epoch = schedule.get_leader_schedule_epoch(slot)
+    let prev = ftr_read_clock_sysvar(store) ?? ClockSysvar {
+        slot: 0,
+        epoch_start_timestamp: genesis_time,
+        epoch: 0,
+        leader_schedule_epoch: 0,
+        unix_timestamp: genesis_time,
+    }
+
+    if slot == 0 {
+        ftr_write_clock_sysvar(
+            mut store,
+            0,
+            ClockSysvar {
+                slot: 0,
+                epoch_start_timestamp: genesis_time,
+                epoch,
+                leader_schedule_epoch,
+                unix_timestamp: genesis_time,
+            },
+        )
+        return
+    }
+
+    let ancestor_ts = prev.unix_timestamp
+    let unix_timestamp = ancestor_ts
+
+    // Collect valid (estimate, stake) observations from vote accounts present in `store`.
+    let seen: std.SecureMap<Key, bool> = std.SecureMap.with_key(ftr_sip_key())
+    let samples: Vec<FtrTsStake> = []
+    let total_hi: u64 = 0
+    let total_lo: u64 = 0
+    for pair in epoch_vote_stakes {
+        let vote_pk = pair.0
+        let stake = pair.1
+        if stake == 0 || seen.contains(vote_pk) { continue }
+        seen.insert(vote_pk, true)
+        store.require_known(vote_pk, slot, "footer.update_clock_tower")
+        let .Some(acc) = store.account(vote_pk) else { continue }
+        if acc.lamports == 0 || acc.owner != VOTE { continue }
+        let .Some((ts_slot, ts_val)) = ftr_vote_last_timestamp(acc.data) else { continue }
+        if ts_slot > slot { continue }
+        let slot_delta = slot - ts_slot
+        if slot_delta > schedule.slots_per_epoch { continue }
+        let offset_secs = ftr_mul_div_u64(slot_delta, ns_per_slot, 1_000_000_000)
+        let off_i64 = if offset_secs > std.i64.MAX.cast_unsigned() { std.i64.MAX } else { offset_secs.to_i64() }
+        let estimate = ts_val.saturating_add(off_i64)
+        samples.push(FtrTsStake { estimate, stake })
+        let (nh, nl) = ftr_u128_sat_add(total_hi, total_lo, 0, stake)
+        total_hi = nh
+        total_lo = nl
+    }
+
+    if total_hi != 0 || total_lo != 0 {
+        samples.sort_by({ a, b =>
+            if a.estimate < b.estimate { .Less }
+            else if a.estimate > b.estimate { .Greater }
+            else { .Equal }
+        })
+
+        // Half of total_stake (integer floor division by 2).
+        let half_hi = total_hi >> 1
+        let half_lo = (total_lo >> 1) | ((total_hi & 1) << 63)
+
+        // Merge equal timestamps (matching BTreeMap<UnixTimestamp, u128> ordering) and pick first > half.
+        let acc_hi: u64 = 0
+        let acc_lo: u64 = 0
+        let estimate: i64 = 0
+        let i: u64 = 0
+        while i < samples.len() {
+            let cur_ts = samples[i].estimate
+            let grp_hi: u64 = 0
+            let grp_lo: u64 = 0
+            while i < samples.len() && samples[i].estimate == cur_ts {
+                let (gh, gl) = ftr_u128_sat_add(grp_hi, grp_lo, 0, samples[i].stake)
+                grp_hi = gh
+                grp_lo = gl
+                i += 1
+            }
+            let (ah, al) = ftr_u128_sat_add(acc_hi, acc_lo, grp_hi, grp_lo)
+            acc_hi = ah
+            acc_lo = al
+            if ftr_u128_gt(acc_hi, acc_lo, half_hi, half_lo) {
+                estimate = cur_ts
+                break
+            }
+        }
+
+        // Drift clamp relative to epoch_start_slot = get_first_slot_in_epoch(parent_epoch).
+        let epoch_start_slot = schedule.get_first_slot_in_epoch(parent_epoch)
+        let epoch_start_ts = prev.epoch_start_timestamp
+        let poh_slots = slot.saturating_sub(epoch_start_slot)
+        let poh_ns = poh_slots.mul_wide(ns_per_slot)
+        let (poh_secs_hi, poh_secs_lo) = ftr_u128_div(poh_ns.hi, poh_ns.lo, 0, 1_000_000_000)
+        let poh_secs_i64 = if poh_secs_hi > 0 || poh_secs_lo > std.i64.MAX.cast_unsigned() {
+            std.i64.MAX
+        } else {
+            poh_secs_lo.to_i64()
+        }
+
+        let est_off_secs_u64 = estimate.cast_unsigned().saturating_sub(epoch_start_ts.cast_unsigned())
+        let est_ns = est_off_secs_u64.mul_wide(1_000_000_000)
+
+        let (fast_num_hi, fast_num_lo) = ftr_u128_sat_mul_u64(poh_ns.hi, poh_ns.lo, FTR_DRIFT_FAST_PCT)
+        let (max_fast_hi, max_fast_lo) = ftr_u128_div(fast_num_hi, fast_num_lo, 0, 100)
+        let (slow_num_hi, slow_num_lo) = ftr_u128_sat_mul_u64(poh_ns.hi, poh_ns.lo, FTR_DRIFT_SLOW_PCT)
+        let (max_slow_hi, max_slow_lo) = ftr_u128_div(slow_num_hi, slow_num_lo, 0, 100)
+
+        if ftr_u128_gt(est_ns.hi, est_ns.lo, poh_ns.hi, poh_ns.lo) {
+            let (diff_hi, diff_lo) = ftr_u128_sat_sub(est_ns.hi, est_ns.lo, poh_ns.hi, poh_ns.lo)
+            if ftr_u128_gt(diff_hi, diff_lo, max_slow_hi, max_slow_lo) {
+                let (ms_hi, ms_lo) = ftr_u128_div(max_slow_hi, max_slow_lo, 0, 1_000_000_000)
+                let ms_i64 = if ms_hi > 0 || ms_lo > std.i64.MAX.cast_unsigned() { std.i64.MAX } else { ms_lo.to_i64() }
+                estimate = epoch_start_ts.saturating_add(poh_secs_i64).saturating_add(ms_i64)
+            }
+        } else if ftr_u128_gt(poh_ns.hi, poh_ns.lo, est_ns.hi, est_ns.lo) {
+            let (diff_hi, diff_lo) = ftr_u128_sat_sub(poh_ns.hi, poh_ns.lo, est_ns.hi, est_ns.lo)
+            if ftr_u128_gt(diff_hi, diff_lo, max_fast_hi, max_fast_lo) {
+                let (mf_hi, mf_lo) = ftr_u128_div(max_fast_hi, max_fast_lo, 0, 1_000_000_000)
+                let mf_i64 = if mf_hi > 0 || mf_lo > std.i64.MAX.cast_unsigned() { std.i64.MAX } else { mf_lo.to_i64() }
+                estimate = epoch_start_ts.saturating_add(poh_secs_i64).saturating_sub(mf_i64)
+            }
+        }
+
+        // Monotonicity clamp.
+        unix_timestamp = if estimate < ancestor_ts { ancestor_ts } else { estimate }
+    }
+
+    let new_epoch_start = if parent_epoch != epoch { unix_timestamp } else { prev.epoch_start_timestamp }
+    ftr_write_clock_sysvar(
+        mut store,
+        slot,
+        ClockSysvar {
+            slot,
+            epoch_start_timestamp: new_epoch_start,
+            epoch,
+            leader_schedule_epoch,
+            unix_timestamp,
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 5. Exact Agave 4.5.2 Bank Hash (Raw 2,048B LtHash + Hard Forks), Incinerator & Fees
+// ---------------------------------------------------------------------------
+
+/// Computes the EXACT Agave 4.5.2 `Bank::hash_internal_state` bank hash:
+///   1. `h = SHA-256(parent_bank_hash || sig_count_u64_le || last_blockhash)`
+///   2. `h = SHA-256(h || raw_2048_le_bytes_of_lthash)` (raw 2,048 bytes, NOT the 32B blake3 checksum!)
+///   3. If `hard_fork_count > 0`: `h = SHA-256(h || hard_fork_count_u64_le)`
+pub fn bank_hash_agave(
+    parent_bank_hash: [u8; 32],
+    sig_count: u64,
+    last_blockhash: [u8; 32],
+    lthash: LtHash,
+    hard_fork_count: u64,
+) -> [u8; 32] {
+    let sig_bytes: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut sig_bytes, 0, sig_count)
+
+    // Step A: base hash
+    let h1 = std.crypto.Sha256.new()
+    h1.update(parent_bank_hash)
+    h1.update(sig_bytes)
+    h1.update(last_blockhash)
+    let hash = h1.finish()
+
+    // Step B: hash raw 2,048 little-endian bytes of LtHash([u16; 1024])
+    let h2 = std.crypto.Sha256.new()
+    h2.update(hash)
+    let chunk: [u8; 64] = [0u8; 64]
+    let base: u64 = 0
+    while base < LTHASH_LIMBS {
+        let j: u64 = 0
+        while j < 32 {
+            std.bytes.store_u16_le_slice(mut chunk, 2 * j, lthash.limbs[base + j])
+            j += 1
+        }
+        h2.update(chunk)
+        base += 32
+    }
+    hash = h2.finish()
+
+    // Step C: optional hard-fork count suffix (8-byte LE u64)
+    if hard_fork_count > 0 {
+        let hf_bytes: [u8; 8] = [0u8; 8]
+        std.bytes.store_u64_le_slice(mut hf_bytes, 0, hard_fork_count)
+        let h3 = std.crypto.Sha256.new()
+        h3.update(hash)
+        h3.update(hf_bytes)
+        hash = h3.finish()
+    }
+    hash
+}
+
+/// Runs Agave's `Bank::run_incinerator()`: ONLY if `incinerator_modified` is true in this slot,
+/// burns `INCINERATOR`'s balance, resets the account to empty/closed (hashing to `LtHash::identity()`),
+/// and returns the burned lamports to subtract from `capitalization`.
+pub fn run_incinerator(mut store: Store, incinerator_modified: bool) -> u64 {
+    if !incinerator_modified { return 0 }
+    store.require_known(INCINERATOR, store.slot, "footer.run_incinerator")
+    let place = store.place(INCINERATOR)
+    if place == NO_PLACE { return 0 }
+    let burned = store.kept[place].account.lamports
+    store.put_at(
+        INCINERATOR,
+        Account { owner: SYSTEM, lamports: 0, data: [], executable: false },
+        store.slot,
+    )
+    burned
+}
+
+/// Outcome of Agave 4.5.2 block fee distribution (`runtime/src/bank/fee_distribution.rs`).
+@derive(Copy, Eq, Show)
+pub struct BlockFeeOutcome {
+    total_burned: u64
+    validator_credited: u64
+    delegator_credited: u64
+    incinerator_touched: bool
+}
+
+/// Validates whether a V4 vote account buffer is eligible for `VoteStateViewMut::new_v4`
+/// (`data.len() >= 144` and version tag == `3u32` LE at offset 0, with `pending_delegator_rewards` at 136..144).
+priv fn ftr_is_vote_v4_header(data: [u8]) -> bool {
+    if data.len() < 144 { return false }
+    std.bytes.load_u32_le(data, 0) == 3u32
+}
+
+/// Distributes slot transaction fees per Agave 4.5.2 `runtime/src/bank/fee_distribution.rs`:
+/// - Burns `base_fees * burn_percent / 100`; deposits remainder + 100% of `priority_fees`.
+/// - Supports SIMD-0232 `custom_collector` (including `leader_vote` bypass, `INCINERATOR` bypass,
+///   system-owner check, reserved-key check, and rent-exemption / SIMD-0392 `relax_rent` check).
+/// - Supports SIMD-0123 `block_rev_sharing` commission split, crediting `delegator_fee` to
+///   `leader_vote`'s lamports and `VoteStateV4.pending_delegator_rewards` (offset 136..144).
+pub fn distribute_block_fees_agave(
+    mut store: Store,
+    slot: u64,
+    base_fees: u64,
+    priority_fees: u64,
+    leader_id: Key,
+    leader_vote: Key,
+    collector_id: Key,
+    commission_bps: u16,
+    custom_collector: bool,
+    block_rev_sharing: bool,
+    relax_rent: bool,
+    burn_percent: u8,
+) -> BlockFeeOutcome {
+    let bp = if burn_percent > 100u8 { 100u64 } else { burn_percent.to_u64() }
+    let base_burn = ftr_mul_div_u64(base_fees, bp, 100)
+    let deposit = priority_fees.saturating_add(base_fees.saturating_sub(base_burn))
+    if deposit == 0 {
+        return BlockFeeOutcome {
+            total_burned: base_burn,
+            validator_credited: 0,
+            delegator_credited: 0,
+            incinerator_touched: false,
+        }
+    }
+
+    let eff_collector = if custom_collector { collector_id } else { leader_id }
+    let eff_bps: u16 = if custom_collector { commission_bps } else { 10_000u16 }
+
+    let validator_fee: u64 = deposit
+    let delegator_fee: u64 = 0
+    if block_rev_sharing {
+        let clamped = if eff_bps > 10_000u16 { 10_000u64 } else { eff_bps.to_u64() }
+        validator_fee = ftr_mul_div_u64(deposit, clamped, 10_000)
+        delegator_fee = deposit - validator_fee
+    }
+
+    store.require_known(RENT, slot, "footer.distribute_block_fees")
+    let rent = store.rent_sysvar()
+    let validator_credited: u64 = 0
+    let validator_burn: u64 = 0
+    let incinerator_touched = false
+
+    if validator_fee > 0 {
+        store.require_known(eff_collector, slot, "footer.distribute_block_fees")
+        let acc = store.account(eff_collector) ?? Account {
+            owner: SYSTEM,
+            lamports: 0,
+            data: [],
+            executable: false,
+        }
+        let pre_lamports = acc.lamports
+        if pre_lamports > std.u64.MAX - validator_fee {
+            validator_burn = validator_fee
+        } else {
+            let post_lamports = pre_lamports + validator_fee
+            let min_bal = rent.minimum_balance(acc.data.len())
+            let ok = if custom_collector {
+                if eff_collector == leader_vote {
+                    true
+                } else if acc.owner != SYSTEM || eff_collector.reserved() {
+                    false
+                } else if eff_collector == INCINERATOR {
+                    true
+                } else {
+                    post_lamports >= min_bal || (relax_rent && pre_lamports != 0)
+                }
+            } else {
+                acc.owner == SYSTEM && (post_lamports >= min_bal || (relax_rent && pre_lamports != 0))
+            }
+            if ok {
+                acc.lamports = post_lamports
+                store.put_at(eff_collector, move acc, slot)
+                validator_credited = validator_fee
+                if eff_collector == INCINERATOR {
+                    incinerator_touched = true
+                }
+            } else {
+                validator_burn = validator_fee
+            }
+        }
+    }
+
+    let delegator_credited: u64 = 0
+    let delegator_burn: u64 = 0
+    if delegator_fee > 0 {
+        let stored = false
+        store.require_known(leader_vote, slot, "footer.distribute_block_fees")
+        if store.account(leader_vote) is .Some(v_acc) {
+            if v_acc.lamports > 0
+                && v_acc.owner == VOTE
+                && ftr_is_vote_v4_header(v_acc.data)
+            {
+                let prev_pending = std.bytes.load_u64_le(v_acc.data, 136)
+                if prev_pending <= std.u64.MAX - delegator_fee
+                    && v_acc.lamports <= std.u64.MAX - delegator_fee
+                {
+                    v_acc.data.put_u64_le(136, prev_pending + delegator_fee)
+                    v_acc.lamports += delegator_fee
+                    store.put_at(leader_vote, move v_acc, slot)
+                    delegator_credited = delegator_fee
+                    stored = true
+                }
+            }
+        }
+        if !stored {
+            delegator_burn = delegator_fee
+        }
+    }
+
+    let total_burned = base_burn.saturating_add(validator_burn).saturating_add(delegator_burn)
+    BlockFeeOutcome {
+        total_burned,
+        validator_credited,
+        delegator_credited,
+        incinerator_touched,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Exact Agave `BlockCostTracker` (`cost-model/src/`)
+// ---------------------------------------------------------------------------
+
+/// Per-block compute, writable-account, and data-allocation cost tracker matching Agave `CostTracker`.
+pub struct BlockCostTracker {
+    block_cost: u64
+    allocated_data: u64
+    account_costs: std.SecureMap<Key, u64>
+    block_limit: u64
+    account_limit: u64
+    allocated_limit: u64
+}
+
+/// Creates a fresh `BlockCostTracker` with the given `(block_limit, account_limit, allocated_limit)`.
+pub fn BlockCostTracker.new(block_limit: u64, account_limit: u64, allocated_limit: u64) -> BlockCostTracker {
+    BlockCostTracker {
+        block_cost: 0,
+        allocated_data: 0,
+        account_costs: std.SecureMap.with_key(ftr_sip_key()),
+        block_limit,
+        account_limit,
+        allocated_limit,
+    }
+}
+
+/// Computes the Agave `CostModel` executed transaction cost with separate un-demoted
+/// `num_write_locks` (used for `write_lock_cost`) and demoted `write_keys` (used for per-account
+/// limit tracking), matching `CostModel::calculate_cost_for_executed_transaction` + `CostTracker::try_add`.
+pub fn BlockCostTracker.try_add_tx_exact(
+    mut ct: BlockCostTracker,
+    tx_sigs: u64,
+    ed_sigs: u64,
+    k1_sigs: u64,
+    r1_sigs: u64,
+    num_write_locks: u64,
+    write_keys: [Key],
+    ix_data_bytes: u64,
+    executed_units: u64,
+    loaded_bytes: u64,
+    allocated_bytes: u64,
+) -> bool {
+    let sig_cost = tx_sigs.saturating_mul(FTR_COST_TX_SIG)
+        .saturating_add(k1_sigs.saturating_mul(FTR_COST_SECP256K1_SIG))
+        .saturating_add(ed_sigs.saturating_mul(FTR_COST_ED25519_SIG))
+        .saturating_add(r1_sigs.saturating_mul(FTR_COST_SECP256R1_SIG))
+
+    // Deduplicate writable keys (sanitized transactions have unique write locks).
+    let uniq_writes: Vec<Key> = Vec.with_capacity(write_keys.len())
+    for k in write_keys {
+        let dup = false
+        for u in uniq_writes {
+            if u == k { dup = true; break }
+        }
+        if !dup { uniq_writes.push(k) }
+    }
+
+    let write_lock_cost = num_write_locks.saturating_mul(FTR_COST_WRITE_LOCK)
+    let data_bytes_cost = ((ix_data_bytes & 0xffffu64) / FTR_COST_DATA_DIVISOR)
+    let loaded_pages = loaded_bytes.saturating_add(FTR_COST_PAGE_SIZE - 1) / FTR_COST_PAGE_SIZE
+    let loaded_cost = loaded_pages.saturating_mul(FTR_COST_HEAP_PER_PAGE)
+    let tx_cost = sig_cost
+        .saturating_add(write_lock_cost)
+        .saturating_add(data_bytes_cost)
+        .saturating_add(executed_units)
+        .saturating_add(loaded_cost)
+
+    // 1. Block cost limit
+    if tx_cost > ct.block_limit || ct.block_cost > ct.block_limit - tx_cost {
+        return false
+    }
+    // 2. Single-transaction vs account limit
+    if tx_cost > ct.account_limit {
+        return false
+    }
+    // 3. Allocated data limit
+    if allocated_bytes > ct.allocated_limit || ct.allocated_data > ct.allocated_limit - allocated_bytes {
+        return false
+    }
+    // 4. Every writable account limit
+    for k in uniq_writes {
+        let prev = ct.account_costs.get(k) ?? 0u64
+        if prev > ct.account_limit - tx_cost {
+            return false
+        }
+    }
+
+    // Commit atomically.
+    ct.block_cost += tx_cost
+    ct.allocated_data += allocated_bytes
+    for k in uniq_writes {
+        let prev = ct.account_costs.get(k) ?? 0u64
+        ct.account_costs.insert(k, prev + tx_cost)
+    }
+    true
+}
+
+/// Computes the Agave `CostModel` executed transaction cost and atomically tries to add it to `ct`.
+/// Returns `true` and commits the cost update iff block, per-account, and allocation limits all pass.
+pub fn BlockCostTracker.try_add_tx(
+    mut ct: BlockCostTracker,
+    tx_sigs: u64,
+    ed_sigs: u64,
+    k1_sigs: u64,
+    r1_sigs: u64,
+    write_keys: [Key],
+    ix_data_bytes: u64,
+    executed_units: u64,
+    loaded_bytes: u64,
+    allocated_bytes: u64,
+) -> bool {
+    let uniq_writes: Vec<Key> = Vec.with_capacity(write_keys.len())
+    for k in write_keys {
+        let dup = false
+        for u in uniq_writes {
+            if u == k { dup = true; break }
+        }
+        if !dup { uniq_writes.push(k) }
+    }
+    ct.try_add_tx_exact(
+        tx_sigs,
+        ed_sigs,
+        k1_sigs,
+        r1_sigs,
+        uniq_writes.len(),
+        uniq_writes,
+        ix_data_bytes,
+        executed_units,
+        loaded_bytes,
+        allocated_bytes,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 7. Pure-Blood ChaCha20Rng + Agave `WeightedU64Index` + `LeaderSchedule` (XXH64)
+// ---------------------------------------------------------------------------
+
+@inline(always) @overflow(wrap)
+priv fn ftr_rotl32(x: u32, r: u32) -> u32 {
+    (x << r) | (x >> (32 - r))
+}
+
+/// Pure-Blood `rand_chacha::ChaCha20Rng` matching `rand_chacha 0.9.0` (20 rounds, 64-bit LE block counter, 0 nonce).
+priv struct FtrChaCha20 {
+    key: [u32; 8]
+    counter: u64
+    buf: [u32; 16]
+    idx: u64
+}
+
+priv fn ftr_chacha_from_seed(seed: [u8; 32]) -> FtrChaCha20 {
+    let key: [u32; 8] = [0u32; 8]
+    let i: u64 = 0
+    while i < 8 {
+        key[i] = std.bytes.load_u32_le(seed, 4 * i)
+        i += 1
+    }
+    FtrChaCha20 { key, counter: 0, buf: [0u32; 16], idx: 16 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn ftr_chacha_qr(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    x[a] = x[a] + x[b]
+    x[d] = ftr_rotl32(x[d] ^ x[a], 16)
+    x[c] = x[c] + x[d]
+    x[b] = ftr_rotl32(x[b] ^ x[c], 12)
+    x[a] = x[a] + x[b]
+    x[d] = ftr_rotl32(x[d] ^ x[a], 8)
+    x[c] = x[c] + x[d]
+    x[b] = ftr_rotl32(x[b] ^ x[c], 7)
+}
+
+@overflow(wrap)
+priv fn ftr_chacha_refill(mut rng: FtrChaCha20) {
+    let init: [u32; 16] = [
+        0x6170_7865u32, 0x3320_646eu32, 0x7962_2d32u32, 0x6b20_6574u32,
+        rng.key[0], rng.key[1], rng.key[2], rng.key[3],
+        rng.key[4], rng.key[5], rng.key[6], rng.key[7],
+        rng.counter.to_u32(), (rng.counter >> 32).to_u32(), 0u32, 0u32,
+    ]
+    let x = init
+    let r: u64 = 0
+    while r < 10 {
+        // Column rounds
+        ftr_chacha_qr(mut x, 0, 4, 8, 12)
+        ftr_chacha_qr(mut x, 1, 5, 9, 13)
+        ftr_chacha_qr(mut x, 2, 6, 10, 14)
+        ftr_chacha_qr(mut x, 3, 7, 11, 15)
+        // Diagonal rounds
+        ftr_chacha_qr(mut x, 0, 5, 10, 15)
+        ftr_chacha_qr(mut x, 1, 6, 11, 12)
+        ftr_chacha_qr(mut x, 2, 7, 8, 13)
+        ftr_chacha_qr(mut x, 3, 4, 9, 14)
+        r += 1
+    }
+    let i: u64 = 0
+    while i < 16 {
+        rng.buf[i] = x[i] + init[i]
+        i += 1
+    }
+    rng.counter = rng.counter + 1
+    rng.idx = 0
+}
+
+priv fn ftr_chacha_next_u64(mut rng: FtrChaCha20) -> u64 {
+    if rng.idx >= 16 {
+        ftr_chacha_refill(mut rng)
+    }
+    let lo = rng.buf[rng.idx].to_u64()
+    let hi = rng.buf[rng.idx + 1].to_u64()
+    rng.idx += 2
+    lo | (hi << 32)
+}
+
+/// Agave `UniformU64Sampler::new_like_instance_sample` + `.sample(rng)`.
+priv fn ftr_uniform_u64_zone(range_end: u64) -> u64 {
+    // `(u64::MAX - range_end + 1) % range_end`: compute via 128-bit or modular trick so `range_end == 1` doesn't overflow.
+    let diff = std.u64.MAX - range_end
+    let ints_to_reject = if diff == std.u64.MAX {
+        0u64
+    } else {
+        (diff + 1) % range_end
+    }
+    std.u64.MAX - ints_to_reject
+}
+
+priv fn ftr_uniform_u64_sample(mut rng: FtrChaCha20, range_end: u64, zone: u64) -> u64 {
+    while true {
+        let x = ftr_chacha_next_u64(mut rng)
+        let prod = x.mul_wide(range_end)
+        if prod.lo <= zone {
+            return prod.hi
+        }
+    }
+    0
+}
+
+/// Public helper exposing Agave's `ChaChaRng` + `WeightedU64Index` sampler directly for unit verification.
+pub fn chacha_weighted_sample_indices(seed: [u8; 32], weights: [u64], count: u64) -> Option<Vec<u64>> {
+    if weights.is_empty() { return .None }
+    let prefix: Vec<u64> = Vec.with_capacity(weights.len() - 1)
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < weights.len() {
+        let w = weights[i]
+        if total > std.u64.MAX - w { return .None }
+        total += w
+        if i + 1 < weights.len() {
+            prefix.push(total)
+        }
+        i += 1
+    }
+    if total == 0 { return .None }
+    let zone = ftr_uniform_u64_zone(total)
+    let rng = ftr_chacha_from_seed(seed)
+    let out: Vec<u64> = Vec.with_capacity(count)
+    let k: u64 = 0
+    while k < count {
+        let chosen = ftr_uniform_u64_sample(mut rng, total, zone)
+        // partition_point(|w| *w <= chosen): first index where prefix[idx] > chosen
+        let lo: u64 = 0
+        let hi = prefix.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if prefix[mid] <= chosen { lo = mid + 1 } else { hi = mid }
+        }
+        out.push(lo)
+        k += 1
+    }
+    .Some(move out)
+}
+
+@derive(Copy)
+priv struct FtrLeaderStake {
+    vote_address: Key
+    node_id: Key
+    stake: u64
+}
+
+@derive(Copy)
+priv struct FtrRotEntry {
+    pk: Key
+    rot_idx: u64
+}
+
+/// Output of `compute_leader_schedule` matching Firedancer / Agave `LeaderScheduleEffects`.
+/// `slot_leaders` holds one `(node_pubkey, vote_pubkey)` entry per 4-slot rotation (`leaders_slot_cnt / 4`).
+pub struct LeaderScheduleHashResult {
+    leaders_epoch: u64
+    leaders_slot0: u64
+    leaders_slot_cnt: u64
+    leader_pub_cnt: u64
+    leaders_sched_cnt: u64
+    hash: [u8; 16]
+    slot_leaders: Vec<(Key, Key)>
+}
+
+/// Returns the `(node_pubkey, vote_pubkey)` leader for slot offset `slot_offset` within the epoch.
+pub fn LeaderScheduleHashResult.leader_at(res: view LeaderScheduleHashResult, slot_offset: u64) -> Option<(Key, Key)> {
+    if res.slot_leaders.is_empty() || res.leaders_slot_cnt == 0 { return .None }
+    let idx = (slot_offset % res.leaders_slot_cnt) / FTR_LEADER_REPEAT
+    if idx >= res.slot_leaders.len() { return .None }
+    .Some(res.slot_leaders[idx])
+}
+
+/// Computes the exact Agave 4.5.2 vote-keyed `LeaderSchedule` and Firedancer `XXH64(0xDEADFACE)`
+/// 16-byte `leader_schedule_hash` for `epoch`.
+///
+/// `vote_stakes` entries are `(vote_pubkey, node_pubkey, stake)`.
+/// `slot_leaders` returns one `(node_pubkey, vote_pubkey)` per 4-slot rotation (matching Agave `SlotLeader`).
+pub fn compute_leader_schedule(
+    epoch: u64,
+    schedule: EpochSchedule,
+    vote_stakes: [(Key, Key, u64)],
+) -> LeaderScheduleHashResult {
+    let slot0 = schedule.get_first_slot_in_epoch(epoch)
+    let slot_cnt = schedule.get_slots_in_epoch(epoch)
+
+    // Filter stake > 0
+    let filtered: Vec<FtrLeaderStake> = []
+    for entry in vote_stakes {
+        if entry.2 > 0 {
+            filtered.push(FtrLeaderStake { vote_address: entry.0, node_id: entry.1, stake: entry.2 })
+        }
+    }
+
+    if filtered.is_empty() || slot_cnt == 0 {
+        return LeaderScheduleHashResult {
+            leaders_epoch: epoch,
+            leaders_slot0: slot0,
+            leaders_slot_cnt: slot_cnt,
+            leader_pub_cnt: 0,
+            leaders_sched_cnt: slot_cnt,
+            hash: [0u8; 16],
+            slot_leaders: [],
+        }
+    }
+
+    // Sort descending by stake, tie-broken descending by vote_address (exact Agave `sort_stakes`).
+    filtered.sort_by({ l, r =>
+        if r.stake < l.stake { .Less }
+        else if r.stake > l.stake { .Greater }
+        else { ftr_cmp_bytes32(r.vote_address.bytes, l.vote_address.bytes) }
+    })
+
+    // Dedup consecutive equal (stake, vote_address).
+    let deduped: Vec<FtrLeaderStake> = Vec.with_capacity(filtered.len())
+    for item in filtered {
+        if deduped.is_empty() {
+            deduped.push(item)
+        } else {
+            let prev = deduped[deduped.len() - 1]
+            if prev.stake != item.stake || prev.vote_address != item.vote_address {
+                deduped.push(item)
+            }
+        }
+    }
+
+    // Build prefix sums for WeightedU64Index.
+    let prefix: Vec<u64> = Vec.with_capacity(deduped.len() - 1)
+    let total_weight: u64 = 0
+    let wi: u64 = 0
+    while wi < deduped.len() {
+        total_weight = total_weight.saturating_add(deduped[wi].stake)
+        if wi + 1 < deduped.len() {
+            prefix.push(total_weight)
+        }
+        wi += 1
+    }
+
+    let seed: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_le_slice(mut seed, 0, epoch)
+    let rng = ftr_chacha_from_seed(seed)
+    let zone = ftr_uniform_u64_zone(total_weight)
+
+    let rotations = if slot_cnt % FTR_LEADER_REPEAT == 0 {
+        slot_cnt / FTR_LEADER_REPEAT
+    } else {
+        (slot_cnt + FTR_LEADER_REPEAT - 1) / FTR_LEADER_REPEAT
+    }
+    let slot_leaders: Vec<(Key, Key)> = Vec.with_capacity(rotations)
+    let rot_entries: Vec<FtrRotEntry> = Vec.with_capacity(rotations)
+
+    let ri: u64 = 0
+    while ri < rotations {
+        let chosen = ftr_uniform_u64_sample(mut rng, total_weight, zone)
+        let lo: u64 = 0
+        let hi = prefix.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if prefix[mid] <= chosen { lo = mid + 1 } else { hi = mid }
+        }
+        let picked = deduped[lo]
+        slot_leaders.push((picked.node_id, picked.vote_address))
+        rot_entries.push(FtrRotEntry { pk: picked.node_id, rot_idx: ri })
+        ri += 1
+    }
+
+    // Exact Firedancer / Agave `hash_epoch_leaders(&schedule_pubkeys, 0xDEADFACE, &mut out)`.
+    rot_entries.sort_by({ a, b =>
+        let c = ftr_cmp_bytes32(a.pk.bytes, b.pk.bytes)
+        if c != .Equal { c }
+        else if a.rot_idx < b.rot_idx { .Less }
+        else if a.rot_idx > b.rot_idx { .Greater }
+        else { .Equal }
+    })
+
+    let sched_mapped: Vec<u32> = Vec.filled<u32>(rotations, 0u32)
+    let pub_bytes = Vec.with_capacity_u8(rotations * 32)
+    let uniq_cnt: u64 = 0
+    let has_prev = false
+    let prev_pk = SYSTEM
+
+    for e in rot_entries {
+        if !has_prev || e.pk != prev_pk {
+            uniq_cnt += 1
+            prev_pk = e.pk
+            has_prev = true
+            pub_bytes.push_bytes(e.pk.bytes)
+        }
+        sched_mapped[e.rot_idx] = (uniq_cnt - 1).to_u32()
+    }
+
+    let sched_bytes = Vec.with_capacity_u8(rotations * 4)
+    for idx_u32 in sched_mapped {
+        sched_bytes.push_u32_le(idx_u32)
+    }
+
+    let h1 = xxh64(pub_bytes, FTR_LEADER_HASH_SEED)
+    let h2 = xxh64(sched_bytes, FTR_LEADER_HASH_SEED)
+    let hash: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut hash, 0, h1)
+    std.bytes.store_u64_le_slice(mut hash, 8, h2)
+
+    LeaderScheduleHashResult {
+        leaders_epoch: epoch,
+        leaders_slot0: slot0,
+        leaders_slot_cnt: slot_cnt,
+        leader_pub_cnt: uniq_cnt,
+        leaders_sched_cnt: slot_cnt,
+        hash,
+        slot_leaders: move slot_leaders,
+    }
+}

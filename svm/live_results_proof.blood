@@ -1,0 +1,401 @@
+/// Holds the results of the full replay against those of the engine behind the prices:
+/// replays a recorded mainnet case (`from.tar[.zst]`, `accounts.bin`, `blocks.bin`) with
+/// `record_results = true` on `StrictWorkerPool`, wraps each block's `BRES` v1 payload via
+/// `lres_wrap_bres_page`, and compares every transaction byte-for-byte against `results.bin`
+/// using `lres_compare_bres_blocks`, reporting wall-clock ms/block and every non-`NO_SUM` diff.
+///
+/// 100% pure Blood 0.0.28. All private symbols are prefixed with `lrp_` / `LRP_` / `Lrp`.
+namespace svm
+
+// ---------------------------------------------------------------------------
+// Constants & Private Helpers
+// ---------------------------------------------------------------------------
+
+priv const LRP_B58_ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+priv const LRP_BRES_MIN_PAGE_LEN: u64 = 16 + 65
+
+priv struct LrpBootState {
+    from_slot: u64
+    bank: Bank
+    rstate: FrReplayState
+    hard_forks: Vec<(u64, u64)>
+}
+
+priv fn lrp_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x6c, 0x72, 0x70, 0x5f, 0x70, 0x72, 0x6f, 0x6f,
+        0x66, 0x5f, 0x34, 0x5f, 0x62, 0x72, 0x65, 0x73,
+    ])
+}
+
+/// Encodes a 64-byte Solana Ed25519 transaction signature into canonical base58.
+pub fn lrp_base58_64(sig: [u8; 64]) -> str {
+    let digits: Vec<u8> = Vec.with_capacity(88)
+    for b in sig {
+        let carry = b.to_u32()
+        let i: u64 = 0
+        while i < digits.len() {
+            carry += digits[i].to_u32() << 8
+            digits[i] = (carry % 58u32).to_u8()
+            carry = carry / 58u32
+            i += 1
+        }
+        while carry > 0u32 {
+            digits.push((carry % 58u32).to_u8())
+            carry = carry / 58u32
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(88)
+    for b in sig {
+        if b != 0u8 { break }
+        out.push_byte('1')
+    }
+    let j = digits.len()
+    while j > 0 {
+        j -= 1
+        out.push_byte(LRP_B58_ALPHABET.byte(digits[j].to_u64()))
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn lrp_trim_slash(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let end = raw.len()
+    while end > 1 && (raw[end - 1] == '/' || raw[end - 1] == '\\') {
+        end -= 1
+    }
+    std.text.from_utf8_lossy(raw.view_of()[0..end])
+}
+
+priv fn lrp_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(yes) => yes,
+        .Err(_) => false,
+    }
+}
+
+priv fn lrp_fs_read(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => .Ok(move bytes),
+        .Err(err) => .Err("read $path failed: ${err.kind}"),
+    }
+}
+
+priv fn lrp_println(line: str) -> Result<(), str> needs { std.sys.Stdio } {
+    let buf = std.bytes.of_str("$line\n")
+    match (try std.sys.Stdio.write_out(buf)) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err("stdout write failed: ${err.kind}"),
+    }
+}
+
+priv fn lrp_join_fields(fields: [str]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 0
+    while i < fields.len() {
+        if i > 0 { buf.push_byte(',') }
+        buf.push_str(fields[i])
+        i += 1
+    }
+    std.bytes.Bytes.into_str(move buf) ?? ""
+}
+
+priv fn lrp_format_ms_from_ns(total_ns: u64, count: u64) -> str {
+    if count == 0 { return "0.00" }
+    let avg_centims = (total_ns / count) / 10_000u64
+    let whole = avg_centims / 100u64
+    let frac = avg_centims % 100u64
+    if frac < 10u64 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+/// Reads the `slot` field from a raw `/market/results/` `BRES` v1 page without decoding transactions.
+priv fn lrp_extract_bres_page_slot(page: [u8]) -> Result<u64, str> {
+    if page.len() < LRP_BRES_MIN_PAGE_LEN {
+        return .Err("BRES page too short (${page.len()} bytes)")
+    }
+    if page[16] != 0x42u8
+        || page[17] != 0x52u8
+        || page[18] != 0x45u8
+        || page[19] != 0x53u8
+        || page[20] != 1u8
+    {
+        return .Err("invalid BRES v1 header magic in results.bin record")
+    }
+    .Ok(std.bytes.load_u64_le(page, 21))
+}
+
+priv fn lrp_load_snapshot(tar_path: str, zst_path: str) -> Result<SnapshotArchive, str> needs { std.sys.Fs } {
+    if lrp_fs_exists(tar_path) {
+        return match read_snapshot_tar(tar_path) {
+            .Ok(arc) => .Ok(move arc),
+            .Err(err) => .Err("$tar_path: $err"),
+        }
+    }
+    match read_snapshot_tar_zst(zst_path) {
+        .Ok(arc) => .Ok(move arc),
+        .Err(err) => .Err("$zst_path: $err"),
+    }
+}
+
+priv fn lrp_load_extra_accounts(accounts_path: str) -> Result<Vec<(Key, Option<Account>)>, str> needs { std.sys.Fs } {
+    if !lrp_fs_exists(accounts_path) {
+        return .Ok([])
+    }
+    let acct_bytes = lrp_fs_read(accounts_path)?
+    match read_accounts_bin(acct_bytes) {
+        .Ok(extra) => .Ok(move extra),
+        .Err(err) => .Err("read_accounts_bin failed: $err"),
+    }
+}
+
+priv fn lrp_load_blocks(blocks_path: str) -> Result<Vec<CaseBlock>, str> needs { std.sys.Fs } {
+    let blocks_bytes = lrp_fs_read(blocks_path)?
+    match read_blocks_bin(blocks_bytes) {
+        .Ok(blocks) => .Ok(move blocks),
+        .Err(err) => .Err("read_blocks_bin failed: $err"),
+    }
+}
+
+/// Seeds `Bank` + `FrReplayState` from `dir` (`from.tar[.zst]`, `case.json`, `accounts.bin`),
+/// dropping temporary archive and account buffers immediately after seeding.
+priv fn lrp_boot_case(dir: str) -> Result<LrpBootState, str> needs { std.sys.Fs } {
+    let from_tar_path = "$dir/from.tar"
+    let from_zst_path = "$dir/from.tar.zst"
+    let meta_path = "$dir/case.json"
+    let accounts_path = "$dir/accounts.bin"
+
+    let from_archive = lrp_load_snapshot(from_tar_path, from_zst_path)?
+    let from_slot = if lrp_fs_exists(meta_path) {
+        let meta_bytes = lrp_fs_read(meta_path)?
+        let meta = match read_case_meta(meta_bytes) {
+            .Ok(m) => m,
+            .Err(err) => return .Err("read_case_meta failed: $err"),
+        }
+        if meta.from_slot > 0 { meta.from_slot } else { from_archive.manifest.manifest_slot }
+    } else {
+        from_archive.manifest.manifest_slot
+    }
+
+    let extra_accounts = lrp_load_extra_accounts(accounts_path)?
+    let bank = fr_seed_bank(from_slot, from_archive, extra_accounts)
+    let rstate = fr_init_replay_state(from_archive, bank)
+    let hard_forks: Vec<(u64, u64)> = Vec.with_capacity(from_archive.manifest.header.hard_forks.len())
+    for hf in from_archive.manifest.header.hard_forks {
+        hard_forks.push(hf)
+    }
+
+    .Ok(LrpBootState {
+        from_slot,
+        bank: move bank,
+        rstate: move rstate,
+        hard_forks: move hard_forks,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Public CLI Entrypoint (`svm compare-results CASE [MAX_BLOCKS]`)
+// ---------------------------------------------------------------------------
+
+/// Replays recorded mainnet blocks in `case_dir`
+/// with `record_results = true` on `workers` threads, compares each block's `BRES` v1 output
+/// byte-for-byte against `case_dir/results.bin`, prints average ms/block, bank-hash matches,
+/// exact byte matches, `NO_SUM`-only diffs, and EVERY non-`NO_SUM` real diff with base58 signature.
+pub fn run_compare_results_bin_cli(
+    case_dir: str,
+    max_blocks: u64 = 0,
+    workers: u64 = 16,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
+    let dir = lrp_trim_slash(case_dir)
+    let results_path = "$dir/results.bin"
+    let blocks_path = "$dir/blocks.bin"
+
+    if !lrp_fs_exists(results_path) {
+        return .Err("missing results.bin at $results_path")
+    }
+    if !lrp_fs_exists(blocks_path) {
+        return .Err("missing blocks.bin at $blocks_path")
+    }
+
+    let eff_workers = if workers <= 1 { 1u64 } else if workers > 16 { 16u64 } else { workers }
+    lrp_println("[compare-results] loading results.bin from $results_path (max_blocks=$max_blocks, workers=$eff_workers)")?
+
+    let results_pages = lres_read_results_bin_file(results_path, max_blocks)?
+    if results_pages.is_empty() {
+        return .Err("no BRES pages found in $results_path")
+    }
+
+    let page_by_slot: std.SecureMap<u64, u64> = std.SecureMap.with_key_and_capacity(
+        lrp_sip_key(),
+        results_pages.len() + 16,
+    )
+    let min_target_slot: u64 = std.u64.MAX
+    let max_target_slot: u64 = 0
+    let pi: u64 = 0
+    while pi < results_pages.len() {
+        let p_slot = lrp_extract_bres_page_slot(results_pages[pi])?
+        page_by_slot.insert(p_slot, pi)
+        if p_slot < min_target_slot { min_target_slot = p_slot }
+        if p_slot > max_target_slot { max_target_slot = p_slot }
+        pi += 1
+    }
+
+    lrp_println("[compare-results] loaded ${results_pages.len()} engine BRES pages (slots $min_target_slot..$max_target_slot); seeding bank...")?
+    let LrpBootState { from_slot, bank, rstate, hard_forks } = lrp_boot_case(dir)?
+
+    let blocks = lrp_load_blocks(blocks_path)?
+    lrp_println("[compare-results] seeded from slot $from_slot (${bank.store.len()} accounts); loaded ${blocks.len()} blocks; starting replay...")?
+
+    let pool = StrictWorkerPool.start(eff_workers)
+    defer { pool.shutdown() }
+    let sip = fr_sip_key()
+
+    let blocks_compared: u64 = 0
+    let bank_hash_matched: u64 = 0
+    let header_matched: u64 = 0
+    let total_ours_txs: u64 = 0
+    let total_engine_txs: u64 = 0
+    let total_matched_txs: u64 = 0
+    let total_exact_bytes: u64 = 0
+    let total_no_sum_only: u64 = 0
+    let total_real_diffs: u64 = 0
+    let total_missing_in_ours: u64 = 0
+    let total_extra_in_ours: u64 = 0
+    let replay_ns_total: u64 = 0
+
+    let wall_t0 = std.perf.now_ns()
+    let idx: u64 = 0
+    while idx < blocks.len() {
+        let blk: view CaseBlock = blocks[idx]
+        if blk.slot <= from_slot {
+            idx += 1
+            continue
+        }
+        if blk.slot > max_target_slot {
+            break
+        }
+
+        let target_page = page_by_slot.get_cloned(blk.slot)
+        let should_record = target_page is .Some(_)
+
+        let bt0 = std.perf.now_ns()
+        let step = match fr_replay_one_block(
+            mut bank,
+            mut rstate,
+            mut pool,
+            blk,
+            hard_forks,
+            true,
+            sip,
+            true,
+            false,
+            false,
+            should_record,
+        ) {
+            .Ok(s) => move s,
+            .Err(err) => return .Err("fr_replay_one_block failed at slot ${blk.slot}: $err"),
+        }
+        let bt1 = std.perf.now_ns()
+        let step_ns = if bt1 > bt0 { bt1 - bt0 } else { 0u64 }
+
+        if target_page is .Some(page_idx) {
+            blocks_compared += 1
+            replay_ns_total += step_ns
+
+            if step.matched {
+                bank_hash_matched += 1
+            } else {
+                lrp_println("BANK_HASH_MISMATCH slot=${blk.slot} ours=${fr_short_hash(step.ours)} chain=${fr_short_hash(step.chain)}")?
+            }
+
+            let ours_page = lres_wrap_bres_page(blk.slot, 0u64, step.bres_payload)
+            let diff = lres_compare_bres_blocks(ours_page, results_pages[page_idx])
+
+            if diff.header_match {
+                header_matched += 1
+            } else {
+                lrp_println("HEADER_DIFF slot=${blk.slot} ${diff.header_detail}")?
+            }
+
+            total_ours_txs += diff.ours_tx_count
+            total_engine_txs += diff.engine_tx_count
+            total_matched_txs += diff.matched_txs
+            total_exact_bytes += diff.exact_byte_matches
+            total_no_sum_only += diff.no_sum_only_diffs
+            total_missing_in_ours += diff.missing_in_ours
+            total_extra_in_ours += diff.extra_in_ours
+
+            for tx_diff in diff.diffs {
+                if !tx_diff.no_sum_only {
+                    total_real_diffs += 1
+                    let sig_b58 = lrp_base58_64(tx_diff.seal)
+                    let fields_str = lrp_join_fields(tx_diff.fields)
+                    lrp_println("DIFF slot=${blk.slot} sig=$sig_b58 ours_idx=${tx_diff.ours_index} engine_idx=${tx_diff.engine_index} fields=[$fields_str] ${tx_diff.detail}")?
+                }
+            }
+
+            if blocks_compared % 50 == 0 || blocks_compared == results_pages.len() {
+                let avg_now = lrp_format_ms_from_ns(replay_ns_total, blocks_compared)
+                lrp_println("[compare-results] progress $blocks_compared/${results_pages.len()} slot=${blk.slot} bank_ok=$bank_hash_matched/$blocks_compared engine_txs=$total_engine_txs exact=$total_exact_bytes no_sum_only=$total_no_sum_only real_diffs=$total_real_diffs avg=${avg_now}ms/block")?
+            }
+        } else if !step.matched {
+            lrp_println("BANK_HASH_MISMATCH (gap block) slot=${blk.slot} ours=${fr_short_hash(step.ours)} chain=${fr_short_hash(step.chain)}")?
+        }
+
+        idx += 1
+    }
+
+    let wall_t1 = std.perf.now_ns()
+    let wall_total_ms = if wall_t1 > wall_t0 { (wall_t1 - wall_t0) / 1_000_000 } else { 0u64 }
+    let replay_total_ms = replay_ns_total / 1_000_000
+    let avg_ms_str = lrp_format_ms_from_ns(replay_ns_total, blocks_compared)
+
+    lrp_println("[compare-results] === PROOF #4 SUMMARY ===")?
+    lrp_println("[compare-results] case=$dir workers=$eff_workers")?
+    lrp_println("[compare-results] blocks_compared=$blocks_compared/${results_pages.len()} bank_hash_matched=$bank_hash_matched/$blocks_compared header_matched=$header_matched/$blocks_compared")?
+    lrp_println("[compare-results] ours_txs=$total_ours_txs engine_txs=$total_engine_txs matched_txs=$total_matched_txs")?
+    lrp_println("[compare-results] exact_byte_matches=$total_exact_bytes no_sum_only_diffs=$total_no_sum_only real_diffs=$total_real_diffs missing_in_ours=$total_missing_in_ours extra_in_ours=$total_extra_in_ours")?
+    lrp_println("[compare-results] replay_total_ms=$replay_total_ms avg_ms_per_block=${avg_ms_str} wall_total_ms=$wall_total_ms")?
+
+    if blocks_compared == 0 {
+        return .Err("no matching slots from results.bin were found in blocks.bin")
+    }
+    if bank_hash_matched < blocks_compared {
+        return .Err("bank hash mismatch on ${blocks_compared - bank_hash_matched} of $blocks_compared compared blocks")
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+test "live_results_proof base58 signature formatting round-trips with exp_parse_seal" {
+    let sig: [u8; 64] = [0u8; 64]
+    let i: u64 = 0
+    while i < 64 {
+        sig[i] = ((i * 37 + 11) & 0xff).to_u8()
+        i += 1
+    }
+    sig[0] = 0u8
+    sig[1] = 0u8
+    let text = lrp_base58_64(sig)
+    let .Some(decoded) = exp_parse_seal(std.bytes.of_str(text)) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(decoded, sig)
+
+    let empty_txs: Vec<Vec<u8>> = []
+    let page = lres_wrap_bres_page(488_159_555u64, 0u64, lres_assemble_block_bres(488_159_555u64, 488_159_554u64, [0x42u8; 32], 1_767_200_000_000u64, empty_txs))
+    let .Ok(parsed_slot) = lrp_extract_bres_page_slot(page) else {
+        assert false
+        return
+    }
+    assert parsed_slot == 488_159_555u64
+    assert lrp_format_ms_from_ns(42_050_000u64, 1u64) == "42.05"
+    assert lrp_format_ms_from_ns(123_450_000u64, 2u64) == "61.72"
+}

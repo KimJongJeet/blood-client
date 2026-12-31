@@ -1,0 +1,1244 @@
+/// Unit tests for the native Solana Vote Program (`svm/vote.blood`, Agave v4.5.2 parity).
+namespace svm
+
+// ============================================================================
+// Test Helpers (all private symbols prefixed `vt_` / `VT_`)
+// ============================================================================
+
+priv const VT_SOL: u64 = 1_000_000_000
+
+priv fn vt_key(tag: u8, id: u8) -> Key {
+    Key { bytes: std.crypto.sha256([0x56u8, 0x54u8, tag, id]) }
+}
+
+priv fn vt_hex_bytes(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(hex.len() / 2)
+    let i: u64 = 0
+    while i + 1 < hex.len() {
+        let hi = vt_hex_nibble(hex.byte(i))
+        let lo = vt_hex_nibble(hex.byte(i + 1))
+        out.push(((hi << 4) | lo).to_u8())
+        i += 2
+    }
+    out
+}
+
+priv fn vt_hex_nibble(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    0
+}
+
+/// Compresses an affine/projective G1 point into 48-byte big-endian Zcash/IETF format.
+priv fn vt_bls_pack_g1(p: BlsG1) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    if bls_is_zero(p.z) {
+        out[0] = 0xc0u8
+        return out
+    }
+    let plain = bls_g1_plain(p)
+    bls_put_number(mut out, 0, false, bls_leave(plain.x))
+    out[0] = out[0] | 0x80u8
+    if bls_is_greater(plain.y) { out[0] = out[0] | 0x20u8 }
+    out
+}
+
+/// Compresses an affine/projective G2 point into 96-byte big-endian Zcash/IETF format.
+priv fn vt_bls_pack_g2(p: BlsG2) -> [u8; 96] {
+    let out: [u8; 96] = [0u8; 96]
+    if bls2_is_zero(p.z) {
+        out[0] = 0xc0u8
+        return out
+    }
+    let plain = bls_g2_plain(p)
+    bls2_put_number(mut out, 0, false, plain.x)
+    out[0] = out[0] | 0x80u8
+    if bls2_is_greater(plain.y) { out[0] = out[0] | 0x20u8 }
+    out
+}
+
+/// Generates a real BLS12-381 `(bls_pubkey_48B, bls_pop_96B)` pair for `vote_key` from scalar `sk_limbs`.
+priv fn vt_bls_make_pop(vote_key: Key, sk_limbs: [u64; 4]) -> ([u8; 48], [u8; 96]) {
+    let pk_p1 = bls_g1_times(vote_bls_g1_generator(), sk_limbs)
+    let pk_comp = vt_bls_pack_g1(pk_p1)
+    let msg: Vec<u8> = Vec.with_capacity_u8(89)
+    msg.push_str("ALPENGLOW")
+    msg.push_bytes(vote_key.bytes)
+    msg.push_bytes(pk_comp)
+    let h = vote_bls_hash_to_g2(msg, std.bytes.of_str(VOTE_BLS_POP_DST))
+    let pop_p2 = bls_g2_times(h, sk_limbs)
+    let pop_comp = vt_bls_pack_g2(pop_p2)
+    (pk_comp, pop_comp)
+}
+
+/// Builds a `Store` populated with mainnet `SysvarRent`, `SysvarClock`, and `SysvarSlotHashes`.
+priv fn vt_store(slot: u64, epoch: u64, leader_schedule_epoch: u64, slot_hashes: [(u64, Key)]) -> Store {
+    let s = Store.new(std.crypto.SipKey.from_bytes([9u8; 16]))
+    s.slot = slot
+    s.put(RENT, Account { owner: SYSVAR, lamports: VT_SOL, data: encode_rent(RentSysvar.mainnet()), executable: false })
+    let clk = ClockSysvar {
+        slot,
+        epoch_start_timestamp: 1_700_000_000,
+        epoch,
+        leader_schedule_epoch,
+        unix_timestamp: 1_700_000_100,
+    }
+    s.put(CLOCK, Account { owner: SYSVAR, lamports: VT_SOL, data: encode_clock(clk), executable: false })
+    let sh = Vec.with_capacity_u8(8 + slot_hashes.len() * 40)
+    sh.push_u64_le(slot_hashes.len())
+    for e in slot_hashes {
+        sh.push_u64_le(e.0)
+        sh.push_bytes(e.1.bytes)
+    }
+    s.put(SLOT_HASHES, Account { owner: SYSVAR, lamports: VT_SOL, data: move sh, executable: false })
+    s.read_sysvars()
+    s
+}
+
+/// Constructs a `Run` and `Frame` for directly invoking `Run.vote_program_with` in unit tests.
+priv fn vt_make_run(cu_limit: u64, accounts: [(Key, Key, u64, Vec<u8>, bool, bool)]) -> (Run, Frame) {
+    let held: Vec<Held> = []
+    // Index 0 in `held` is the Vote program itself.
+    held.push(Held {
+        key: VOTE,
+        place: NO_PLACE,
+        writable: false,
+        owner: NATIVE_LOADER,
+        lamports: 1,
+        data: [],
+        executable: true,
+        code: .Unread,
+        guess: false,
+        was_owner: NATIVE_LOADER,
+        was_lamports: 1,
+        was_length: 0,
+        was: .None,
+        version: 0,
+    })
+    let roles: Vec<Role> = []
+    for i in 0..accounts.len() {
+        let (k, owner, lamports, data, signer, writable) = (
+            accounts[i].0, accounts[i].1, accounts[i].2, accounts[i].3.clone(), accounts[i].4, accounts[i].5
+        )
+        // Deduplicate by key inside `held` just like Solana's TransactionContext.
+        let found: u64 = NO_PLACE
+        for h_idx in 1..held.len() {
+            if held[h_idx].key == k { found = h_idx; break }
+        }
+        let held_idx = if found != NO_PLACE {
+            found
+        } else {
+            let len = data.len()
+            held.push(Held {
+                key: k,
+                place: NO_PLACE,
+                writable,
+                owner,
+                lamports,
+                data: move data,
+                executable: false,
+                code: .Unread,
+                guess: false,
+                was_owner: owner,
+                was_lamports: lamports,
+                was_length: len,
+                was: .None,
+                version: 0,
+            })
+            held.len() - 1
+        }
+        let first = i
+        for prev in 0..i {
+            if roles[prev].index == held_idx { first = prev; break }
+        }
+        roles.push(Role { index: held_idx, signer, writable, first })
+    }
+    let run = Run {
+        held: move held,
+        left: cu_limit,
+        heap: 32_768,
+        stack: [0],
+        trace: [],
+        surplus: (0, 0),
+        growth: 0,
+        answer: [],
+        answerer: VOTE,
+        watched: [],
+        events: [],
+        nonce: SYSTEM,
+        doubt: false,
+        generous: false,
+        lack: .Nothing,
+        logging: false,
+        log: [],
+        log_most: LOG_MOST,
+        logged: 0,
+        full: false,
+    }
+    let frame = Frame {
+        program: 0,
+        id: VOTE,
+        roles: move roles,
+        spots: [],
+        old: false,
+        place: 0,
+    }
+    (run, frame)
+}
+
+/// Runs `vote_program_with` and returns `Option<Wrong>` (`.None` on success).
+priv fn vt_exec(mut r: Run, store: Store, frame: Frame, data: [u8], feats: VoteFeatures) -> Option<Wrong> {
+    try {
+        r.vote_program_with(store, frame, data, feats)?
+        .None
+    } catch {
+        Wrong { number, code } => .Some(Wrong { number, code }),
+    }
+}
+
+priv fn vt_ix_init(node: Key, voter: Key, withdrawer: Key, commission: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0)
+    out.push_bytes(node.bytes)
+    out.push_bytes(voter.bytes)
+    out.push_bytes(withdrawer.bytes)
+    out.push(commission)
+    out
+}
+
+priv fn vt_ix_init_v2(
+    node: Key,
+    voter: Key,
+    bls_pk: [u8; 48],
+    bls_pop: [u8; 96],
+    withdrawer: Key,
+    inf_bps: u16,
+    br_bps: u16,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(16)
+    out.push_bytes(node.bytes)
+    out.push_bytes(voter.bytes)
+    out.push_bytes(bls_pk)
+    out.push_bytes(bls_pop)
+    out.push_bytes(withdrawer.bytes)
+    out.push_u16_le(inf_bps)
+    out.push_u16_le(br_bps)
+    out
+}
+
+priv fn vt_ix_authorize(new_auth: Key, kind: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(1)
+    out.push_bytes(new_auth.bytes)
+    out.push_u32_le(kind)
+    out
+}
+
+priv fn vt_ix_authorize_bls(new_auth: Key, bls_pk: [u8; 48], bls_pop: [u8; 96]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(1)
+    out.push_bytes(new_auth.bytes)
+    out.push_u32_le(2)
+    out.push_bytes(bls_pk)
+    out.push_bytes(bls_pop)
+    out
+}
+
+priv fn vt_ix_authorize_checked(kind: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(7)
+    out.push_u32_le(kind)
+    out
+}
+
+priv fn vt_ix_authorize_with_seed(kind: u32, owner: Key, seed: [u8], new_auth: Key) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(10)
+    out.push_u32_le(kind)
+    out.push_bytes(owner.bytes)
+    out.push_u64_le(seed.len())
+    out.push_bytes(seed)
+    out.push_bytes(new_auth.bytes)
+    out
+}
+
+priv fn vt_ix_authorize_checked_with_seed(kind: u32, owner: Key, seed: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(11)
+    out.push_u32_le(kind)
+    out.push_bytes(owner.bytes)
+    out.push_u64_le(seed.len())
+    out.push_bytes(seed)
+    out
+}
+
+priv fn vt_ix_withdraw(lamports: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(3)
+    out.push_u64_le(lamports)
+    out
+}
+
+priv fn vt_ix_update_commission(c: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(5)
+    out.push(c)
+    out
+}
+
+priv fn vt_ix_update_commission_bps(bps: u16, kind: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(18)
+    out.push_u16_le(bps)
+    out.push_u32_le(kind)
+    out
+}
+
+priv fn vt_ix_update_collector(kind: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(17)
+    out.push_u32_le(kind)
+    out
+}
+
+priv fn vt_ix_vote(slots: [u64], hash: Key, ts: Option<i64>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(2)
+    out.push_u64_le(slots.len())
+    for s in slots { out.push_u64_le(s) }
+    out.push_bytes(hash.bytes)
+    match ts {
+        .None => { out.push(0u8) },
+        .Some(t) => { out.push(1u8); out.push_u64_le(t.cast_unsigned()) },
+    }
+    out
+}
+
+priv fn vt_ix_vsu(disc: u32, lockouts: [(u64, u32)], root: Option<u64>, hash: Key, ts: Option<i64>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(disc)
+    out.push_u64_le(lockouts.len())
+    for l in lockouts {
+        out.push_u64_le(l.0)
+        out.push_u32_le(l.1)
+    }
+    match root {
+        .None => { out.push(0u8) },
+        .Some(r) => { out.push(1u8); out.push_u64_le(r) },
+    }
+    out.push_bytes(hash.bytes)
+    match ts {
+        .None => { out.push(0u8) },
+        .Some(t) => { out.push(1u8); out.push_u64_le(t.cast_unsigned()) },
+    }
+    if disc == 9 { out.push_bytes(SYSTEM.bytes) }
+    out
+}
+
+priv fn vt_push_short_u16(mut out: Vec<u8>, v: u64) {
+    let rem = v
+    while true {
+        let b = (rem & 0x7f).to_u8()
+        rem = rem >> 7
+        if rem == 0 {
+            out.push(b)
+            break
+        }
+        out.push(b | 0x80u8)
+    }
+}
+
+priv fn vt_push_leb128_u64(mut out: Vec<u8>, v: u64) {
+    let rem = v
+    while rem >= 0x80 {
+        out.push(((rem & 0x7f) | 0x80).to_u8())
+        rem = rem >> 7
+    }
+    out.push(rem.to_u8())
+}
+
+priv fn vt_ix_compact(disc: u32, lockouts: [(u64, u8)], root: Option<u64>, hash: Key, ts: Option<i64>, block_id: Option<Key>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(disc)
+    out.push_u64_le(match root { .Some(r) => r, .None => VOTE_AG_MIGRATION_MARKER })
+    vt_push_short_u16(mut out, lockouts.len())
+    let prev = match root { .Some(r) => r, .None => 0u64 }
+    for l in lockouts {
+        vt_push_leb128_u64(mut out, l.0 - prev)
+        out.push(l.1)
+        prev = l.0
+    }
+    out.push_bytes(hash.bytes)
+    match ts {
+        .None => { out.push(0u8) },
+        .Some(t) => { out.push(1u8); out.push_u64_le(t.cast_unsigned()) },
+    }
+    if block_id is .Some(bid) { out.push_bytes(bid.bytes) }
+    if disc == 13 || disc == 15 { out.push_bytes(SYSTEM.bytes) }
+    out
+}
+
+/// Encodes a legacy `V1_14_11` (tag=1, size=3731) or `V3` (tag=2, size=3762) vote account buffer.
+priv fn vt_encode_legacy_vote(
+    tag: u32,
+    node: Key,
+    withdrawer: Key,
+    commission: u8,
+    votes: [VoteLanded],
+    root: Option<u64>,
+    auth_voters: [(u64, Key)],
+    credits: [VoteEpochCredit],
+    target_len: u64,
+) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(target_len)
+    out.push_u32_le(tag)
+    out.push_bytes(node.bytes)
+    out.push_bytes(withdrawer.bytes)
+    out.push(commission)
+    out.push_u64_le(votes.len())
+    for v in votes {
+        if tag == 2 { out.push(v.latency) }
+        out.push_u64_le(v.slot)
+        out.push_u32_le(v.conf)
+    }
+    match root {
+        .None => { out.push(0u8) },
+        .Some(r) => { out.push(1u8); out.push_u64_le(r) },
+    }
+    out.push_u64_le(auth_voters.len())
+    for av in auth_voters {
+        out.push_u64_le(av.0)
+        out.push_bytes(av.1.bytes)
+    }
+    // prior_voters: CircBuf (32 * 48B + idx: u64 + is_empty: bool) = 1545B
+    out.resize_u8(out.len() + 32 * 48, 0u8)
+    out.push_u64_le(0)
+    out.push(1u8) // is_empty = true
+    out.push_u64_le(credits.len())
+    for ec in credits {
+        out.push_u64_le(ec.epoch)
+        out.push_u64_le(ec.credits)
+        out.push_u64_le(ec.prev_credits)
+    }
+    out.push_u64_le(0) // last_timestamp.slot
+    out.push_u64_le(0) // last_timestamp.timestamp
+    out.resize_u8(target_len, 0u8)
+    out
+}
+
+priv fn vt_init_vote_data(vote_key: Key, node: Key, voter: Key, withdrawer: Key, epoch: u64, commission: u8) -> Vec<u8> {
+    let st = VoteStateV4 {
+        node_pubkey: node,
+        authorized_withdrawer: withdrawer,
+        inflation_rewards_collector: vote_key,
+        block_revenue_collector: node,
+        inflation_rewards_commission_bps: commission.to_u16() * 100,
+        block_revenue_commission_bps: 10_000u16,
+        pending_delegator_rewards: 0,
+        bls_pubkey_compressed: .None,
+        votes: [],
+        root_slot: .None,
+        authorized_voters: [VoteAuthorizedVoter { epoch, pubkey: voter }],
+        epoch_credits: [],
+        last_timestamp: VoteBlockTimestamp { slot: 0, timestamp: 0 },
+    }
+    encode_vote_state_v4(st, VOTE_STATE_V4_SIZE) ?? []
+}
+
+// ============================================================================
+// 1. BLS12-381 PoP Verification & blst-0.3.17 Golden Vector Parity
+// ============================================================================
+
+test "vote: BLS12-381 hash_to_g2 and PoP match authoritative blst-0.3.17 golden vector byte-for-byte" {
+    let vote_pk_vec = vt_hex_bytes("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+    let vote_pk = key_at(vote_pk_vec, 0)
+    // Scalar sk = 0x371342 (little-endian limbs)
+    let sk: [u64; 4] = [0x371342u64, 0, 0, 0]
+
+    let want_pk = vt_hex_bytes("a3c002e43af780d18755786677d733cb89f0518d2a34eda4dfa65cfd74ef92d2c747285b13e7223f63824d842777217e")
+    let want_h = vt_hex_bytes("ad5829fe7bb112ae17d0582dd85ee7dad07672c866c546d582240d99d050590a13f39073ef946e4b9e176b951f785b17135498ed8bdea12d698388d33039fb11dbb0667632a9f9494051fe88e8d43176a62ed86c68d09b567111e4906898940d")
+    let want_pop = vt_hex_bytes("a4a1c83315f6f1483967a07013f85bd0d463660e6757e2135726f4bde46fa5cdc7baaf8c4a9e45c4369bd429c1bff34e0af390755bbf60a4bcaa26f9b99a1d27bf9e50f1202a635bf466cbcf1696622f21657e30ba6921b48807b0d5b6703f93")
+
+    let (got_pk, got_pop) = vt_bls_make_pop(vote_pk, sk)
+    assert std.bytes.eq(got_pk, want_pk)
+    assert std.bytes.eq(got_pop, want_pop)
+
+    // Verify hash_to_g2 output matches blst_hash_to_g2 byte-for-byte.
+    let msg: Vec<u8> = Vec.with_capacity_u8(89)
+    msg.push_str("ALPENGLOW")
+    msg.push_bytes(vote_pk.bytes)
+    msg.push_bytes(got_pk)
+    let h_comp = vt_bls_pack_g2(vote_bls_hash_to_g2(msg, std.bytes.of_str(VOTE_BLS_POP_DST)))
+    assert std.bytes.eq(h_comp, want_h)
+
+    // Positive verification.
+    assert vote_verify_bls_pop(vote_pk, got_pk, got_pop)
+
+    // Negative: wrong vote account pubkey.
+    assert !vote_verify_bls_pop(vt_key(99, 1), got_pk, got_pop)
+
+    // Negative: tampered proof byte.
+    let bad_pop = got_pop
+    bad_pop[95] = bad_pop[95] ^ 0x01u8
+    assert !vote_verify_bls_pop(vote_pk, got_pk, bad_pop)
+
+    // Negative: identity G1 pubkey (0xc0 00..00) must be rejected.
+    let inf_pk: [u8; 48] = [0u8; 48]
+    inf_pk[0] = 0xc0u8
+    assert !vote_verify_bls_pop(vote_pk, inf_pk, got_pop)
+}
+
+// ============================================================================
+// 2. Feature Gates & Entrypoint Preamble
+// ============================================================================
+
+test "vote: feature ID constants match Agave v4.5.2 base58 pubkey prefixes" {
+    assert std.bytes.load_u64_le(key("56mCtPL5Lfedyzpt1P7MLNNVP1WkYLbKi9wGZKyw8r1b").bytes, 0) == VOTE_FEAT_DEPRECATE_LEGACY_IXS
+    assert std.bytes.load_u64_le(key("AnAP9zPV4KL7czAPQbFhpDKV2tx7g4UGNbK9wvXwjaRo").bytes, 0) == VOTE_FEAT_BLS_PUBKEY_MGMT
+    assert std.bytes.load_u64_le(key("3HcSrCTGXTUnrTueHi4DAwNuMxZSsm5xui2Ax3mgxHqf").bytes, 0) == VOTE_FEAT_CUSTOM_COLLECTOR
+    assert std.bytes.load_u64_le(key("BSJU9mabq6RAZb9cYsunqts1LfZ4Fp9GDAZxFWwevumX").bytes, 0) == VOTE_FEAT_BLOCK_REV_SHARING
+    assert std.bytes.load_u64_le(key("VoteAccount1nitia1izeV211111111111111111111").bytes, 0) == VOTE_FEAT_INIT_V2
+
+    let empty = vote_features_from_list([])
+    assert !empty.deprecate_legacy_vote_ixs && !empty.bls_pubkey_management && !empty.custom_commission_collector
+    assert !empty.block_revenue_sharing && !empty.vote_account_initialize_v2 && !empty.alpenglow_migration_succeeded
+
+    let some = vote_features_from_list([VOTE_FEAT_BLS_PUBKEY_MGMT, VOTE_FEAT_INIT_V2])
+    assert some.bls_pubkey_management && some.vote_account_initialize_v2 && !some.custom_commission_collector
+
+    let mn = vote_features_mainnet()
+    assert mn.bls_pubkey_management && mn.custom_commission_collector && !mn.deprecate_legacy_vote_ixs && !mn.block_revenue_sharing
+}
+
+test "vote: entrypoint charges 2100 CU first and checks account 0 owner" {
+    let store = vt_store(100, 1, 2, [])
+    let vote_key = vt_key(1, 1)
+    let node = vt_key(1, 2)
+    let min_rent = RentSysvar.mainnet().minimum_balance(VOTE_STATE_V4_SIZE)
+
+    // OOG: < 2100 CUs drains r.left to 0 and returns NO_UNITS.
+    let (r, f) = vt_make_run(2099, [(vote_key, VOTE, min_rent, Vec.zeroed_u8(VOTE_STATE_V4_SIZE), false, true)])
+    assert vt_exec(mut r, store, f, vt_ix_update_commission(5), vote_features_mainnet()) == .Some(NO_UNITS)
+    assert r.left == 0
+
+    // Wrong owner on account 0 -> INVALID_OWNER (after deducting 2100 CU).
+    let (r2, f2) = vt_make_run(10_000, [(vote_key, SYSTEM, min_rent, Vec.zeroed_u8(VOTE_STATE_V4_SIZE), false, true)])
+    assert vt_exec(mut r2, store, f2, vt_ix_update_commission(5), vote_features_mainnet()) == .Some(INVALID_OWNER)
+    assert r2.left == 10_000 - VOTE_DEFAULT_CU
+
+    // DepositDelegatorRewards (disc 19) is unconditionally disabled -> INVALID_INSTRUCTION.
+    let (r3, f3) = vt_make_run(10_000, [(vote_key, VOTE, min_rent, vt_init_vote_data(vote_key, node, node, node, 1, 5), false, true)])
+    let dep: Vec<u8> = []
+    dep.push_u32_le(19)
+    dep.push_u64_le(1000)
+    assert vt_exec(mut r3, store, f3, dep, vote_features_mainnet()) == .Some(INVALID_INSTRUCTION)
+}
+
+// ============================================================================
+// 3. InitializeAccount (0) & InitializeAccountV2 (16)
+// ============================================================================
+
+test "vote: InitializeAccount succeeds and rejects bad rent, size, signer, and re-init" {
+    let store = vt_store(100, 5, 6, [])
+    let vote_key = vt_key(2, 1)
+    let node = vt_key(2, 2)
+    let voter = vt_key(2, 3)
+    let withdrawer = vt_key(2, 4)
+    let min_rent = RentSysvar.mainnet().minimum_balance(VOTE_STATE_V4_SIZE)
+    let ix = vt_ix_init(node, voter, withdrawer, 7)
+
+    // Under rent-exempt -> INSUFFICIENT_FUNDS.
+    let (r_low, f_low) = vt_make_run(10_000, [
+        (vote_key, VOTE, min_rent - 1, Vec.zeroed_u8(VOTE_STATE_V4_SIZE), false, true),
+        (RENT, SYSVAR, VT_SOL, [], false, false),
+        (CLOCK, SYSVAR, VT_SOL, [], false, false),
+        (node, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_low, store, f_low, ix, vote_features_mainnet()) == .Some(INSUFFICIENT_FUNDS)
+
+    // Wrong account length -> INVALID_ACCOUNT.
+    let (r_sz, f_sz) = vt_make_run(10_000, [
+        (vote_key, VOTE, min_rent, Vec.zeroed_u8(3731), false, true),
+        (RENT, SYSVAR, VT_SOL, [], false, false),
+        (CLOCK, SYSVAR, VT_SOL, [], false, false),
+        (node, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_sz, store, f_sz, ix, vote_features_mainnet()) == .Some(INVALID_ACCOUNT)
+
+    // Node not signer -> MISSING_SIGNATURE.
+    let (r_ns, f_ns) = vt_make_run(10_000, [
+        (vote_key, VOTE, min_rent, Vec.zeroed_u8(VOTE_STATE_V4_SIZE), false, true),
+        (RENT, SYSVAR, VT_SOL, [], false, false),
+        (CLOCK, SYSVAR, VT_SOL, [], false, false),
+        (node, SYSTEM, VT_SOL, [], false, false),
+    ])
+    assert vt_exec(mut r_ns, store, f_ns, ix, vote_features_mainnet()) == .Some(MISSING_SIGNATURE)
+
+    // Valid InitializeAccount.
+    let (r, f) = vt_make_run(10_000, [
+        (vote_key, VOTE, min_rent, Vec.zeroed_u8(VOTE_STATE_V4_SIZE), false, true),
+        (RENT, SYSVAR, VT_SOL, [], false, false),
+        (CLOCK, SYSVAR, VT_SOL, [], false, false),
+        (node, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r, store, f, ix, vote_features_mainnet()) is .None
+    assert r.left == 10_000 - VOTE_DEFAULT_CU
+
+    let .Some(st) = decode_vote_state_v4(r.held[1].data) else { assert false; return }
+    assert st.node_pubkey == node && st.authorized_withdrawer == withdrawer
+    assert st.inflation_rewards_collector == vote_key && st.block_revenue_collector == node
+    assert st.inflation_rewards_commission_bps == 700 && st.block_revenue_commission_bps == 10_000
+    assert st.pending_delegator_rewards == 0 && st.bls_pubkey_compressed is .None
+    assert st.authorized_voters.len() == 1 && st.authorized_voters[0].epoch == 5 && st.authorized_voters[0].pubkey == voter
+
+    // Re-initializing an already initialized V4 account -> AccountAlreadyInitialized (8).
+    assert vt_exec(mut r, store, f, ix, vote_features_mainnet()) == .Some(VOTE_ALREADY_INITIALIZED)
+}
+
+test "vote: InitializeAccountV2 validates 4 feature gates, collectors, and real BLS PoP + 36600 CU" {
+    let store = vt_store(200, 10, 11, [])
+    let vote_key = vt_key(3, 1)
+    let node = vt_key(3, 2)
+    let voter = vt_key(3, 3)
+    let withdrawer = vt_key(3, 4)
+    let inf_coll = vt_key(3, 5)
+    let br_coll = vt_key(3, 6)
+    let min_rent = RentSysvar.mainnet().minimum_balance(VOTE_STATE_V4_SIZE)
+    let zero_rent = RentSysvar.mainnet().minimum_balance(0)
+
+    let (bls_pk, bls_pop) = vt_bls_make_pop(vote_key, [0x11223344u64, 0x5566u64, 0, 0])
+    let ix = vt_ix_init_v2(node, voter, bls_pk, bls_pop, withdrawer, 525, 1250)
+
+    // Mainnet defaults lack `block_revenue_sharing` & `vote_account_initialize_v2` -> INVALID_INSTRUCTION.
+    let (r_off, f_off) = vt_make_run(100_000, [
+        (vote_key, VOTE, min_rent, Vec.zeroed_u8(VOTE_STATE_V4_SIZE), false, true),
+        (node, SYSTEM, VT_SOL, [], true, false),
+        (inf_coll, SYSTEM, zero_rent, [], false, true),
+        (br_coll, SYSTEM, zero_rent, [], false, true),
+    ])
+    assert vt_exec(mut r_off, store, f_off, ix, vote_features_mainnet()) == .Some(INVALID_INSTRUCTION)
+
+    let all_feats = VoteFeatures {
+        deprecate_legacy_vote_ixs: false,
+        alpenglow_migration_succeeded: false,
+        bls_pubkey_management: true,
+        custom_commission_collector: true,
+        block_revenue_sharing: true,
+        vote_account_initialize_v2: true,
+    }
+
+    // Collector not system-owned -> INVALID_OWNER.
+    let (r_co, f_co) = vt_make_run(100_000, [
+        (vote_key, VOTE, min_rent, Vec.zeroed_u8(VOTE_STATE_V4_SIZE), false, true),
+        (node, SYSTEM, VT_SOL, [], true, false),
+        (inf_coll, TOKEN, zero_rent, [], false, true),
+        (br_coll, SYSTEM, zero_rent, [], false, true),
+    ])
+    assert vt_exec(mut r_co, store, f_co, ix, all_feats) == .Some(INVALID_OWNER)
+
+    // Collector not writable -> INVALID_ARGUMENT.
+    let (r_cw, f_cw) = vt_make_run(100_000, [
+        (vote_key, VOTE, min_rent, Vec.zeroed_u8(VOTE_STATE_V4_SIZE), false, true),
+        (node, SYSTEM, VT_SOL, [], true, false),
+        (inf_coll, SYSTEM, zero_rent, [], false, false),
+        (br_coll, SYSTEM, zero_rent, [], false, true),
+    ])
+    assert vt_exec(mut r_cw, store, f_cw, ix, all_feats) == .Some(INVALID_ARGUMENT)
+
+    // OOG on BLS PoP verification -> NO_UNITS (2100 + 34500 = 36600 required).
+    let (r_oog, f_oog) = vt_make_run(36_599, [
+        (vote_key, VOTE, min_rent, Vec.zeroed_u8(VOTE_STATE_V4_SIZE), false, true),
+        (node, SYSTEM, VT_SOL, [], true, false),
+        (inf_coll, SYSTEM, zero_rent, [], false, true),
+        (vote_key, VOTE, min_rent, Vec.zeroed_u8(VOTE_STATE_V4_SIZE), false, true),
+    ])
+    assert vt_exec(mut r_oog, store, f_oog, ix, all_feats) == .Some(NO_UNITS)
+    assert r_oog.left == 0
+
+    // Valid InitializeAccountV2 (using external collector for inflation and self vote account for block revenue).
+    let (r, f) = vt_make_run(100_000, [
+        (vote_key, VOTE, min_rent, Vec.zeroed_u8(VOTE_STATE_V4_SIZE), false, true),
+        (node, SYSTEM, VT_SOL, [], true, false),
+        (inf_coll, SYSTEM, zero_rent, [], false, true),
+        (vote_key, VOTE, min_rent, Vec.zeroed_u8(VOTE_STATE_V4_SIZE), false, true),
+    ])
+    assert vt_exec(mut r, store, f, ix, all_feats) is .None
+    assert r.left == 100_000 - VOTE_DEFAULT_CU - VOTE_BLS_POP_CU
+
+    let .Some(st) = decode_vote_state_v4(r.held[1].data) else { assert false; return }
+    assert st.inflation_rewards_collector == inf_coll && st.block_revenue_collector == vote_key
+    assert st.inflation_rewards_commission_bps == 525 && st.block_revenue_commission_bps == 1250
+    let .Some(got_bls) = st.bls_pubkey_compressed else { assert false; return }
+    assert std.bytes.eq(got_bls, bls_pk)
+}
+
+// ============================================================================
+// 4. Authorize / AuthorizeChecked / AuthorizeWithSeed / VoterWithBLS
+// ============================================================================
+
+test "vote: Authorize, AuthorizeChecked, VoterWithBLS ordering, and TooSoonToReauthorize" {
+    let store = vt_store(500, 10, 11, [])
+    let vote_key = vt_key(4, 1)
+    let node = vt_key(4, 2)
+    let voter1 = vt_key(4, 3)
+    let voter2 = vt_key(4, 4)
+    let voter3 = vt_key(4, 5)
+    let withdrawer1 = vt_key(4, 6)
+    let withdrawer2 = vt_key(4, 7)
+    let min_rent = RentSysvar.mainnet().minimum_balance(VOTE_STATE_V4_SIZE)
+    let data = vt_init_vote_data(vote_key, node, voter1, withdrawer1, 5, 10)
+
+    // Authorize(Voter) by current voter carries forward epoch 10, purges epoch 5 (< 10-1), and sets target epoch 12.
+    let (r, f) = vt_make_run(200_000, [
+        (vote_key, VOTE, min_rent, data, false, true),
+        (CLOCK, SYSVAR, VT_SOL, [], false, false),
+        (voter1, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r, store, f, vt_ix_authorize(voter2, 0), vote_features_mainnet()) is .None
+    let .Some(st1) = decode_vote_state_v4(r.held[1].data) else { assert false; return }
+    assert st1.authorized_voters.len() == 2
+    assert st1.authorized_voters[0].epoch == 10 && st1.authorized_voters[0].pubkey == voter1
+    assert st1.authorized_voters[1].epoch == 12 && st1.authorized_voters[1].pubkey == voter2
+
+    // Reauthorizing again in same epoch -> TooSoonToReauthorize (Custom 5).
+    assert vt_exec(mut r, store, f, vt_ix_authorize(voter3, 0), vote_features_mainnet()) == .Some(custom(5))
+
+    // AuthorizeChecked(Withdrawer) requires account[3] to sign.
+    let (r_chk, f_chk) = vt_make_run(50_000, [
+        (vote_key, VOTE, min_rent, r.held[1].data.clone(), false, true),
+        (CLOCK, SYSVAR, VT_SOL, [], false, false),
+        (withdrawer1, SYSTEM, VT_SOL, [], true, false),
+        (withdrawer2, SYSTEM, VT_SOL, [], false, false),
+    ])
+    assert vt_exec(mut r_chk, store, f_chk, vt_ix_authorize_checked(1), vote_features_mainnet()) == .Some(MISSING_SIGNATURE)
+
+    let (r_chk2, f_chk2) = vt_make_run(50_000, [
+        (vote_key, VOTE, min_rent, r.held[1].data.clone(), false, true),
+        (CLOCK, SYSVAR, VT_SOL, [], false, false),
+        (withdrawer1, SYSTEM, VT_SOL, [], true, false),
+        (withdrawer2, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_chk2, store, f_chk2, vt_ix_authorize_checked(1), vote_features_mainnet()) is .None
+    let .Some(st2) = decode_vote_state_v4(r_chk2.held[1].data) else { assert false; return }
+    assert st2.authorized_withdrawer == withdrawer2
+
+    // VoterWithBLS: PoP runs BEFORE voter/signer check!
+    // Advance to epoch 12 (leader_schedule_epoch 13 -> target 14) with NO valid signer and a BAD PoP:
+    // must fail with INVALID_ARGUMENT (PoP failure), NOT MISSING_SIGNATURE, and consume 36,600 CUs!
+    let store12 = vt_store(700, 12, 13, [])
+    let (bls_pk, bls_pop) = vt_bls_make_pop(vote_key, [0x998877u64, 0, 0, 0])
+    let bad_pop = bls_pop
+    bad_pop[10] = bad_pop[10] ^ 0xffu8
+    let (r_bad_pop, f_bad_pop) = vt_make_run(100_000, [
+        (vote_key, VOTE, min_rent, r_chk2.held[1].data.clone(), false, true),
+        (CLOCK, SYSVAR, VT_SOL, [], false, false),
+        (voter1, SYSTEM, VT_SOL, [], true, false), // wrong signer for epoch 12!
+    ])
+    assert vt_exec(mut r_bad_pop, store12, f_bad_pop, vt_ix_authorize_bls(voter3, bls_pk, bad_pop), vote_features_mainnet()) == .Some(INVALID_ARGUMENT)
+    assert r_bad_pop.left == 100_000 - VOTE_DEFAULT_CU - VOTE_BLS_POP_CU
+
+    // Valid VoterWithBLS by withdrawer2 succeeds and locks out plain Authorize(Voter) afterward.
+    let (r_bls, f_bls) = vt_make_run(100_000, [
+        (vote_key, VOTE, min_rent, r_chk2.held[1].data.clone(), false, true),
+        (CLOCK, SYSVAR, VT_SOL, [], false, false),
+        (withdrawer2, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_bls, store12, f_bls, vt_ix_authorize_bls(voter3, bls_pk, bls_pop), vote_features_mainnet()) is .None
+    assert r_bls.left == 100_000 - VOTE_DEFAULT_CU - VOTE_BLS_POP_CU
+    let .Some(st3) = decode_vote_state_v4(r_bls.held[1].data) else { assert false; return }
+    assert st3.bls_pubkey_compressed is .Some(_)
+
+    // Once BLS pubkey is set, plain Authorize(Voter) fails with INVALID_INSTRUCTION under SIMD-0387.
+    let store14 = vt_store(900, 14, 15, [])
+    assert vt_exec(mut r_bls, store14, f_bls, vt_ix_authorize(voter1, 0), vote_features_mainnet()) == .Some(INVALID_INSTRUCTION)
+}
+
+test "vote: AuthorizeWithSeed and AuthorizeCheckedWithSeed including PubkeyError custom codes" {
+    let store = vt_store(100, 2, 3, [])
+    let vote_key = vt_key(5, 1)
+    let node = vt_key(5, 2)
+    let base = vt_key(5, 3)
+    let seed_owner = vt_key(5, 4)
+    let new_auth = vt_key(5, 5)
+    let seed = b"vote-seed-42"
+
+    // Derive expected authority pubkey via SHA256(base || seed || owner).
+    let derived_buf: Vec<u8> = []
+    derived_buf.push_bytes(base.bytes)
+    derived_buf.push_bytes(seed)
+    derived_buf.push_bytes(seed_owner.bytes)
+    let derived = Key { bytes: std.crypto.sha256(derived_buf) }
+
+    let min_rent = RentSysvar.mainnet().minimum_balance(VOTE_STATE_V4_SIZE)
+    let data = vt_init_vote_data(vote_key, node, derived, derived, 2, 5)
+
+    // Seed > 32 bytes with signed base -> Custom(0) (PubkeyError::MaxSeedLengthExceeded as u64).
+    let long_seed = b"012345678901234567890123456789012" // 33 bytes
+    let (r_long, f_long) = vt_make_run(50_000, [
+        (vote_key, VOTE, min_rent, data.clone(), false, true),
+        (CLOCK, SYSVAR, VT_SOL, [], false, false),
+        (base, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_long, store, f_long, vt_ix_authorize_with_seed(1, seed_owner, long_seed, new_auth), vote_features_mainnet()) == .Some(custom(0))
+
+    // Owner ending with "ProgramDerivedAddress" -> Custom(2) (PubkeyError::IllegalOwner as u64).
+    let bad_owner_bytes: [u8; 32] = [0u8; 32]
+    let pda_tag = b"ProgramDerivedAddress"
+    for i in 0..21 { bad_owner_bytes[11 + i] = pda_tag[i] }
+    let bad_owner = Key { bytes: bad_owner_bytes }
+    assert vt_exec(mut r_long, store, f_long, vt_ix_authorize_with_seed(1, bad_owner, seed, new_auth), vote_features_mainnet()) == .Some(custom(2))
+
+    // Unsigned base skips create_with_seed (even with long seed) and returns MISSING_SIGNATURE.
+    let (r_us, f_us) = vt_make_run(50_000, [
+        (vote_key, VOTE, min_rent, data.clone(), false, true),
+        (CLOCK, SYSVAR, VT_SOL, [], false, false),
+        (base, SYSTEM, VT_SOL, [], false, false),
+    ])
+    assert vt_exec(mut r_us, store, f_us, vt_ix_authorize_with_seed(1, seed_owner, long_seed, new_auth), vote_features_mainnet()) == .Some(MISSING_SIGNATURE)
+
+    // Valid AuthorizeWithSeed(Withdrawer).
+    let (r_ok, f_ok) = vt_make_run(50_000, [
+        (vote_key, VOTE, min_rent, data.clone(), false, true),
+        (CLOCK, SYSVAR, VT_SOL, [], false, false),
+        (base, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_ok, store, f_ok, vt_ix_authorize_with_seed(1, seed_owner, seed, new_auth), vote_features_mainnet()) is .None
+    let .Some(st_ok) = decode_vote_state_v4(r_ok.held[1].data) else { assert false; return }
+    assert st_ok.authorized_withdrawer == new_auth
+
+    // Valid AuthorizeCheckedWithSeed(Voter) requires account[3] signer.
+    let (r_cs, f_cs) = vt_make_run(50_000, [
+        (vote_key, VOTE, min_rent, data.clone(), false, true),
+        (CLOCK, SYSVAR, VT_SOL, [], false, false),
+        (base, SYSTEM, VT_SOL, [], true, false),
+        (new_auth, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_cs, store, f_cs, vt_ix_authorize_checked_with_seed(0, seed_owner, seed), vote_features_mainnet()) is .None
+    let .Some(st_cs) = decode_vote_state_v4(r_cs.held[1].data) else { assert false; return }
+    assert st_cs.authorized_voters.len() == 2 && st_cs.authorized_voters[1].epoch == 4 && st_cs.authorized_voters[1].pubkey == new_auth
+}
+
+// ============================================================================
+// 5. Withdraw (3), UpdateValidatorIdentity (4), Commissions & Collectors (5, 17, 18)
+// ============================================================================
+
+test "vote: Withdraw rent checks, ActiveVoteAccountClose Custom(18), and zeroing on close" {
+    let vote_key = vt_key(6, 1)
+    let node = vt_key(6, 2)
+    let withdrawer = vt_key(6, 3)
+    let recip = vt_key(6, 4)
+    let min_rent = RentSysvar.mainnet().minimum_balance(VOTE_STATE_V4_SIZE)
+
+    let st = VoteStateV4 {
+        node_pubkey: node,
+        authorized_withdrawer: withdrawer,
+        inflation_rewards_collector: vote_key,
+        block_revenue_collector: node,
+        inflation_rewards_commission_bps: 500,
+        block_revenue_commission_bps: 10_000,
+        pending_delegator_rewards: 10_000,
+        bls_pubkey_compressed: .None,
+        votes: [],
+        root_slot: .None,
+        authorized_voters: [VoteAuthorizedVoter { epoch: 10, pubkey: node }],
+        epoch_credits: [VoteEpochCredit { epoch: 10, credits: 100, prev_credits: 0 }],
+        last_timestamp: VoteBlockTimestamp { slot: 0, timestamp: 0 },
+    }
+    let data_pending = encode_vote_state_v4(st, VOTE_STATE_V4_SIZE) ?? []
+    let start_bal = min_rent + 10_000 + 50_000
+
+    let store11 = vt_store(500, 11, 12, [])
+    // Withdrawing 50,001 leaves remaining < min_rent + pending_delegator_rewards -> INSUFFICIENT_FUNDS.
+    let (r, f) = vt_make_run(50_000, [
+        (vote_key, VOTE, start_bal, data_pending.clone(), false, true),
+        (recip, SYSTEM, VT_SOL, [], false, true),
+        (withdrawer, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r, store11, f, vt_ix_withdraw(50_001), vote_features_mainnet()) == .Some(INSUFFICIENT_FUNDS)
+
+    // Withdrawing all lamports while pending_delegator_rewards > 0 -> INSUFFICIENT_FUNDS.
+    assert vt_exec(mut r, store11, f, vt_ix_withdraw(start_bal), vote_features_mainnet()) == .Some(INSUFFICIENT_FUNDS)
+
+    // Withdrawing 50,000 leaves exact min_rent + pending -> succeeds!
+    assert vt_exec(mut r, store11, f, vt_ix_withdraw(50_000), vote_features_mainnet()) is .None
+    assert r.held[1].lamports == min_rent + 10_000 && r.held[2].lamports == VT_SOL + 50_000
+
+    // With pending == 0, closing in epoch 11 when last credit epoch is 10 (11 - 10 = 1 < 2) -> ActiveVoteAccountClose Custom(18).
+    st.pending_delegator_rewards = 0
+    let data_active = encode_vote_state_v4(st, VOTE_STATE_V4_SIZE) ?? []
+    let (r_act, f_act) = vt_make_run(50_000, [
+        (vote_key, VOTE, min_rent, data_active.clone(), false, true),
+        (recip, SYSTEM, VT_SOL, [], false, true),
+        (withdrawer, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_act, store11, f_act, vt_ix_withdraw(min_rent), vote_features_mainnet()) == .Some(custom(18))
+
+    // In epoch 12 (12 - 10 == 2 >= 2), full withdrawal succeeds and zeros entire account data buffer!
+    let store12 = vt_store(900, 12, 13, [])
+    assert vt_exec(mut r_act, store12, f_act, vt_ix_withdraw(min_rent), vote_features_mainnet()) is .None
+    assert r_act.held[1].lamports == 0 && r_act.held[2].lamports == VT_SOL + min_rent
+    assert r_act.held[1].data.len() == VOTE_STATE_V4_SIZE
+    let all_zero = true
+    for b in r_act.held[1].data { if b != 0 { all_zero = false; break } }
+    assert all_zero
+}
+
+test "vote: UpdateValidatorIdentity, UpdateCommission, UpdateCommissionBps, UpdateCommissionCollector" {
+    let store = vt_store(300, 3, 4, [])
+    let vote_key = vt_key(7, 1)
+    let node1 = vt_key(7, 2)
+    let node2 = vt_key(7, 3)
+    let withdrawer = vt_key(7, 4)
+    let collector = vt_key(7, 5)
+    let min_rent = RentSysvar.mainnet().minimum_balance(VOTE_STATE_V4_SIZE)
+    let zero_rent = RentSysvar.mainnet().minimum_balance(0)
+    let data = vt_init_vote_data(vote_key, node1, node1, withdrawer, 3, 5)
+
+    // UpdateValidatorIdentity with custom_commission_collector OFF syncs block_revenue_collector = node2.
+    let (r_id1, f_id1) = vt_make_run(50_000, [
+        (vote_key, VOTE, min_rent, data.clone(), false, true),
+        (node2, SYSTEM, VT_SOL, [], true, false),
+        (withdrawer, SYSTEM, VT_SOL, [], true, false),
+    ])
+    let ix_id: Vec<u8> = []
+    ix_id.push_u32_le(4)
+    assert vt_exec(mut r_id1, store, f_id1, ix_id, vote_features_from_list([])) is .None
+    let .Some(s1) = decode_vote_state_v4(r_id1.held[1].data) else { assert false; return }
+    assert s1.node_pubkey == node2 && s1.block_revenue_collector == node2
+
+    // With custom_commission_collector ON, block_revenue_collector stays node1!
+    let (r_id2, f_id2) = vt_make_run(50_000, [
+        (vote_key, VOTE, min_rent, data.clone(), false, true),
+        (node2, SYSTEM, VT_SOL, [], true, false),
+        (withdrawer, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_id2, store, f_id2, ix_id, vote_features_mainnet()) is .None
+    let .Some(s2) = decode_vote_state_v4(r_id2.held[1].data) else { assert false; return }
+    assert s2.node_pubkey == node2 && s2.block_revenue_collector == node1
+
+    // UpdateCommission (5): no midpoint gate or clamping (255 -> 25500 bps).
+    let (r_c, f_c) = vt_make_run(50_000, [
+        (vote_key, VOTE, min_rent, data.clone(), false, true),
+        (withdrawer, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_c, store, f_c, vt_ix_update_commission(255), vote_features_mainnet()) is .None
+    let .Some(sc) = decode_vote_state_v4(r_c.held[1].data) else { assert false; return }
+    assert sc.inflation_rewards_commission_bps == 25_500
+
+    // UpdateCommissionBps (18): InflationRewards (0) succeeds; BlockRevenue (1) fails without block_revenue_sharing.
+    assert vt_exec(mut r_c, store, f_c, vt_ix_update_commission_bps(425, 0), vote_features_mainnet()) is .None
+    assert vt_exec(mut r_c, store, f_c, vt_ix_update_commission_bps(900, 1), vote_features_mainnet()) == .Some(INVALID_INSTRUCTION)
+    let br_feats = vote_features_from_list([VOTE_FEAT_BLOCK_REV_SHARING])
+    assert vt_exec(mut r_c, store, f_c, vt_ix_update_commission_bps(900, 1), br_feats) is .None
+    let .Some(sbps) = decode_vote_state_v4(r_c.held[1].data) else { assert false; return }
+    assert sbps.inflation_rewards_commission_bps == 425 && sbps.block_revenue_commission_bps == 900
+
+    // UpdateCommissionCollector (17): gated by custom_commission_collector.
+    let (r_col, f_col) = vt_make_run(50_000, [
+        (vote_key, VOTE, min_rent, data.clone(), false, true),
+        (collector, SYSTEM, zero_rent, [], false, true),
+        (withdrawer, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_col, store, f_col, vt_ix_update_collector(0), vote_features_from_list([])) == .Some(INVALID_INSTRUCTION)
+    assert vt_exec(mut r_col, store, f_col, vt_ix_update_collector(0), vote_features_mainnet()) is .None
+    assert vt_exec(mut r_col, store, f_col, vt_ix_update_collector(1), vote_features_mainnet()) is .None
+    let .Some(scol) = decode_vote_state_v4(r_col.held[1].data) else { assert false; return }
+    assert scol.inflation_rewards_collector == collector && scol.block_revenue_collector == collector
+}
+
+// ============================================================================
+// 6. Tower Voting: Vote, UpdateVoteState, CompactUpdateVoteState, TowerSync & Errors
+// ============================================================================
+
+test "vote: legacy Vote lockout doubling, root advancement on 32nd vote, and Timely Vote Credits" {
+    let vote_key = vt_key(8, 1)
+    let node = vt_key(8, 2)
+    let voter = vt_key(8, 3)
+    let min_rent = RentSysvar.mainnet().minimum_balance(VOTE_STATE_V4_SIZE)
+    let data = vt_init_vote_data(vote_key, node, voter, node, 1, 0)
+
+    // Build descending SlotHashes for slots 40 down to 1.
+    let sh: Vec<(u64, Key)> = []
+    let s: u64 = 40
+    while s >= 1 {
+        sh.push((s, vt_key(80, s.to_u8())))
+        s -= 1
+    }
+
+    // Vote sequentially on slots 1..=32 at current_slot = slot + 1 (latency 1 <= grace 2 -> 16 TVC credits each).
+    let cur_data = move data
+    for v_slot in 1u64..33 {
+        let cur_slot = if v_slot == 1 { 4u64 } else { v_slot + 1 } // slot 1 gets latency 3 -> 15 credits!
+        let store = vt_store(cur_slot, 1, 2, sh)
+        let (r, f) = vt_make_run(20_000, [
+            (vote_key, VOTE, min_rent, cur_data, false, true),
+            (SLOT_HASHES, SYSVAR, VT_SOL, [], false, false),
+            (CLOCK, SYSVAR, VT_SOL, [], false, false),
+            (voter, SYSTEM, VT_SOL, [], true, false),
+        ])
+        let ix = vt_ix_vote([v_slot], vt_key(80, v_slot.to_u8()), .Some(1_700_000_000 + v_slot.to_i64()))
+        assert vt_exec(mut r, store, f, ix, vote_features_mainnet()) is .None
+        cur_data = r.held[1].data.clone()
+    }
+
+    let .Some(st) = decode_vote_state_v4(cur_data) else { assert false; return }
+    assert st.votes.len() == 31
+    assert st.root_slot == .Some(1)
+    assert st.votes[0].slot == 2 && st.votes[0].conf == 31 && st.votes[0].latency == 1
+    assert st.votes[30].slot == 32 && st.votes[30].conf == 1 && st.votes[30].latency == 1
+    // Slot 1 had latency 3 -> grace=2, diff=1 -> 16 - 1 = 15 credits!
+    assert st.epoch_credits.len() == 1
+    assert st.epoch_credits[0].epoch == 1 && st.epoch_credits[0].credits == 15 && st.epoch_credits[0].prev_credits == 0
+
+    // Vote slot 33 -> pops slot 2 (latency 1 -> 16 credits) -> total credits = 15 + 16 = 31!
+    let store34 = vt_store(34, 1, 2, sh)
+    let (r33, f33) = vt_make_run(20_000, [
+        (vote_key, VOTE, min_rent, cur_data, false, true),
+        (SLOT_HASHES, SYSVAR, VT_SOL, [], false, false),
+        (CLOCK, SYSVAR, VT_SOL, [], false, false),
+        (voter, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r33, store34, f33, vt_ix_vote([33], vt_key(80, 33), .None), vote_features_mainnet()) is .None
+    let .Some(st33) = decode_vote_state_v4(r33.held[1].data) else { assert false; return }
+    assert st33.root_slot == .Some(2) && st33.epoch_credits[0].credits == 31
+
+    // Vote error checks: EmptySlots (3), VoteTooOld (0), SlotHashMismatch (2), TimestampTooOld (4).
+    assert vt_exec(mut r33, store34, f33, vt_ix_vote([], vt_key(80, 33), .None), vote_features_mainnet()) == .Some(custom(3))
+    assert vt_exec(mut r33, store34, f33, vt_ix_vote([33], vt_key(80, 33), .None), vote_features_mainnet()) == .Some(custom(0))
+    assert vt_exec(mut r33, store34, f33, vt_ix_vote([34], vt_key(80, 99), .None), vote_features_mainnet()) == .Some(custom(2))
+    assert vt_exec(mut r33, store34, f33, vt_ix_vote([34], vt_key(80, 34), .Some(1_699_999_999)), vote_features_mainnet()) == .Some(custom(4))
+}
+
+test "vote: UpdateVoteState, CompactUpdateVoteState, TowerSync, VoteErrors, and deprecation gates" {
+    let vote_key = vt_key(9, 1)
+    let node = vt_key(9, 2)
+    let voter = vt_key(9, 3)
+    let min_rent = RentSysvar.mainnet().minimum_balance(VOTE_STATE_V4_SIZE)
+    let data = vt_init_vote_data(vote_key, node, voter, node, 4, 0)
+
+    // SlotHashes: 120 down to 100.
+    let sh: Vec<(u64, Key)> = []
+    let s: u64 = 120
+    while s >= 100 {
+        sh.push((s, vt_key(90, s.to_u8())))
+        s -= 1
+    }
+    let store = vt_store(106, 4, 5, sh)
+
+    let (r, f) = vt_make_run(200_000, [
+        (vote_key, VOTE, min_rent, data, false, true),
+        (voter, SYSTEM, VT_SOL, [], true, false),
+    ])
+
+    // 1. UpdateVoteState (8): root = Some(100), votes = [(101, 3), (102, 2), (103, 1)].
+    let ix1 = vt_ix_vsu(8, [(101, 3), (102, 2), (103, 1)], .Some(100), vt_key(90, 103), .Some(1_700_000_500))
+    assert vt_exec(mut r, store, f, ix1, vote_features_mainnet()) is .None
+    let .Some(s1) = decode_vote_state_v4(r.held[1].data) else { assert false; return }
+    assert s1.root_slot == .Some(100) && s1.votes.len() == 3
+    // Latencies computed at current_slot=106: 101->5, 102->4, 103->3.
+    assert s1.votes[0].latency == 5 && s1.votes[1].latency == 4 && s1.votes[2].latency == 3
+    // Root changed from None -> Some(100) with 0 prior rooted votes -> epoch_credits entry created with 0.
+    assert s1.epoch_credits.len() == 1 && s1.epoch_credits[0].credits == 0
+
+    // 2. CompactUpdateVoteState (12): advance root to 101 (awards credits for slot 101, latency 5 -> 16-(5-2)=13 credits).
+    let store108 = vt_store(108, 4, 5, sh)
+    let ix2 = vt_ix_compact(12, [(102, 3), (103, 2), (104, 1)], .Some(101), vt_key(90, 104), .None, .None)
+    assert vt_exec(mut r, store108, f, ix2, vote_features_mainnet()) is .None
+    let .Some(s2) = decode_vote_state_v4(r.held[1].data) else { assert false; return }
+    assert s2.root_slot == .Some(101)
+    assert s2.votes[0].slot == 102 && s2.votes[0].latency == 4 // preserved from prior state!
+    assert s2.votes[2].slot == 104 && s2.votes[2].latency == 4 // new slot: 108 - 104 = 4
+    assert s2.epoch_credits[0].credits == 13
+
+    // 3. VoteError cases on TowerSync (14):
+    // RootRollBack (12): root=100 < current root=101.
+    assert vt_exec(mut r, store108, f, vt_ix_compact(14, [(102, 3), (103, 2), (105, 1)], .Some(100), vt_key(90, 105), .None, .Some(vt_key(91, 1))), vote_features_mainnet()) == .Some(custom(12))
+    // ConfirmationRollBack (13): slot 102 conf 2 < current 3.
+    assert vt_exec(mut r, store108, f, vt_ix_compact(14, [(102, 2), (105, 1)], .Some(101), vt_key(90, 105), .None, .Some(vt_key(91, 1))), vote_features_mainnet()) == .Some(custom(13))
+    // LockoutConflict (6): drop slot 103 (last_locked_out = 103 + 2^2 = 107 >= 105).
+    assert vt_exec(mut r, store108, f, vt_ix_compact(14, [(102, 4), (105, 1)], .Some(101), vt_key(90, 105), .None, .Some(vt_key(91, 1))), vote_features_mainnet()) == .Some(custom(6))
+    // ZeroConfirmations (10): conf == 0.
+    assert vt_exec(mut r, store108, f, vt_ix_vsu(8, [(102, 3), (103, 2), (105, 0)], .Some(101), vt_key(90, 105), .None), vote_features_mainnet()) == .Some(custom(10))
+    // ConfirmationTooLarge (11): conf == 32.
+    assert vt_exec(mut r, store108, f, vt_ix_vsu(8, [(102, 32), (105, 1)], .Some(101), vt_key(90, 105), .None), vote_features_mainnet()) == .Some(custom(11))
+    // SlotSmallerThanRoot (14): vote slot 102 <= root 102.
+    assert vt_exec(mut r, store108, f, vt_ix_vsu(8, [(102, 3), (103, 2), (105, 1)], .Some(102), vt_key(90, 105), .None), vote_features_mainnet()) == .Some(custom(14))
+    // ConfirmationsNotOrdered (9): conf 3 then conf 3.
+    assert vt_exec(mut r, store108, f, vt_ix_vsu(8, [(102, 3), (103, 3), (105, 1)], .Some(101), vt_key(90, 105), .None), vote_features_mainnet()) == .Some(custom(9))
+    // NewVoteStateLockoutMismatch (7): slot 102 conf 3 locked out to 110, slot 111 > 110.
+    assert vt_exec(mut r, store108, f, vt_ix_vsu(8, [(102, 3), (111, 1)], .Some(101), vt_key(90, 111), .None), vote_features_mainnet()) == .Some(custom(7))
+    // RootOnDifferentFork (17): root 105 absent from slot_hashes (remove 105 from sh).
+    let sh_gap: Vec<(u64, Key)> = []
+    for e in sh { if e.0 != 105 { sh_gap.push(e) } }
+    let store_gap = vt_store(110, 4, 5, sh_gap)
+    assert vt_exec(mut r, store_gap, f, vt_ix_vsu(8, [(106, 1)], .Some(105), vt_key(90, 106), .None), vote_features_mainnet()) == .Some(custom(17))
+
+    // 4. Deprecation gates:
+    // `deprecate_legacy_vote_ixs` rejects UpdateVoteState/CompactUpdateVoteState, but ALLOWS TowerSync (14)!
+    let dep_feats = VoteFeatures {
+        deprecate_legacy_vote_ixs: true,
+        alpenglow_migration_succeeded: false,
+        bls_pubkey_management: true,
+        custom_commission_collector: true,
+        block_revenue_sharing: false,
+        vote_account_initialize_v2: false,
+    }
+    let ix_comp_105 = vt_ix_compact(12, [(102, 4), (103, 3), (104, 2), (105, 1)], .Some(101), vt_key(90, 105), .None, .None)
+    assert vt_exec(mut r, store108, f, ix_comp_105, dep_feats) == .Some(INVALID_INSTRUCTION)
+    let ix_ts_105 = vt_ix_compact(14, [(102, 4), (103, 3), (104, 2), (105, 1)], .Some(101), vt_key(90, 105), .None, .Some(vt_key(91, 2)))
+    assert vt_exec(mut r, store108, f, ix_ts_105, dep_feats) is .None
+
+    // `alpenglow_migration_succeeded` rejects TowerSync (14) too!
+    let ag_feats = VoteFeatures { alpenglow_migration_succeeded: true, ..dep_feats }
+    let ix_ts_106 = vt_ix_compact(14, [(102, 5), (103, 4), (104, 3), (105, 2), (106, 1)], .Some(101), vt_key(90, 106), .None, .Some(vt_key(91, 3)))
+    assert vt_exec(mut r, store108, f, ix_ts_106, ag_feats) == .Some(INVALID_INSTRUCTION)
+}
+
+// ============================================================================
+// 7. Auto-Conversion of V1_14_11 (3731B) & V3 (3762B) -> V4 + Rent-Checked Realloc
+// ============================================================================
+
+test "vote: V1_14_11 and V3 auto-convert to V4 with rent-checked 3731->3762 realloc" {
+    let store = vt_store(400, 7, 8, [])
+    let vote_key = vt_key(10, 1)
+    let node = vt_key(10, 2)
+    let voter = vt_key(10, 3)
+    let withdrawer = vt_key(10, 4)
+
+    let v1_bytes = vt_encode_legacy_vote(
+        1, node, withdrawer, 8,
+        [VoteLanded { latency: 99, slot: 350, conf: 2 }],
+        .Some(300),
+        [(7, voter)],
+        [VoteEpochCredit { epoch: 6, credits: 500, prev_credits: 100 }],
+        3731,
+    )
+    let v3_bytes = vt_encode_legacy_vote(
+        2, node, withdrawer, 12,
+        [VoteLanded { latency: 4, slot: 360, conf: 1 }],
+        .Some(310),
+        [(7, voter)],
+        [VoteEpochCredit { epoch: 6, credits: 800, prev_credits: 200 }],
+        VOTE_STATE_V4_SIZE,
+    )
+
+    // Verify pure decoder conversions.
+    let .Some(c1) = decode_vote_state_any(vote_key, v1_bytes) else { assert false; return }
+    assert c1.inflation_rewards_collector == vote_key && c1.block_revenue_collector == node
+    assert c1.inflation_rewards_commission_bps == 800 && c1.block_revenue_commission_bps == 10_000
+    assert c1.votes.len() == 1 && c1.votes[0].latency == 0 && c1.votes[0].slot == 350
+    assert decode_vote_state_v4(v1_bytes) is .None // strict V4 decoder rejects V1_14_11!
+
+    let .Some(c3) = decode_vote_state_any(vote_key, v3_bytes) else { assert false; return }
+    assert c3.inflation_rewards_commission_bps == 1200 && c3.votes[0].latency == 4
+
+    // Uninitialized V1_14_11 (empty authorized_voters) returns UninitializedAccount (Wrong 9),
+    // whereas tag 0 returns InvalidAccountData (Wrong 3).
+    let v1_uninit = vt_encode_legacy_vote(1, node, withdrawer, 0, [], .None, [], [], 3731)
+    let rent_v4 = RentSysvar.mainnet().minimum_balance(VOTE_STATE_V4_SIZE)
+    let (r_un, f_un) = vt_make_run(50_000, [
+        (vote_key, VOTE, rent_v4, v1_uninit, false, true),
+        (withdrawer, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_un, store, f_un, vt_ix_update_commission(5), vote_features_mainnet()) == .Some(VOTE_UNINITIALIZED)
+
+    let (r_z, f_z) = vt_make_run(50_000, [
+        (vote_key, VOTE, rent_v4, Vec.zeroed_u8(VOTE_STATE_V4_SIZE), false, true),
+        (withdrawer, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_z, store, f_z, vt_ix_update_commission(5), vote_features_mainnet()) == .Some(INVALID_ACCOUNT)
+
+    // Realloc rent check: 3731B account with lamports == rent(3731) (< rent(3762)) fails with AccountNotRentExempt (Wrong 43)!
+    let rent_v1 = RentSysvar.mainnet().minimum_balance(3731)
+    assert rent_v1 < rent_v4
+    let (r_low, f_low) = vt_make_run(50_000, [
+        (vote_key, VOTE, rent_v1, v1_bytes.clone(), false, true),
+        (withdrawer, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_low, store, f_low, vt_ix_update_commission(9), vote_features_mainnet()) == .Some(VOTE_NOT_RENT_EXEMPT)
+
+    // With lamports == rent(3762), UpdateCommission reallocs 3731 -> 3762 and persists tag 3 (VoteStateV4)!
+    let (r_ok, f_ok) = vt_make_run(50_000, [
+        (vote_key, VOTE, rent_v4, v1_bytes, false, true),
+        (withdrawer, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_ok, store, f_ok, vt_ix_update_commission(9), vote_features_mainnet()) is .None
+    assert r_ok.held[1].data.len() == VOTE_STATE_V4_SIZE
+    assert std.bytes.load_u32_le(r_ok.held[1].data, 0) == 3
+    let .Some(after) = decode_vote_state_v4(r_ok.held[1].data) else { assert false; return }
+    assert after.inflation_rewards_commission_bps == 900
+    assert after.votes.len() == 1 && after.votes[0].slot == 350 && after.votes[0].latency == 0
+    assert after.epoch_credits.len() == 1 && after.epoch_credits[0].credits == 500
+
+    // Realloc still works even when SysvarRent is absent from Store (uses bank Rent::default() fallback).
+    let store_no_rent = Store.new(std.crypto.SipKey.from_bytes([12u8; 16]))
+    store_no_rent.read_sysvars()
+    let v1_again = vt_encode_legacy_vote(1, node, withdrawer, 3, [], .None, [(7, voter)], [], 3731)
+    let (r_nr, f_nr) = vt_make_run(50_000, [
+        (vote_key, VOTE, rent_v4, v1_again, false, true),
+        (withdrawer, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_nr, store_no_rent, f_nr, vt_ix_update_commission(15), vote_features_mainnet()) is .None
+    assert r_nr.held[1].data.len() == VOTE_STATE_V4_SIZE
+
+    // Zero-lamport Clock sysvar is treated as nonexistent -> UNSUPPORTED_SYSVAR.
+    let store_zero_clk = vt_store(400, 7, 8, [])
+    store_zero_clk.put(CLOCK, Account { owner: SYSVAR, lamports: 0, data: encode_clock(ClockSysvar { slot: 400, epoch_start_timestamp: 0, epoch: 7, leader_schedule_epoch: 8, unix_timestamp: 0 }), executable: false })
+    store_zero_clk.read_sysvars()
+    let (r_zc, f_zc) = vt_make_run(50_000, [
+        (vote_key, VOTE, rent_v4, r_nr.held[1].data.clone(), false, true),
+        (CLOCK, SYSVAR, 0, [], false, false),
+        (withdrawer, SYSTEM, VT_SOL, [], true, false),
+    ])
+    assert vt_exec(mut r_zc, store_zero_clk, f_zc, vt_ix_authorize(voter, 1), vote_features_mainnet()) == .Some(UNSUPPORTED_SYSVAR)
+}
+
+test "vote: Switch variants (VoteSwitch, UpdateVoteStateSwitch, CompactUpdateVoteStateSwitch, TowerSyncSwitch)" {
+    let vote_key = vt_key(11, 1)
+    let node = vt_key(11, 2)
+    let voter = vt_key(11, 3)
+    let min_rent = RentSysvar.mainnet().minimum_balance(VOTE_STATE_V4_SIZE)
+    let data = vt_init_vote_data(vote_key, node, voter, node, 1, 0)
+
+    let sh: Vec<(u64, Key)> = []
+    let s: u64 = 30
+    while s >= 1 {
+        sh.push((s, vt_key(110, s.to_u8())))
+        s -= 1
+    }
+    let store = vt_store(25, 1, 2, sh)
+
+    let (r, f) = vt_make_run(200_000, [
+        (vote_key, VOTE, min_rent, data, false, true),
+        (SLOT_HASHES, SYSVAR, VT_SOL, [], false, false),
+        (CLOCK, SYSVAR, VT_SOL, [], false, false),
+        (voter, SYSTEM, VT_SOL, [], true, false),
+    ])
+
+    // VoteSwitch (6)
+    let ix6: Vec<u8> = []
+    ix6.push_u32_le(6)
+    ix6.push_u64_le(1)
+    ix6.push_u64_le(10)
+    ix6.push_bytes(vt_key(110, 10).bytes)
+    ix6.push(0u8) // timestamp = None
+    ix6.push_bytes(vt_key(111, 1).bytes) // switch proof hash
+    assert vt_exec(mut r, store, f, ix6, vote_features_mainnet()) is .None
+
+    // UpdateVoteStateSwitch (9)
+    let ix9 = vt_ix_vsu(9, [(10, 2), (11, 1)], .None, vt_key(110, 11), .None)
+    assert vt_exec(mut r, store, f, ix9, vote_features_mainnet()) is .None
+
+    // CompactUpdateVoteStateSwitch (13)
+    let ix13 = vt_ix_compact(13, [(10, 3), (11, 2), (12, 1)], .None, vt_key(110, 12), .None, .None)
+    assert vt_exec(mut r, store, f, ix13, vote_features_mainnet()) is .None
+
+    // TowerSyncSwitch (15)
+    let ix15 = vt_ix_compact(15, [(10, 4), (11, 3), (12, 2), (13, 1)], .None, vt_key(110, 13), .None, .Some(vt_key(112, 1)))
+    assert vt_exec(mut r, store, f, ix15, vote_features_mainnet()) is .None
+
+    let .Some(st) = decode_vote_state_v4(r.held[1].data) else { assert false; return }
+    assert st.votes.len() == 4 && st.votes[3].slot == 13 && st.votes[0].conf == 4
+}

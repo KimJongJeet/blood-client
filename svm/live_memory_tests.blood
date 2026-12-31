@@ -1,0 +1,484 @@
+/// Unit tests for `svm/live_memory.blood`:
+///   1. `lre_stake_is_evictable`, `lre_stake_evict_epoch`, and `lre_is_protected_account_v2`
+///      covering every `StakeStateV2` variant, bootstrap stakes, active/warming/deactivating/
+///      still-cooling stakes, stale/empty `StakeHistoryData`, and `protected_set` overrides.
+///   2. Reached-limit pressure eviction (`lre_evict_accounts_bounded`): drops store-held bytes
+///      below `max_memory_bytes` (evicting non-rewardable stakes while preserving active stakes
+///      and `store.lthash`), and enforces the 60-second cooldown gate (`gate.pressure_runs == 1`)
+///      when protected accounts keep store-held bytes above a tight limit.
+///   3. Exact store-held byte accounting (`lre_store_held_bytes` & `LreStoreMemoryTracker`):
+///      remains exact even after `Store.settle()` resets `store.weight` to `0`, drops immediately
+///      upon eviction, and stays in sync across incremental idle scans and tracked evictions.
+///
+/// All private helpers are prefixed `lmemt_` / `LMEMT_` to avoid collisions in `namespace svm`.
+namespace svm
+
+priv fn lmemt_key(tag: u8, n: u64) -> Key {
+    let buf: [u8; 10] = [0u8; 10]
+    buf[0] = 0x77u8
+    buf[1] = tag
+    std.bytes.store_u64_le_slice(mut buf, 2, n)
+    Key { bytes: std.crypto.sha256(buf) }
+}
+
+priv fn lmemt_sip() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0x6c, 0x6d, 0x65, 0x6d, 0x74, 0x5f, 0x73, 0x65, 0x63, 0x37, 0x5f, 0x6b, 0x65, 0x79, 0x07, 0x01])
+}
+
+priv fn lmemt_has_key(keys: [Key], target: Key) -> bool {
+    for k in keys {
+        if k == target { return true }
+    }
+    false
+}
+
+priv fn lmemt_make_stake_tag_account(tag: u32, lamports: u64) -> Account {
+    let data = Vec.filled<u8>(200u64, 0u8)
+    data.put_u32_le(0, tag)
+    Account { owner: STAKE_PROGRAM_ID, lamports, data: move data, executable: false }
+}
+
+priv fn lmemt_make_delegated_stake(
+    voter: Key,
+    stake: u64,
+    activation_epoch: u64,
+    deactivation_epoch: u64,
+    lamports: u64,
+) -> Account {
+    let data = Vec.filled<u8>(200u64, 0u8)
+    data.put_u32_le(0, 2u32) // StakeStateV2::Stake
+    let i: u64 = 0
+    while i < 32 {
+        data[124 + i] = voter.bytes[i]
+        i += 1
+    }
+    data.put_u64_le(156, stake)
+    data.put_u64_le(164, activation_epoch)
+    data.put_u64_le(172, deactivation_epoch)
+    data.put_u64_le(180, 0x3fd0_0000_0000_0000u64) // 0.25f64 legacy field
+    data.put_u64_le(188, 100u64)
+    data[196] = 0u8
+    Account { owner: STAKE_PROGRAM_ID, lamports, data: move data, executable: false }
+}
+
+/// Builds a `StakeHistoryData` covering epochs `1125..=1128` where epochs 1125, 1126, and 1128
+/// have normal cooldown capacity (deactivating = 1% of effective -> instant 1-epoch cooldown).
+priv fn lmemt_make_stake_history() -> StakeHistoryData {
+    let sh = StakeHistoryData.empty()
+    sh.add(1125, StakeHistoryEntry { effective: 1_000_000_000_000, activating: 10_000_000_000, deactivating: 10_000_000_000 })
+    sh.add(1126, StakeHistoryEntry { effective: 1_000_000_000_000, activating: 10_000_000_000, deactivating: 10_000_000_000 })
+    sh.add(1127, StakeHistoryEntry { effective: 100_000_000_000, activating: 0, deactivating: 1_000_000_000_000 })
+    sh.add(1128, StakeHistoryEntry { effective: 1_000_000_000_000, activating: 10_000_000_000, deactivating: 10_000_000_000 })
+    sh
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: `lre_stake_is_evictable`, `lre_stake_evict_epoch` & `lre_is_protected_account_v2`
+// ---------------------------------------------------------------------------
+
+test "live_memory lre_stake_is_evictable classifies non-rewardable vs active/warming/deactivating stakes" {
+    let voter = lmemt_key(1, 1)
+    let sh = lmemt_make_stake_history()
+    let current_epoch: u64 = 1129
+    let new_rate_epoch: Option<u64> = .Some(513u64)
+
+    // 1. Evictable stakes:
+    let closed_stake = Account { owner: STAKE_PROGRAM_ID, lamports: 0, data: [], executable: false }
+    assert lre_stake_is_evictable(closed_stake, current_epoch, sh, new_rate_epoch)
+
+    let uninit_stake = lmemt_make_stake_tag_account(0u32, 2_282_880)
+    assert lre_stake_is_evictable(uninit_stake, current_epoch, sh, new_rate_epoch)
+
+    let init_undelegated = lmemt_make_stake_tag_account(1u32, 2_282_880)
+    assert lre_stake_is_evictable(init_undelegated, current_epoch, sh, new_rate_epoch)
+
+    let rewards_pool_tag3 = lmemt_make_stake_tag_account(3u32, 2_282_880)
+    assert lre_stake_is_evictable(rewards_pool_tag3, current_epoch, sh, new_rate_epoch)
+
+    let short_stake = Account { owner: STAKE_PROGRAM_ID, lamports: 1_000_000, data: [2u8, 0u8, 0u8, 0u8], executable: false }
+    assert lre_stake_is_evictable(short_stake, current_epoch, sh, new_rate_epoch)
+
+    let zero_stake = lmemt_make_delegated_stake(voter, 0u64, 1000, std.u64.MAX, 2_282_880)
+    assert lre_stake_is_evictable(zero_stake, current_epoch, sh, new_rate_epoch)
+
+    let act_eq_deact = lmemt_make_delegated_stake(voter, 10_000_000_000, 1129, 1129, 10_002_282_880)
+    assert lre_stake_is_evictable(act_eq_deact, current_epoch, sh, new_rate_epoch)
+
+    // Cooled down in 1 epoch (deact=1128 < 1129, uncongested cluster at epoch 1128 -> effective=0 at 1129).
+    let cooled_recent = lmemt_make_delegated_stake(voter, 5_000_000_000, 1000, 1128, 5_002_282_880)
+    assert lre_stake_is_evictable(cooled_recent, current_epoch, sh, new_rate_epoch)
+
+    // Very old deactivation pruned from StakeHistory (deact=400 < oldest 1125 -> effective=0 at 1129).
+    let cooled_old = lmemt_make_delegated_stake(voter, 5_000_000_000, 300, 400, 5_002_282_880)
+    assert lre_stake_is_evictable(cooled_old, current_epoch, sh, new_rate_epoch)
+
+    // 2. Protected (non-evictable) stakes:
+    let non_stake_sys = Account { owner: SYSTEM, lamports: 1_000_000, data: [], executable: false }
+    assert !lre_stake_is_evictable(non_stake_sys, current_epoch, sh, new_rate_epoch)
+
+    let active_stake = lmemt_make_delegated_stake(voter, 10_000_000_000, 1000, std.u64.MAX, 10_002_282_880)
+    assert !lre_stake_is_evictable(active_stake, current_epoch, sh, new_rate_epoch)
+
+    // Genesis/bootstrap stake (`activation_epoch == u64::MAX && deactivation_epoch == u64::MAX`) MUST stay protected!
+    let bootstrap_stake = lmemt_make_delegated_stake(voter, 10_000_000_000, std.u64.MAX, std.u64.MAX, 10_002_282_880)
+    assert !lre_stake_is_evictable(bootstrap_stake, current_epoch, sh, new_rate_epoch)
+
+    // Warming up in current_epoch (`activation_epoch == 1129`).
+    let warming_stake = lmemt_make_delegated_stake(voter, 10_000_000_000, 1129, std.u64.MAX, 10_002_282_880)
+    assert !lre_stake_is_evictable(warming_stake, current_epoch, sh, new_rate_epoch)
+
+    // Currently deactivating IN current_epoch (`deactivation_epoch == 1129`).
+    let deactivating_now = lmemt_make_delegated_stake(voter, 10_000_000_000, 1000, 1129, 10_002_282_880)
+    assert !lre_stake_is_evictable(deactivating_now, current_epoch, sh, new_rate_epoch)
+
+    // Deactivated in congested epoch 1127: at epoch 1128 only 0.9% cooled, at epoch 1129 let's make
+    // a 2-epoch congested history so it is STILL cooling at 1129!
+    let sh_congested = StakeHistoryData.empty()
+    sh_congested.add(1127, StakeHistoryEntry { effective: 100_000_000_000, activating: 0, deactivating: 10_000_000_000_000 })
+    sh_congested.add(1128, StakeHistoryEntry { effective: 100_000_000_000, activating: 0, deactivating: 10_000_000_000_000 })
+    let still_cooling = lmemt_make_delegated_stake(voter, 50_000_000_000, 1000, 1127, 50_002_282_880)
+    let .Some(del_cool) = decode_stake_account_delegation(still_cooling.data) else { assert false; return }
+    let st_cool = stake_activating_and_deactivating_v2(del_cool, current_epoch, sh_congested, new_rate_epoch)
+    assert st_cool.effective > 0 && st_cool.deactivating > 0
+    assert !lre_stake_is_evictable(still_cooling, current_epoch, sh_congested, new_rate_epoch)
+
+    // Conservative guard on empty or stale StakeHistoryData:
+    let sh_empty = StakeHistoryData.empty()
+    assert !lre_stake_is_evictable(cooled_recent, current_epoch, sh_empty, new_rate_epoch)
+    let sh_stale = StakeHistoryData.empty()
+    sh_stale.add(1127, StakeHistoryEntry { effective: 1_000_000_000_000, activating: 0, deactivating: 10_000_000_000 })
+    assert !lre_stake_is_evictable(cooled_recent, current_epoch, sh_stale, new_rate_epoch)
+
+    // Partitioned-rewards window helper protects epoch-1 deactivations until distribution ends:
+    assert lre_stake_evict_epoch(1130, false) == 1130
+    assert lre_stake_evict_epoch(1130, true) == 1129
+    let sh_ep1130 = sh.clone_data()
+    sh_ep1130.add(1129, StakeHistoryEntry { effective: 1_000_000_000_000, activating: 10_000_000_000, deactivating: 10_000_000_000 })
+    let deact_1129 = lmemt_make_delegated_stake(voter, 5_000_000_000, 1000, 1129, 5_002_282_880)
+    assert !lre_stake_is_evictable(deact_1129, lre_stake_evict_epoch(1130, true), sh_ep1130, new_rate_epoch)
+    assert lre_stake_is_evictable(deact_1129, lre_stake_evict_epoch(1130, false), sh_ep1130, new_rate_epoch)
+
+    // 3. `lre_is_protected_account_v2` overrides `protected_set` for non-rewardable stakes,
+    //    while keeping active stakes, VOTE, FEATURE, SYSVAR, NATIVE_LOADER, and non-stake protected_set keys!
+    let prot: std.SecureMap<Key, bool> = std.SecureMap.with_key(lmemt_sip())
+    let k_evict_stake = lmemt_key(2, 1)
+    let k_active_stake = lmemt_key(2, 2)
+    let k_prot_pda = lmemt_key(2, 3)
+    let k_vote = lmemt_key(2, 4)
+    let k_feat = lmemt_key(2, 5)
+    let k_sys = lmemt_key(2, 6)
+    let k_nat = lmemt_key(2, 7)
+    let k_plain = lmemt_key(2, 8)
+
+    prot.insert(k_evict_stake, true) // Added during background Stake sweep!
+    prot.insert(k_active_stake, true)
+    prot.insert(k_prot_pda, true)
+
+    assert !lre_is_protected_account_v2(k_evict_stake, cooled_recent, prot, current_epoch, sh, new_rate_epoch)
+    assert !lre_is_protected_account_v2(k_evict_stake, init_undelegated, prot, current_epoch, sh, new_rate_epoch)
+    assert lre_is_protected_account_v2(k_active_stake, active_stake, prot, current_epoch, sh, new_rate_epoch)
+    assert lre_is_protected_account_v2(k_prot_pda, non_stake_sys, prot, current_epoch, sh, new_rate_epoch)
+    assert lre_is_protected_account_v2(k_vote, Account { owner: VOTE, lamports: 1_000, data: [], executable: false }, prot, current_epoch, sh, new_rate_epoch)
+    assert lre_is_protected_account_v2(k_feat, Account { owner: FEATURE_PROGRAM_ID, lamports: 1_000, data: [], executable: false }, prot, current_epoch, sh, new_rate_epoch)
+    assert lre_is_protected_account_v2(k_sys, Account { owner: SYSVAR, lamports: 1_000, data: [], executable: false }, prot, current_epoch, sh, new_rate_epoch)
+    assert lre_is_protected_account_v2(k_nat, Account { owner: NATIVE_LOADER, lamports: 1, data: [], executable: true }, prot, current_epoch, sh, new_rate_epoch)
+    assert !lre_is_protected_account_v2(k_plain, non_stake_sys, prot, current_epoch, sh, new_rate_epoch)
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Reached-Limit Pressure Eviction + 60s Cooldown Gate + LtHash Invariance
+// ---------------------------------------------------------------------------
+
+test "live_memory reached-limit pressure eviction drops store-held bytes, evicts dead stakes, keeps active stakes & LtHash, and honors 60s cooldown" {
+    let sip = lmemt_sip()
+    let store = Store.new(sip)
+    store.full = 16_000_000
+    store.heavy = 16 * 1024 * 1024 * 1024
+    store.track_lthash = true
+
+    let voter = lmemt_key(10, 99)
+    let sh = lmemt_make_stake_history()
+    let current_epoch: u64 = 1129
+    let new_rate_epoch: Option<u64> = .Some(513u64)
+
+    let k_vote = lmemt_key(11, 1)
+    let k_feat = lmemt_key(11, 2)
+    let k_prot_pda = lmemt_key(11, 3)
+    let k_stake_active = lmemt_key(11, 4)
+    let k_stake_deact_now = lmemt_key(11, 5)
+    let k_stake_uninit = lmemt_key(11, 6)
+    let k_stake_init = lmemt_key(11, 7)
+    let k_stake_zero = lmemt_key(11, 8)
+    let k_stake_act_eq_deact = lmemt_key(11, 9)
+    let k_stake_cooled = lmemt_key(11, 10)
+    let k_reg_old = lmemt_key(11, 11)
+    let k_reg_new = lmemt_key(11, 12)
+    let k_too_new_slot = lmemt_key(11, 13)
+
+    store.put_at(CLOCK, Account { owner: SYSVAR, lamports: 1_000_000, data: Vec.filled<u8>(40, 1u8), executable: false }, 100)
+    store.put_at(k_vote, Account { owner: VOTE, lamports: 5_000_000, data: Vec.filled<u8>(256, 2u8), executable: false }, 100)
+    store.put_at(k_feat, Account { owner: FEATURE_PROGRAM_ID, lamports: 1_000_000, data: Vec.filled<u8>(9, 1u8), executable: false }, 100)
+    store.put_at(k_prot_pda, Account { owner: SYSTEM, lamports: 2_000_000, data: Vec.filled<u8>(64, 3u8), executable: false }, 100)
+    store.put_at(k_stake_active, lmemt_make_delegated_stake(voter, 50_000_000_000, 1000, std.u64.MAX, 50_002_282_880), 100)
+    store.put_at(k_stake_deact_now, lmemt_make_delegated_stake(voter, 20_000_000_000, 1000, 1129, 20_002_282_880), 100)
+
+    // Five non-rewardable stakes (all inserted into `protected_set`, simulating background Stake sweep).
+    store.put_at(k_stake_uninit, lmemt_make_stake_tag_account(0u32, 2_282_880), 100)
+    store.put_at(k_stake_init, lmemt_make_stake_tag_account(1u32, 2_282_880), 100)
+    store.put_at(k_stake_zero, lmemt_make_delegated_stake(voter, 0u64, 1000, std.u64.MAX, 2_282_880), 100)
+    store.put_at(k_stake_act_eq_deact, lmemt_make_delegated_stake(voter, 1_000_000, 1120, 1120, 3_282_880), 100)
+    store.put_at(k_stake_cooled, lmemt_make_delegated_stake(voter, 5_000_000_000, 1000, 1128, 5_002_282_880), 100)
+
+    // Regular accounts: two eligible (`changed <= exact`), one newer than door (`changed > exact`).
+    store.put_at(k_reg_old, Account { owner: SYSTEM, lamports: 10_000, data: Vec.filled<u8>(4096, 4u8), executable: false }, 100)
+    store.put_at(k_reg_new, Account { owner: SYSTEM, lamports: 11_000, data: Vec.filled<u8>(4096, 5u8), executable: false }, 100)
+    store.put_at(k_too_new_slot, Account { owner: SYSTEM, lamports: 12_000, data: Vec.filled<u8>(4096, 6u8), executable: false }, 150)
+
+    // Call `store.settle()` just like `fr_seed_bank` does — `store.weight` is now 0,
+    // proving `lre_store_held_bytes` does NOT undercount settled snapshot accounts!
+    store.settle()
+    assert store.weight == 0u64
+
+    let lthash_before = LtHash { limbs: store.lthash.limbs }
+    let prot: std.SecureMap<Key, bool> = std.SecureMap.with_key(sip)
+    prot.insert(CLOCK, true)
+    prot.insert(k_prot_pda, true)
+    prot.insert(k_stake_active, true)
+    prot.insert(k_stake_deact_now, true)
+    prot.insert(k_stake_uninit, true)
+    prot.insert(k_stake_init, true)
+    prot.insert(k_stake_zero, true)
+    prot.insert(k_stake_act_eq_deact, true)
+    prot.insert(k_stake_cooled, true)
+
+    let used: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+    let chg: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+    let t_now: u64 = 1_000_000_000_000 // 1000s
+    let t_old: u64 = t_now - 700_000_000_000 // idle 700s (> 600s)
+
+    for k in [CLOCK, k_vote, k_feat, k_prot_pda, k_stake_active, k_stake_deact_now, k_stake_uninit, k_stake_init, k_stake_zero, k_stake_act_eq_deact, k_stake_cooled] {
+        used.insert(k, t_old)
+        chg.insert(k, 100)
+    }
+    used.insert(k_reg_old, t_now - 20_000_000_000)   // recent (20s old), older than k_reg_new
+    used.insert(k_reg_new, t_now - 5_000_000_000)    // recent (5s old)
+    used.insert(k_too_new_slot, t_old)               // idle, but changed=150 > exact=120!
+    chg.insert(k_reg_old, 100)
+    chg.insert(k_reg_new, 100)
+    chg.insert(k_too_new_slot, 150)
+
+    let held_before = lre_store_held_bytes(store)
+    // Set limit below `held_before` so 5 idle dead stakes (3,560 B) are not enough by themselves,
+    // forcing oldest-first eviction of `k_reg_old` (4,608 B) while stopping at the 85% target
+    // before touching the newer `k_reg_new`!
+    let limit = held_before - 4_000
+    let gate = LrePressureEvictGate.new(LRE_PRESSURE_EVICT_COOLDOWN_NS)
+    let cursor: u64 = 0
+
+    assert gate.should_run(t_now, held_before, limit)
+    let ev1 = lre_evict_accounts_bounded(
+        mut store,
+        t_now,
+        600u64,
+        limit,
+        held_before,
+        120u64,
+        current_epoch,
+        sh,
+        new_rate_epoch,
+        mut gate,
+        mut prot,
+        mut used,
+        mut chg,
+        mut cursor,
+        4u64,
+        2u64,
+    )
+    assert gate.pressure_runs == 1u64
+    assert gate.last_pressure_ns == t_now
+
+    // All 5 non-rewardable stakes + oldest recent account evicted; store-held bytes dropped below limit!
+    for dk in [k_stake_uninit, k_stake_init, k_stake_zero, k_stake_act_eq_deact, k_stake_cooled, k_reg_old] {
+        assert lmemt_has_key(ev1, dk)
+        assert !store.knows(dk)
+        assert !prot.contains(dk)
+        assert !used.contains(dk)
+        assert !chg.contains(dk)
+    }
+    let held_after = lre_store_held_bytes(store)
+    assert held_after < held_before
+    assert held_after <= limit
+
+    // Protected accounts, active/deactivating stakes, newer `k_reg_new`, and `changed > exact` stay untouched!
+    assert store.knows(k_reg_new)
+    assert store.knows(CLOCK) && store.knows(k_vote) && store.knows(k_feat) && store.knows(k_prot_pda)
+    assert store.knows(k_stake_active) && store.knows(k_stake_deact_now)
+    assert store.knows(k_too_new_slot)
+    assert store.lthash == lthash_before
+
+    // Now test a TIGHT limit where protected accounts ALONE exceed `tight_limit`:
+    // Pressure eviction fires ONCE and MUST NOT re-run during the 60s cooldown window!
+    let tight_limit: u64 = 1_000
+    assert lre_store_held_bytes(store) > tight_limit
+    let gate2 = LrePressureEvictGate.new(LRE_PRESSURE_EVICT_COOLDOWN_NS)
+    let t_start: u64 = 2_000_000_000_000
+
+    let _ = lre_evict_accounts_bounded(
+        mut store, t_start, 600u64, tight_limit, lre_store_held_bytes(store), 120u64,
+        current_epoch, sh, new_rate_epoch, mut gate2, mut prot, mut used, mut chg, mut cursor, 4u64, 2u64,
+    )
+    assert gate2.pressure_runs == 1u64
+    assert gate2.last_pressure_ns == t_start
+    // Even after pressure eviction, protected accounts keep held bytes above `tight_limit`.
+    let still_over = lre_store_held_bytes(store)
+    assert still_over > tight_limit
+
+    // Subsequent calls inside the 60s cooldown MUST NOT re-trigger full pressure eviction!
+    for dt_ns in [1_000_000_000u64, 15_000_000_000u64, 30_000_000_000u64, 59_000_000_000u64, 59_999_999_999u64] {
+        let t_check = t_start + dt_ns
+        assert !gate2.should_run(t_check, still_over, tight_limit)
+        let ev_cd = lre_evict_accounts_bounded(
+            mut store, t_check, 600u64, tight_limit, still_over, 120u64,
+            current_epoch, sh, new_rate_epoch, mut gate2, mut prot, mut used, mut chg, mut cursor, 4u64, 2u64,
+        )
+        assert ev_cd.is_empty()
+        assert gate2.pressure_runs == 1u64
+    }
+
+    // Once `now_ns >= last_pressure_ns + 60s`, exactly one new pressure run is permitted!
+    let t_after_cd = t_start + LRE_PRESSURE_EVICT_COOLDOWN_NS
+    assert gate2.should_run(t_after_cd, still_over, tight_limit)
+    let _ = lre_evict_accounts_bounded(
+        mut store, t_after_cd, 600u64, tight_limit, still_over, 120u64,
+        current_epoch, sh, new_rate_epoch, mut gate2, mut prot, mut used, mut chg, mut cursor, 4u64, 2u64,
+    )
+    assert gate2.pressure_runs == 2u64
+    assert gate2.last_pressure_ns == t_after_cd
+    assert store.lthash == lthash_before
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: `lre_store_held_bytes` & `LreStoreMemoryTracker` Exactness Across Settle & Eviction
+// ---------------------------------------------------------------------------
+
+test "live_memory lre_store_held_bytes and LreStoreMemoryTracker drop immediately after eviction and match after settle" {
+    let sip = lmemt_sip()
+    let store = Store.new(sip)
+    store.full = 16_000_000
+    store.heavy = 16 * 1024 * 1024 * 1024
+    store.track_lthash = true
+
+    let base_held = lre_store_held_bytes(store)
+    let base_len = store.len()
+
+    let k1 = lmemt_key(20, 1)
+    let k2 = lmemt_key(20, 2)
+    let k3 = lmemt_key(20, 3)
+    let k_dead_stake = lmemt_key(20, 4)
+
+    store.put_at(k1, Account { owner: SYSTEM, lamports: 1_000, data: Vec.filled<u8>(1024, 1u8), executable: false }, 50)
+    store.put_at(k2, Account { owner: SYSTEM, lamports: 2_000, data: Vec.filled<u8>(2048, 2u8), executable: false }, 50)
+    store.put_at(k3, Account { owner: SYSTEM, lamports: 3_000, data: Vec.filled<u8>(4096, 3u8), executable: false }, 50)
+    store.put_at(k_dead_stake, lmemt_make_stake_tag_account(1u32, 2_282_880), 50)
+
+    let expected_added = (1024u64 + 2048 + 4096 + 200) + 4u64 * LRE_STORE_ENTRY_OVERHEAD_BYTES
+    assert lre_store_held_bytes(store) == base_held + expected_added
+
+    // Simulate `fr_seed_bank` calling `store.settle()`: `store.weight` resets to 0,
+    // yet `lre_store_held_bytes` and `LreStoreMemoryTracker.from_store` MUST still match!
+    store.settle()
+    assert store.weight == 0u64
+    let held_settled = lre_store_held_bytes(store)
+    assert held_settled == base_held + expected_added
+
+    let tracker = LreStoreMemoryTracker.from_store(store)
+    assert tracker.live_accounts == base_len + 4
+    assert tracker.held_bytes() == held_settled
+
+    // Verify `on_insert` and `on_update` stay exact.
+    let k4 = lmemt_key(20, 5)
+    store.put_at(k4, Account { owner: SYSTEM, lamports: 4_000, data: Vec.filled<u8>(500, 4u8), executable: false }, 50)
+    tracker.on_insert(500)
+    assert tracker.held_bytes() == lre_store_held_bytes(store)
+
+    store.put_at(k4, Account { owner: SYSTEM, lamports: 4_000, data: Vec.filled<u8>(1500, 5u8), executable: false }, 50)
+    tracker.on_update(500, 1500)
+    assert tracker.held_bytes() == lre_store_held_bytes(store)
+
+    store.put_at(k4, Account { owner: SYSTEM, lamports: 4_000, data: Vec.filled<u8>(300, 6u8), executable: false }, 50)
+    tracker.on_update(1500, 300)
+    assert tracker.held_bytes() == lre_store_held_bytes(store)
+
+    // Evict via bounded incremental idle scan (below limit -> no pressure run!) using tracked eviction:
+    let prot: std.SecureMap<Key, bool> = std.SecureMap.with_key(sip)
+    prot.insert(k_dead_stake, true)
+    let used: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+    let chg: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+    let t0: u64 = 100_000_000_000
+    let now: u64 = 900_000_000_000 // 800s elapsed (> 600s idle)
+    for k in [k1, k2, k3, k_dead_stake, k4] {
+        used.insert(k, t0)
+        chg.insert(k, 50)
+    }
+
+    let sh = lmemt_make_stake_history()
+    let gate = LrePressureEvictGate.new(LRE_PRESSURE_EVICT_COOLDOWN_NS)
+    let cursor: u64 = 0
+    let before_evict = lre_store_held_bytes(store)
+    let lthash_before = LtHash { limbs: store.lthash.limbs }
+
+    // Cap `max_evict = 2`: verifies incremental scan respects budget and lowers held bytes immediately!
+    let ev_inc1 = lre_evict_accounts_bounded_tracked(
+        mut store,
+        now,
+        600u64,
+        16 * 1024 * 1024 * 1024,
+        mut tracker,
+        100u64,
+        1129u64,
+        sh,
+        .Some(513u64),
+        mut gate,
+        mut prot,
+        mut used,
+        mut chg,
+        mut cursor,
+        100u64,
+        2u64,
+    )
+    assert gate.pressure_runs == 0u64
+    assert ev_inc1.len() == 2u64
+    let after_evict1 = lre_store_held_bytes(store)
+    assert after_evict1 < before_evict
+    assert tracker.held_bytes() == after_evict1
+    assert store.lthash == lthash_before
+
+    // Drain remaining 3 idle accounts (including `k_dead_stake`!).
+    let ev_inc2 = lre_evict_accounts_bounded_tracked(
+        mut store,
+        now,
+        600u64,
+        16 * 1024 * 1024 * 1024,
+        mut tracker,
+        100u64,
+        1129u64,
+        sh,
+        .Some(513u64),
+        mut gate,
+        mut prot,
+        mut used,
+        mut chg,
+        mut cursor,
+        100u64,
+        10u64,
+    )
+    assert gate.pressure_runs == 0u64
+    assert ev_inc2.len() == 3u64
+    assert !store.knows(k1) && !store.knows(k2) && !store.knows(k3) && !store.knows(k4) && !store.knows(k_dead_stake)
+    assert !prot.contains(k_dead_stake)
+    // Held bytes MUST return to exact `base_held` immediately!
+    assert lre_store_held_bytes(store) == base_held
+    assert tracker.held_bytes() == base_held
+    assert tracker.live_accounts == base_len
+    assert store.lthash == lthash_before
+}

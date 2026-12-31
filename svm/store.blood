@@ -84,6 +84,10 @@ pub struct Store {
     paying: Paying = Paying {}
     /// Accounts about the chain itself that are in doubt, for whose sake the transaction that runs now is also tried as if they said something else.
     weighed: Vec<Key> = []
+    /// When `true` (only in `full-replay-live`), runtime steps check that every key they read is known
+    /// (`store.knows(key)`) and record the first unasked `(key, slot, step)` instead of treating it as empty.
+    strict_unknown: bool = false
+    unknown_hit: Option<(Key, u64, str)> = .None
 }
 
 /// So many more than twice of all accounts may stand among those that we have lost track of, before they are put together anew.
@@ -350,6 +354,21 @@ pub fn Store.account(s: Store, key: Key) -> Option<Account> {
     .Some(s.kept[place].account.clone())
 }
 
+/// Guards a runtime lookup in `full-replay-live` (`strict_unknown == true`): records the first
+/// `(key, slot, step)` where `!s.knows(key)`. Zero-cost no-op whenever `strict_unknown == false`.
+pub fn Store.require_known(mut s: Store, key: Key, slot: u64, step: str) {
+    if !s.strict_unknown || s.unknown_hit is .Some(_) { return }
+    if key == INSTRUCTIONS || key == SYSTEM { return }
+    if !s.knows(key) {
+        s.unknown_hit = .Some((key, slot, step.clone()))
+    }
+}
+
+/// Takes and clears any recorded runtime unknown-account violation.
+pub fn Store.take_unknown_hit(mut s: Store) -> Option<(Key, u64, str)> {
+    s.unknown_hit.take()
+}
+
 /// The account is another one now: whatever program was read from it is read again when somebody calls it.
 fn Store.unread(mut s: Store, place: u64) {
     if s.kept[place].code is .Ready { at } { s.spare.push(at) }
@@ -573,12 +592,24 @@ pub fn Store.code(mut s: Store, place: u64) -> Code {
         if data.len() >= 36 && std.bytes.load_u32_le(data, 0) == 2 {
             let home = key_at(data, 4)
             let at = s.place(home)
-            // It is not there, or closed, or the transaction that asks has taken it out already.
+            // It is not there, or closed (data truncated / owner changed), or invalid ProgramData.
+            // Matches Agave `svm/src/program_loader.rs::load_program_accounts` (does not reject lamports == 0).
             if at == NO_PLACE || s.kept[at].account.owner != THIRD_LOADER || s.kept[at].account.data.len() <= 45 { return .Broken }
-            // What was deployed, upgraded or extended in this slot can be called from the next one on.
-            if s.slot > 0 && std.bytes.load_u64_le(s.kept[at].account.data, 4) == s.slot { return .Broken }
+            if std.bytes.load_u32_le(s.kept[at].account.data, 0) != 3 { return .Broken }
+            // What was deployed, upgraded or extended in this slot (or a future slot) can be called from the next one on.
+            let deploy_slot = std.bytes.load_u64_le(s.kept[at].account.data, 4)
+            if (s.slot > 0 && deploy_slot >= s.slot) || (s.slot == 0 && deploy_slot > 0) { return .Broken }
             let size = s.kept[at].account.data.len() + ACCOUNT_SIZE
             code = s.load(at, 45, home, size)
+        }
+    } else if owner == FOURTH_LOADER {
+        let data: [u8] = s.kept[place].account.data
+        if data.len() > 48 {
+            let deploy_slot = std.bytes.load_u64_le(data, 0)
+            let status = std.bytes.load_u64_le(data, 40)
+            if (status == 1 || status == 2) && !((s.slot > 0 && deploy_slot >= s.slot) || (s.slot == 0 && deploy_slot > 0)) {
+                code = s.load(place, 48, s.kept[place].key, 0)
+            }
         }
     } else if owner.loads() {
         code = s.load(place, 0, s.kept[place].key, 0)

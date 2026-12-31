@@ -4,7 +4,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 work="${SVM_WORK:-$HOME/.cache/blood-svm/runtime}"
-export PATH="$HOME/.blood/bin:$PATH" BLOOD_JOBS="${BLOOD_JOBS:-6}"
+export PATH="${BLOOD_BIN:-$HOME/.blood/bin}:$PATH" BLOOD_JOBS="${BLOOD_JOBS:-6}"
 
 command -v blood >/dev/null || { echo "Blood is not installed. See https://blood-lang.org" >&2; exit 1; }
 mkdir -p "$work/svm" "$work/bin"

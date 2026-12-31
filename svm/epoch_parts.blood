@@ -1,0 +1,241 @@
+/// The change of an epoch goes once over every account and three times over every stake. Each of these passes is cut into pieces that the
+/// threads of `StrictWorkerPool` share (`epoch_pass` in `sealevel.blood`). The pieces are put together in their order, so what comes out is
+/// what a single thread gives.
+namespace svm
+
+/// Entries of the store in one piece.
+priv const PIECE_ACCOUNTS: u64 = 65_536
+/// Stakes in one piece.
+priv const PIECE_STAKES: u64 = 16_384
+
+/// Which pass a piece of work belongs to.
+@derive(Copy, Eq)
+pub enum EpochPass {
+    /// Where the feature, vote and stake accounts lie in the store.
+    Places
+    /// The delegations, and how much of each one is effective in the epoch that ends.
+    Delegations
+    /// How much of each one is effective in the epoch that begins.
+    Refresh
+    /// The reward of every stake.
+    Rewards
+    /// The accounts that a stake or a vote account names and that nobody has asked for.
+    Unknown
+    /// The accounts that were written to in a slot.
+    Changed
+}
+
+/// What the reward of a stake is worked out from, beside the stake itself.
+pub struct EpochRewardInputs {
+    rent: RentSysvar
+    snapshot_votes: Vec<EpochVoteSnapshot>
+    rewarded_votes: Vec<EpochVoteSnapshot>
+    dist_votes: Vec<EpochVoteSnapshot>
+    inflation_rewards: u64
+    kind: AlpenglowEpochKind
+    reds: RewardEpochDelegatedStakesData
+    adjust_for_rent: bool
+    custom_commission_collector: bool
+    block_revenue_sharing: bool
+}
+
+/// All that the pieces of a pass read beside the store.
+pub struct EpochWork {
+    pass: EpochPass
+    pieces: u64
+    epoch: u64 = 0
+    slot: u64 = 0
+    /// The places of all stake accounts.
+    stakes_at: Vec<u64> = []
+    skip: std.SecureMap<Key, bool>
+    history: StakeHistoryData
+    new_rate_epoch: Option<u64> = .None
+    remove_inert: bool = false
+    /// The delegations, piece by piece.
+    stakes: Vec<Vec<LiveStakeDelegation>> = []
+    rewards: Option<EpochRewardInputs> = .None
+}
+
+/// What one piece gives. Each pass fills its own part of it.
+pub struct EpochPart {
+    features: Vec<u64> = []
+    votes: Vec<u64> = []
+    stakes_at: Vec<u64> = []
+    stakes: Vec<LiveStakeDelegation> = []
+    sum: StakeHistoryEntry
+    by_vote: Vec<(Key, u64)> = []
+    inert: Vec<Key> = []
+    commissions: Vec<(Key, ErwRewardCommission)> = []
+    rewards: Vec<PartitionedStakeRewardItem> = []
+    total: u64 = 0
+    keys: Vec<Key> = []
+}
+
+pub fn EpochWork.empty(pass: EpochPass) -> EpochWork {
+    EpochWork { pass, pieces: 0, skip: std.SecureMap.with_key(epc_sip_key()), history: StakeHistoryData.empty() }
+}
+
+/// A pass over all entries of the store: `Places`, `Unknown` or `Changed`.
+pub fn EpochWork.over_accounts(pass: EpochPass, store: Store, slot: u64 = 0) -> EpochWork {
+    let work = EpochWork.empty(pass)
+    work.pieces = (store.kept.len() + PIECE_ACCOUNTS - 1) / PIECE_ACCOUNTS
+    work.slot = slot
+    work
+}
+
+/// The pass that reads all stakes.
+pub fn EpochWork.over_stakes(move stakes_at: Vec<u64>) -> EpochWork {
+    let work = EpochWork.empty(.Delegations)
+    work.pieces = (stakes_at.len() + PIECE_STAKES - 1) / PIECE_STAKES
+    work.stakes_at = move stakes_at
+    work
+}
+
+/// Works off one piece.
+pub fn EpochWork.piece(w: EpochWork, store: Store, at: u64) -> EpochPart {
+    let part = EpochPart { sum: StakeHistoryEntry.zero() }
+    match w.pass {
+        .Places => {
+            for i in at * PIECE_ACCOUNTS..std.num.min((at + 1) * PIECE_ACCOUNTS, store.kept.len()) {
+                let acc: view Account = store.kept[i].account
+                if acc.lamports == 0 { continue }
+                if acc.owner == STAKE_PROGRAM_ID {
+                    if store.place(store.kept[i].key) == i { part.stakes_at.push(i) }
+                } else if acc.owner == VOTE {
+                    if store.place(store.kept[i].key) == i { part.votes.push(i) }
+                } else if acc.owner == FEATURE_PROGRAM_ID {
+                    if store.place(store.kept[i].key) == i { part.features.push(i) }
+                }
+            }
+        },
+        .Delegations => {
+            let places: std.SecureMap<Key, u64> = std.SecureMap.with_key(epc_sip_key())
+            for n in at * PIECE_STAKES..std.num.min((at + 1) * PIECE_STAKES, w.stakes_at.len()) {
+                let i = w.stakes_at[n]
+                let k = store.kept[i].key
+                if w.skip.contains(k) { continue }
+                let acc: view Account = store.kept[i].account
+                let .Some(delegation) = decode_stake_account_delegation(acc.data) else { continue }
+                let now = stake_activating_and_deactivating_v2(delegation, w.epoch, w.history, w.new_rate_epoch)
+                part.sum = StakeHistoryEntry.sat_add(part.sum, now)
+                if w.remove_inert && now.effective == 0 && now.activating == 0 && part.inert.len() < MAX_INERT_STAKES_REMOVED_PER_EPOCH {
+                    part.inert.push(k)
+                }
+                epoch_add_by_vote(mut places, mut part.by_vote, delegation.voter_pubkey, now.effective)
+                part.stakes.push(LiveStakeDelegation { stake_pubkey: k, lamports: acc.lamports, data_len: acc.data.len(), delegation })
+            }
+        },
+        .Refresh => {
+            let places: std.SecureMap<Key, u64> = std.SecureMap.with_key(epc_sip_key())
+            for sd in w.stakes[at] {
+                let next = stake_effective_v2(sd.delegation, w.epoch, w.history, w.new_rate_epoch)
+                if next > 0 { epoch_add_by_vote(mut places, mut part.by_vote, sd.delegation.voter_pubkey, next) }
+            }
+        },
+        .Rewards => {
+            if w.rewards is .Some(r) {
+                let (commissions, rewards, total) = erw_calc_stake_rewards_and_commissions(
+                    w.stakes[at], r.rent, w.history, r.snapshot_votes, r.rewarded_votes, r.dist_votes, w.epoch,
+                    ErwPointValue { rewards: r.inflation_rewards, points: erw_u128(0) }, r.kind, r.reds, w.new_rate_epoch, r.adjust_for_rent,
+                    r.custom_commission_collector, r.block_revenue_sharing, w.remove_inert,
+                )
+                part.commissions = move commissions
+                part.rewards = move rewards
+                part.total = total
+            }
+        },
+        .Unknown => {
+            let seen: std.SecureMap<Key, bool> = std.SecureMap.with_key(epc_sip_key())
+            for i in at * PIECE_ACCOUNTS..std.num.min((at + 1) * PIECE_ACCOUNTS, store.kept.len()) {
+                let acc: view Account = store.kept[i].account
+                if acc.lamports == 0 || (acc.owner != STAKE_PROGRAM_ID && acc.owner != VOTE) { continue }
+                let k = store.kept[i].key
+                if store.place(k) != i { continue }
+                if acc.owner == STAKE_PROGRAM_ID {
+                    if decode_stake_account_delegation(acc.data) is .Some(del) {
+                        lre_push_key_if_unknown(store, del.voter_pubkey, mut seen, mut part.keys)
+                    }
+                } else if decode_epoch_vote_snapshot(k, acc, 0) is .Some(vote) {
+                    lre_push_key_if_unknown(store, vote.node_pubkey, mut seen, mut part.keys)
+                    lre_push_key_if_unknown(store, vote.inflation_rewards_collector, mut seen, mut part.keys)
+                    lre_push_key_if_unknown(store, vote.block_revenue_collector, mut seen, mut part.keys)
+                }
+            }
+        },
+        .Changed => {
+            for i in at * PIECE_ACCOUNTS..std.num.min((at + 1) * PIECE_ACCOUNTS, store.kept.len()) {
+                if store.kept[i].changed != w.slot { continue }
+                let k = store.kept[i].key
+                if store.place(k) == i { part.keys.push(k) }
+            }
+        },
+    }
+    part
+}
+
+/// Adds `stake` to what `vote` has, in the order in which the votes come up.
+pub fn epoch_add_by_vote(mut places: std.SecureMap<Key, u64>, mut by_vote: Vec<(Key, u64)>, vote: Key, stake: u64) {
+    let at = places.get(vote) ?? NO_PLACE
+    if at == NO_PLACE {
+        places.insert(vote, by_vote.len())
+        by_vote.push((vote, stake))
+    } else {
+        by_vote[at].1 = by_vote[at].1.saturating_add(stake)
+    }
+}
+
+pub fn epoch_votes_copy(votes: [EpochVoteSnapshot]) -> Vec<EpochVoteSnapshot> {
+    let out: Vec<EpochVoteSnapshot> = Vec.with_capacity(votes.len())
+    for vote in votes { out.push(vote.clone_snap()) }
+    out
+}
+
+/// The keys of all parts, each one once.
+pub fn epoch_keys(parts: [EpochPart]) -> Vec<Key> {
+    let seen: std.SecureMap<Key, bool> = std.SecureMap.with_key(epc_sip_key())
+    let out: Vec<Key> = []
+    for part in parts {
+        for k in part.keys {
+            if !seen.contains(k) {
+                seen.insert(k, true)
+                out.push(k)
+            }
+        }
+    }
+    out
+}
+
+/// Puts the rewards of all pieces together.
+pub fn epoch_rewards_of(parts: [EpochPart], inflation_rewards: u64) -> CalculatedEpochRewards {
+    let places: std.SecureMap<Key, u64> = std.SecureMap.with_key(epc_sip_key())
+    let keys: Vec<Key> = []
+    let sums: Vec<ErwRewardCommission> = []
+    let count: u64 = 0
+    for part in parts { count += part.rewards.len() }
+    let rewards: Vec<PartitionedStakeRewardItem> = Vec.with_capacity(count)
+    let total: u64 = 0
+    for part in parts {
+        for c in part.commissions {
+            let at = places.get(c.0) ?? NO_PLACE
+            if at == NO_PLACE {
+                places.insert(c.0, keys.len())
+                keys.push(c.0)
+                sums.push(c.1)
+            } else {
+                sums[at] = erw_accumulate_commission(c.1, sums[at])
+            }
+        }
+        for item in part.rewards { rewards.push(item) }
+        total = total.saturating_add(part.total)
+    }
+    let commissions: Vec<(Key, u64, u64, bool)> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() { commissions.push((keys[i], sums[i].commission_lamports, sums[i].burned_lamports, sums[i].is_vote_account)) }
+    CalculatedEpochRewards {
+        point_value_rewards: inflation_rewards,
+        point_value_points_hi: 0,
+        point_value_points_lo: 0,
+        commissions: move commissions,
+        stake_rewards: move rewards,
+        total_stake_rewards_lamports: total,
+    }
+}

@@ -1,0 +1,889 @@
+namespace svm
+
+// ---------------------------------------------------------------------------
+// Tests for `svm/live_results.blood`
+// ---------------------------------------------------------------------------
+
+priv fn lres_test_sip() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50])
+}
+
+priv fn lres_test_token_acc(mint: Key, owner: Key, amount: u64, t22: bool) -> Account {
+    let data = Vec.zeroed_u8(165)
+    Vec.copy_from_slice(mut data, 0, mint.bytes, 0, 32)
+    Vec.copy_from_slice(mut data, 32, owner.bytes, 0, 32)
+    data.put_u64_le(64, amount)
+    data[108] = 1u8
+    Account {
+        owner: if t22 { TOKEN_2022 } else { TOKEN },
+        lamports: 2_039_280u64,
+        data: move data,
+        executable: false,
+    }
+}
+
+priv fn lres_test_mint_acc(decimals: u8, t22: bool) -> Account {
+    let data = Vec.zeroed_u8(82)
+    data[44] = decimals
+    data[45] = 1u8
+    Account {
+        owner: if t22 { TOKEN_2022 } else { TOKEN },
+        lamports: 1_461_600u64,
+        data: move data,
+        executable: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. `POST /market/rpc/accounts` Byte-for-Byte Parity vs `svm/state_rpc.blood`
+// ---------------------------------------------------------------------------
+
+test "live_results rpc accounts matches page_rpc_accounts_batch_verified byte-for-byte" {
+    let store = Store.new(lres_test_sip())
+    store.slot = 488_159_555
+    store.rpc_data_max = 512
+
+    let mirror: std.SecureMap<Key, LreMirrorEntry> = std.SecureMap.with_key(lres_test_sip())
+
+    let k_live = who(10)
+    let k_live_empty_data = who(11)
+    let k_exec = who(12)
+    let k_empty = who(13)
+    let k_trunc = who(14)
+    let k_unknown = who(15)
+
+    let acc_live = Account { owner: TOKEN, lamports: 5_000_000, data: [1u8, 2u8, 3u8, 4u8, 255u8], executable: false }
+    let acc_live_empty = Account { owner: SYSTEM, lamports: 123_456, data: [], executable: false }
+    let acc_exec = Account { owner: THIRD_LOADER, lamports: 9_999_999, data: [2u8, 0u8, 0u8, 0u8], executable: true }
+    let acc_trunc = Account { owner: TOKEN_2022, lamports: 8_000_000, data: Vec.filled<u8>(600, 0xabu8), executable: false }
+
+    store.put_at(k_live, acc_live.clone(), 488_159_500)
+    store.put_at(k_live_empty_data, acc_live_empty.clone(), 488_159_501)
+    store.put_at(k_exec, acc_exec.clone(), 488_159_502)
+    store.put_empty_at(k_empty, 488_159_503)
+    store.put_at(k_trunc, acc_trunc.clone(), 488_159_504)
+
+    mirror.insert(k_live, LreMirrorEntry { changed_slot: .Some(488_159_500), account: .Some(move acc_live) })
+    mirror.insert(k_live_empty_data, LreMirrorEntry { changed_slot: .Some(488_159_501), account: .Some(move acc_live_empty) })
+    mirror.insert(k_exec, LreMirrorEntry { changed_slot: .Some(488_159_502), account: .Some(move acc_exec) })
+    mirror.insert(k_empty, LreMirrorEntry { changed_slot: .Some(488_159_503), account: .None })
+    mirror.insert(k_trunc, LreMirrorEntry { changed_slot: .Some(488_159_504), account: .Some(move acc_trunc) })
+
+    // Mix separators (\n, \r\n, comma, space, tab) + invalid base58 + unknown key + empty + truncated.
+    let body_str = "  ${k_live.text()},${k_empty.text()}\r\n\t${k_unknown.text()} not-a-valid-key! ${k_trunc.text()}\n${k_live_empty_data.text()},\t${k_exec.text()}  \n"
+    let body = std.bytes.of_str(body_str)
+
+    let expected = page_rpc_accounts_batch_verified(store, 488_159_555, body, true)
+    let actual = lres_page_rpc_accounts_verified(488_159_555, body, mirror, 512)
+    assert std.bytes.eq(actual, expected)
+
+    // Also test 0-lamport Account inside `.Some(...)` matches empty `.None` and `Store.put_empty_at`.
+    let k_zero_some = who(16)
+    store.put_empty_at(k_zero_some, 488_159_510)
+    mirror.insert(k_zero_some, LreMirrorEntry {
+        changed_slot: .Some(488_159_510),
+        account: .Some(Account { owner: SYSTEM, lamports: 0, data: [], executable: false }),
+    })
+    let b2 = std.bytes.of_str("${k_zero_some.text()}\n")
+    assert std.bytes.eq(
+        lres_page_rpc_accounts_verified(488_159_555, b2, mirror, 512),
+        page_rpc_accounts_batch_verified(store, 488_159_555, b2, true),
+    )
+
+    // Test 100-key batch cap and empty body parity.
+    assert std.bytes.eq(
+        lres_page_rpc_accounts_verified(488_159_555, b"   \n\r\t,,  ", mirror, 512),
+        page_rpc_accounts_batch_verified(store, 488_159_555, b"   \n\r\t,,  ", true),
+    )
+    let many = std.bytes.Bytes.with_capacity(5_000)
+    for idx in 0..105 {
+        if idx > 0 { many.push_byte('\n') }
+        many.push_str(k_live.text())
+    }
+    assert std.bytes.eq(
+        lres_page_rpc_accounts_verified(488_159_555, many.view_of(), mirror, 512),
+        page_rpc_accounts_batch_verified(store, 488_159_555, many.view_of(), true),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 2. Signature Extraction (Legacy, V0, V1) & Strict Error -> Refusal Mapping
+// ---------------------------------------------------------------------------
+
+test "live_results tx seal extracts Legacy, V0, and V1 trailing signatures" {
+    let sig_a: [u8; 64] = [0x11u8; 64]
+    sig_a[0] = 0xaau8
+    sig_a[63] = 0xbbu8
+
+    // Legacy: 1 sig at offset 1
+    let leg = Vec.zeroed_u8(120)
+    leg[0] = 1u8
+    Vec.copy_from_slice(mut leg, 1, sig_a, 0, 64)
+    assert std.bytes.eq(lres_tx_seal(leg), sig_a)
+
+    // V0: 2 sigs at offset 1, first sig is raw[1..65], message starts with 0x80
+    let v0 = Vec.zeroed_u8(200)
+    v0[0] = 2u8
+    Vec.copy_from_slice(mut v0, 1, sig_a, 0, 64)
+    v0[1 + 128] = 0x80u8
+    assert std.bytes.eq(lres_tx_seal(v0), sig_a)
+
+    // V1 (0x81): 2 signers, trailing 128 bytes of sigs; first sig is at len - 128
+    let v1 = Vec.zeroed_u8(220)
+    v1[0] = 0x81u8
+    v1[1] = 2u8
+    Vec.copy_from_slice(mut v1, 220 - 128, sig_a, 0, 64)
+    assert std.bytes.eq(lres_tx_seal(v1), sig_a)
+
+    // Short / invalid payload returns zero seal safely.
+    assert std.bytes.eq(lres_tx_seal(b""), [0u8; 64])
+    assert std.bytes.eq(lres_tx_seal(b"\x81\x01short"), [0u8; 64])
+}
+
+test "live_results strict error mapping matches canonical rpc_push_refusal JSON" {
+    assert lres_strict_error_to_refusal(0, 0, .None) is .None
+
+    let r_custom = lres_strict_error_to_refusal(9, 4, .Some(custom(1001)))
+    assert r_custom == .Some(Refusal.Instruction { index: 4, why: custom(1001) })
+    assert std.bytes.eq(lres_refusal_json(r_custom ?? .Unknown), b"{\"InstructionError\":[4,{\"Custom\":1001}]}")
+
+    let r_cu = lres_strict_error_to_refusal(9, 0, .Some(NO_UNITS))
+    assert std.bytes.eq(lres_refusal_json(r_cu ?? .Unknown), b"{\"InstructionError\":[0,\"ComputationalBudgetExceeded\"]}")
+
+    let r_rent = lres_strict_error_to_refusal(32, 0, .None)
+    assert std.bytes.eq(lres_refusal_json(r_rent ?? .Unknown), b"{\"InsufficientFundsForRent\":{\"account_index\":0}}")
+
+    let r_dup = lres_strict_error_to_refusal(31, 2, .None)
+    assert std.bytes.eq(lres_refusal_json(r_dup ?? .Unknown), b"{\"DuplicateInstruction\":2}")
+
+    let r_ltds = lres_strict_error_to_refusal(33, 0, .None)
+    assert std.bytes.eq(lres_refusal_json(r_ltds ?? .Unknown), b"\"MaxLoadedAccountsDataSizeExceeded\"")
+
+    let r_noprog = lres_strict_error_to_refusal(14, 0, .None)
+    assert std.bytes.eq(lres_refusal_json(r_noprog ?? .Unknown), b"\"InvalidProgramForExecution\"")
+
+    let r_locks = lres_strict_error_to_refusal(23, 0, .None)
+    assert std.bytes.eq(lres_refusal_json(r_locks ?? .Unknown), b"\"TooManyAccountLocks\"")
+
+    // Round-trip every `Wrong` variant 0..53 + Custom through `wrong_to_protosol_code` -> `lres_protosol_to_wrong`.
+    for n in 0..53 {
+        let w = Wrong { number: n.to_u8(), code: 0 }
+        let (ie, ce) = wrong_to_protosol_code(w)
+        assert lres_protosol_to_wrong(ie, ce) == .Some(w)
+    }
+    let (cie, cce) = wrong_to_protosol_code(custom(6001))
+    assert lres_protosol_to_wrong(cie, cce) == .Some(custom(6001))
+}
+
+// ---------------------------------------------------------------------------
+// 3. `BRES` v1 Byte-for-Byte Parity vs `svm/results.blood` (OK, Failed, Token, CPI + Logs)
+// ---------------------------------------------------------------------------
+
+test "live_results BRES encoder matches Results.before/after/end byte-for-byte on real SPL CPI, token, and failed txs" {
+    let l = calm_live()
+    l.bank = small_bank()
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("fixtures/real.bin")?
+        let r = std.bytes.Reader.new(file)
+        let programs: Vec<Vec<u8>> = []
+        for _ in 0..r.u32_le() ?? 0 { programs.push(read_piece(mut r) ?? []) }
+        l.bank.store.put(PURSES, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[2].clone(), executable: true })
+        l.bank.store.put(TOKEN, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[3].clone(), executable: true })
+    }
+    let mint = Vec.zeroed_u8(82)
+    mint[44] = 9
+    mint[45] = 1
+    l.bank.store.put(WRAPPED, Account { owner: TOKEN, lamports: SOL, data: move mint, executable: false })
+    l.bank.store.put(who(1), Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false })
+    let (purse, steps) = wrapping(who(1), 2 * SOL)
+    let closing = [Step { program: TOKEN, accounts: [(purse, false, true), (who(1), true, true), (who(1), true, false)], data: [9] }]
+    // Failed SPL Token tx: closing an already-closed token account fails with InvalidAccountData or Uninitialized / Custom error!
+    let bad_transfer_data: Vec<u8> = [3u8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    let failing = [Step { program: TOKEN, accounts: [(purse, false, true), (purse, false, true), (who(1), true, false)], data: move bad_transfer_data }]
+    l.bank.store.put(purse, Account { owner: SYSTEM, lamports: 0, data: [], executable: false })
+
+    let slot: u64 = 488_159_600
+    let parent: u64 = 488_159_599
+    let made_ms: u64 = 1_798_712_730_000
+    let block_hash = who(77)
+
+    l.results.asked = l.market.now
+    l.results.checked = slot
+    l.begin_results(slot, parent, made_ms)
+    assert l.bank.logging
+
+    let raws: Vec<Vec<u8>> = [
+        draft(who(1), steps, who(99)),
+        draft(who(1), closing, who(99)),
+        draft(who(1), failing, who(99)),
+    ]
+    let seals: Vec<[u8; 64]> = [[0x11u8; 64], [0x22u8; 64], [0x33u8; 64]]
+    let our_tx_entries: Vec<Vec<u8>> = []
+
+    for i in 0..raws.len() {
+        let raw: [u8] = raws[i]
+        let .Some(t) = read_transaction(raw) else { assert false; return }
+        let empty_ov: Vec<(Key, Account)> = []
+        let pre = lres_capture_tx_pre(l.bank.store, empty_ov, t.keys)
+        l.results.before(l.bank.store, t.keys)
+
+        let o = l.bank.run(raw)
+        if i < 2 {
+            assert o.refusal is .None
+        } else {
+            assert o.refusal is .Some(_)
+        }
+        l.results.after(l.bank.store, seals[i], t.keys, o)
+        let our_entry = lres_encode_settled_tx(
+            l.bank.store,
+            pre,
+            seals[i],
+            o.refusal,
+            o.units,
+            o.fee,
+            o.traced,
+            o.log,
+            o.ends,
+        )
+        our_tx_entries.push(move our_entry)
+    }
+    l.results.end(block_hash, 0)
+
+    let .Some(engine_page) = l.results.page(b"488159599") else { assert false; return }
+    let our_bres = lres_assemble_block_bres(slot, parent, block_hash.bytes, made_ms, our_tx_entries)
+    let our_page = lres_wrap_bres_page(slot, 0u64, our_bres)
+
+    // 100% BYTE-FOR-BYTE IDENTICAL to `svm/results.blood`!
+    assert std.bytes.eq(our_page, engine_page)
+
+    // Also verify `lres_decode_bres_page` + `lres_compare_bres_blocks` report zero diffs.
+    let diff = lres_compare_bres_blocks(our_page, engine_page)
+    assert diff.is_exact()
+    assert diff.slot == slot && diff.ours_tx_count == 3 && diff.engine_tx_count == 3
+    assert diff.exact_byte_matches == 3 && diff.missing_in_ours == 0 && diff.extra_in_ours == 0
+}
+
+test "live_results lres_encode_strict_tx handles parallel held, skip_clone read-only token, owner change, and failed rollback" {
+    let store = Store.new(lres_test_sip())
+    let mint = who(40)
+    let owner_a = who(41)
+    let owner_b = who(42)
+    let payer = who(43)
+    let ata_rw = who(44)
+    let ata_ro = who(45)
+
+    store.put(mint, lres_test_mint_acc(6u8, true))
+    store.put(payer, Account { owner: SYSTEM, lamports: 1_000_000u64, data: [], executable: false })
+    store.put(ata_rw, lres_test_token_acc(mint, owner_a, 500u64, true))
+    store.put(ata_ro, lres_test_token_acc(mint, owner_b, 900u64, true))
+
+    let keys: Vec<Key> = [payer, ata_rw, ata_ro, INSTRUCTIONS]
+    let empty_ov: Vec<(Key, Account)> = []
+    let pre = lres_capture_tx_pre(store, empty_ov, keys)
+    // Verify INSTRUCTIONS is 0 (NO `NO_SUM`!).
+    assert pre.stood[3].lamports == 0u64
+
+    // Case A: Succeeded tx that changes owner of `ata_rw` (`owner_a -> owner_b`) & updates amount `500 -> 500`,
+    // while `ata_ro` is read-only with `skip_clone` (`data == []` in `post_held`!).
+    let post_ata_rw = lres_test_token_acc(mint, owner_b, 500u64, true)
+    let post_held: Vec<Held> = [
+        Held {
+            key: payer, place: 0, writable: true, owner: SYSTEM, lamports: 995_000u64, data: [],
+            executable: false, code: .Unread, guess: false, was_owner: SYSTEM, was_lamports: 995_000u64,
+            was_length: 0, was: .None, version: 0,
+        },
+        Held {
+            key: ata_rw, place: 1, writable: true, owner: post_ata_rw.owner, lamports: post_ata_rw.lamports,
+            data: move post_ata_rw.data, executable: false, code: .Unread, guess: false,
+            was_owner: TOKEN_2022, was_lamports: post_ata_rw.lamports, was_length: 165, was: .None, version: 1,
+        },
+        // Simulates `skip_clone = true` on read-only account `ata_ro` (`data: []`)!
+        Held {
+            key: ata_ro, place: 2, writable: false, owner: TOKEN_2022, lamports: 2_039_280u64, data: [],
+            executable: false, code: .Unread, guess: false, was_owner: TOKEN_2022, was_lamports: 2_039_280u64,
+            was_length: 165, was: .None, version: 0,
+        },
+        Held {
+            key: INSTRUCTIONS, place: NO_PLACE, writable: false, owner: SYSVAR, lamports: 0u64, data: [0u8, 0u8],
+            executable: false, code: .Unread, guess: false, was_owner: SYSVAR, was_lamports: 0u64,
+            was_length: 2, was: .None, version: 0,
+        },
+    ]
+    let traced_empty: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    let seal_ok: [u8; 64] = [0x55u8; 64]
+    let raw_ok = lres_encode_strict_tx(
+        store, empty_ov, pre, post_held, [], seal_ok, .None, 2_500u64, 5_000u64,
+        traced_empty, b"Program log: ok", [15u32],
+    )
+    let page_ok = lres_wrap_bres_page(100, 0, lres_assemble_block_bres(100, 99, [7u8; 32], 123_456, [move raw_ok]))
+    let .Ok(dec_ok) = lres_decode_bres_page(page_ok) else { assert false; return }
+    assert dec_ok.txs.len() == 1
+    let tx0: view LresDecodedTx = dec_ok.txs[0]
+    assert tx0.status == 1u8 && tx0.flags == 3u8 && tx0.why.is_empty()
+    assert tx0.units == 2_500u64 && tx0.fee == 5_000u64
+    assert tx0.pre_lamports.len() == 4 && tx0.pre_lamports[0] == 1_000_000u64 && tx0.pre_lamports[3] == 0u64
+    assert tx0.post_changes.len() == 1 && tx0.post_changes[0].0 == 0u8 && tx0.post_changes[0].1 == 995_000u64
+    // Changed owner on `ata_rw` emits TWO entries (flags = 1|4=5 then 2|4=6), plus `ata_ro` preserved despite `skip_clone` (flags = 3|4=7)!
+    assert tx0.tokens.len() == 3
+    assert tx0.tokens[0].index == 1u8 && tx0.tokens[0].flags == 5u8 && tx0.tokens[0].decimals == 6u8 && tx0.tokens[0].owner == owner_a && tx0.tokens[0].pre_amount == 500 && tx0.tokens[0].post_amount == 0
+    assert tx0.tokens[1].index == 1u8 && tx0.tokens[1].flags == 6u8 && tx0.tokens[1].decimals == 6u8 && tx0.tokens[1].owner == owner_b && tx0.tokens[1].pre_amount == 0 && tx0.tokens[1].post_amount == 500
+    assert tx0.tokens[2].index == 2u8 && tx0.tokens[2].flags == 7u8 && tx0.tokens[2].decimals == 6u8 && tx0.tokens[2].owner == owner_b && tx0.tokens[2].pre_amount == 900 && tx0.tokens[2].post_amount == 900
+    assert tx0.logs.len() == 1 && std.bytes.eq(tx0.logs[0], b"Program log: ok")
+
+    // Case B: Failed tx uses `rollback_writes` (payer deducted fee, all token accounts rolled back unchanged).
+    let rb: Vec<(Key, Account)> = [(payer, Account { owner: SYSTEM, lamports: 990_000u64, data: [], executable: false })]
+    let seal_fail: [u8; 64] = [0x66u8; 64]
+    let raw_fail = lres_encode_strict_tx(
+        store, empty_ov, pre, post_held, rb, seal_fail,
+        .Some(Refusal.Instruction { index: 1, why: custom(42) }),
+        8_000u64, 10_000u64, traced_empty, b"Program log: boom", [17u32],
+    )
+    let page_fail = lres_wrap_bres_page(101, 0, lres_assemble_block_bres(101, 100, [8u8; 32], 123_999, [move raw_fail]))
+    let .Ok(dec_fail) = lres_decode_bres_page(page_fail) else { assert false; return }
+    let txf: view LresDecodedTx = dec_fail.txs[0]
+    assert txf.status == 2u8 && std.bytes.eq(txf.why, b"{\"InstructionError\":[1,{\"Custom\":42}]}")
+    assert txf.post_changes.len() == 1 && txf.post_changes[0].0 == 0u8 && txf.post_changes[0].1 == 990_000u64
+    // Both token accounts untouched on rollback (flags = 7, pre == post).
+    assert txf.tokens.len() == 2
+    assert txf.tokens[0].index == 1u8 && txf.tokens[0].flags == 7u8 && txf.tokens[0].owner == owner_a && txf.tokens[0].pre_amount == 500 && txf.tokens[0].post_amount == 500
+    assert txf.tokens[1].index == 2u8 && txf.tokens[1].flags == 7u8 && txf.tokens[1].owner == owner_b && txf.tokens[1].pre_amount == 900 && txf.tokens[1].post_amount == 900
+}
+
+// ---------------------------------------------------------------------------
+// 4. `LreResultsRing` 10-Minute Idle Gate, 512 MB Eviction, & `[last_finished, 0]` Prefix
+// ---------------------------------------------------------------------------
+
+test "live_results ring idle gate, eviction cap, and page_after prefix" {
+    let ring = LreResultsRing.new(300u64)
+    let t0: u64 = 1_000_000_000_000
+
+    // Inactive before any request.
+    assert !ring.is_active(t0)
+
+    // Active for strictly 10 minutes (`LRES_ACTIVE_WINDOW_NS`) after `touch`.
+    ring.touch(t0)
+    assert ring.is_active(t0)
+    assert ring.is_active(t0 + LRES_ACTIVE_WINDOW_NS - 1)
+    assert !ring.is_active(t0 + LRES_ACTIVE_WINDOW_NS)
+
+    // Re-touching extends the window.
+    ring.touch(t0 + LRES_ACTIVE_WINDOW_NS - 10)
+    assert ring.is_active(t0 + LRES_ACTIVE_WINDOW_NS + 100)
+
+    // Push 3 blocks of 120 bytes each into a 300-byte ring -> oldest evicted (keeps 240 bytes: slots 102, 103).
+    let b1 = lres_assemble_block_bres(101, 100, [1u8; 32], 1_000, [Vec.filled<u8>(55, 0x01)])
+    let b2 = lres_assemble_block_bres(102, 101, [2u8; 32], 2_000, [Vec.filled<u8>(55, 0x02)])
+    let b3 = lres_assemble_block_bres(103, 102, [3u8; 32], 3_000, [Vec.filled<u8>(55, 0x03)])
+    assert b1.len() == 120
+    ring.push(101, move b1)
+    ring.push(102, move b2)
+    assert ring.len() == 2 && ring.kept_bytes() == 240
+    ring.push(103, move b3)
+    assert ring.len() == 2 && ring.kept_bytes() == 240
+
+    // Oversized single block still stays (ring always keeps at least 1 block).
+    let big = lres_assemble_block_bres(104, 103, [4u8; 32], 4_000, [Vec.filled<u8>(400, 0x04)])
+    ring.push(104, move big)
+    assert ring.len() == 1 && ring.kept_bytes() == 465
+
+    // `page_after` returns first block with `slot > after_slot`, prefixed with `[last_finished_slot, 0]`.
+    assert ring.page_after(104, 104) is .None
+    let .Some(page) = ring.page_after(103, 105) else { assert false; return }
+    assert std.bytes.load_u64_le(page, 0) == 105u64
+    assert std.bytes.load_u64_le(page, 8) == 0u64
+    assert std.bytes.eq(page.view_of()[16..21], b"BRES\x01")
+    assert std.bytes.load_u64_le(page, 21) == 104u64
+
+    // Path parser checks.
+    assert lres_parse_results_slot(b"/market/results/488159554") == .Some(488_159_554)
+    assert lres_parse_results_slot(b"/market/results/0?wait=100") == .Some(0)
+    assert lres_parse_results_slot(b"/market/results/abc") is .None
+    assert lres_parse_results_slot(b"/replay/state") is .None
+}
+
+// ---------------------------------------------------------------------------
+// 5. Recorded Mainnet `results.bin` Parser & Comparator Smoke Test
+// ---------------------------------------------------------------------------
+
+test "live_results decodes recorded mainnet blocks from results.bin and detects field diffs" {
+    provide { std.sys.Host } {
+        // `REPLAY_CASES` names a folder with recorded cases. Without one there is nothing to read here.
+        let .Some(cases) = std.sys.Env.var_non_empty("REPLAY_CASES") else { return }
+        let path = "$cases/488159554/results.bin"
+        if !(std.sys.Fs.exists(path) ?? false) { return }
+        let .Ok(pages) = lres_read_results_bin_file(path, 5) else { assert false; return }
+        assert pages.len() == 5
+
+        let expected_slot: u64 = 488_159_555
+        let total_txs: u64 = 0
+        for pi in 0..pages.len() {
+            let .Ok(blk) = lres_decode_bres_page(pages[pi]) else { assert false; return }
+            assert blk.slot == expected_slot
+            assert blk.parent == expected_slot - 1
+            assert blk.wrong_from == 0
+            assert blk.txs.len() > 0
+            total_txs += blk.txs.len()
+
+            // Self-comparison must be 100% exact byte-for-byte.
+            let same = lres_compare_bres_blocks(pages[pi], pages[pi])
+            assert same.is_exact()
+            assert same.exact_byte_matches == blk.txs.len()
+            assert same.missing_in_ours == 0 && same.extra_in_ours == 0
+            expected_slot += 1
+        }
+        assert total_txs > 3_000
+
+        // Mutate one transaction's fee in a copy of page 0 and verify `lres_compare_bres_blocks` pinpoints `"fee"`.
+        let .Ok(blk0) = lres_decode_bres_page(pages[0]) else { assert false; return }
+        let tampered = pages[0].clone()
+        // tx 0 starts at offset 16 + 65 = 81; fee is at 81 + 64 (seal) + 2 (status,flags) + 2 (why_len) + why.len() + 8 (units).
+        let fee_off = 81 + 64 + 2 + 2 + blk0.txs[0].why.len() + 8
+        tampered.put_u64_le(fee_off, blk0.txs[0].fee + 1)
+        let d = lres_compare_bres_blocks(tampered, pages[0])
+        assert !d.is_exact()
+        assert d.header_match
+        assert d.exact_byte_matches == blk0.txs.len() - 1
+        assert d.diffs.len() == 1
+        assert !d.diffs[0].no_sum_only
+        assert d.diffs[0].fields.len() == 1 && d.diffs[0].fields[0] == "fee"
+    }
+}
+
+test "live_results rpc accounts 12MB batch truncation boundary matches page_rpc_accounts_batch_verified byte-for-byte" {
+    let store = Store.new(lres_test_sip())
+    store.slot = 488_159_700
+    let mirror: std.SecureMap<Key, LreMirrorEntry> = std.SecureMap.with_key(lres_test_sip())
+
+    // 500,000 bytes raw -> ~666,668 bytes base64; 18 accounts fit in 12 MB, 19th & 20th hit batch budget truncation.
+    let big_data = Vec.filled<u8>(500_000, 0x5au8)
+    let body = std.bytes.Bytes.with_capacity(1_024)
+    for i in 0..20 {
+        let k = who((100 + i).to_u8())
+        let acc = Account { owner: THIRD_LOADER, lamports: 5_000_000 + i, data: big_data.clone(), executable: false }
+        store.put_at(k, acc.clone(), 488_159_600 + i)
+        mirror.insert(k, LreMirrorEntry { changed_slot: .Some(488_159_600 + i), account: .Some(move acc) })
+        if i > 0 { body.push_byte('\n') }
+        body.push_str(k.text())
+    }
+
+    let expected = page_rpc_accounts_batch_verified(store, 488_159_700, body.view_of(), true)
+    let actual = lres_page_rpc_accounts_verified(488_159_700, body.view_of(), mirror)
+    assert std.bytes.eq(actual, expected)
+    // Verify truncation actually triggered inside this test.
+    assert std.bytes.find(actual, 0, actual.len(), b"\"truncated\":true") < actual.len()
+}
+
+test "live_results strict encoder covers mint in held/overrides, CPI return data, >255 keys skip, empty traced, and no_sum_only comparator" {
+    let store = Store.new(lres_test_sip())
+    let mint_new = who(60)
+    let mint_ov = who(61)
+    let mint_unknown = who(62)
+    let payer = who(63)
+    let owner = who(64)
+    let ta_new = who(65)
+    let ta_ov = who(66)
+    let ta_unk = who(67)
+
+    store.put(payer, Account { owner: SYSTEM, lamports: 5_000_000u64, data: [], executable: false })
+
+    // `mint_ov` only exists in DAG `overrides`, `mint_new` is created in `post_held`, `mint_unknown` absent.
+    let overrides: Vec<(Key, Account)> = [
+        (mint_ov, lres_test_mint_acc(4u8, false)),
+        (ta_ov, lres_test_token_acc(mint_ov, owner, 100u64, false)),
+    ]
+    let keys: Vec<Key> = [payer, mint_new, ta_new, ta_ov, ta_unk]
+    let pre = lres_capture_tx_pre(store, overrides, keys)
+    assert pre.stood[0].lamports == 5_000_000u64
+    assert pre.stood[3].lamports == 2_039_280u64
+
+    let post_mint_new = lres_test_mint_acc(8u8, false)
+    let post_ta_new = lres_test_token_acc(mint_new, owner, 777u64, false)
+    let post_ta_ov = lres_test_token_acc(mint_ov, owner, 250u64, false)
+    let post_ta_unk = lres_test_token_acc(mint_unknown, owner, 50u64, false)
+
+    let post_held: Vec<Held> = [
+        Held {
+            key: payer, place: 0, writable: true, owner: SYSTEM, lamports: 4_995_000u64, data: [],
+            executable: false, code: .Unread, guess: false, was_owner: SYSTEM, was_lamports: 4_995_000u64,
+            was_length: 0, was: .None, version: 0,
+        },
+        Held {
+            key: mint_new, place: NO_PLACE, writable: true, owner: post_mint_new.owner, lamports: post_mint_new.lamports,
+            data: move post_mint_new.data, executable: false, code: .Unread, guess: false,
+            was_owner: SYSTEM, was_lamports: 0, was_length: 0, was: .None, version: 1,
+        },
+        Held {
+            key: ta_new, place: NO_PLACE, writable: true, owner: post_ta_new.owner, lamports: post_ta_new.lamports,
+            data: move post_ta_new.data, executable: false, code: .Unread, guess: false,
+            was_owner: SYSTEM, was_lamports: 0, was_length: 0, was: .None, version: 1,
+        },
+        Held {
+            key: ta_ov, place: NO_PLACE, writable: true, owner: post_ta_ov.owner, lamports: post_ta_ov.lamports,
+            data: move post_ta_ov.data, executable: false, code: .Unread, guess: false,
+            was_owner: TOKEN, was_lamports: 2_039_280, was_length: 165, was: .None, version: 1,
+        },
+        Held {
+            key: ta_unk, place: NO_PLACE, writable: true, owner: post_ta_unk.owner, lamports: post_ta_unk.lamports,
+            data: move post_ta_unk.data, executable: false, code: .Unread, guess: false,
+            was_owner: SYSTEM, was_lamports: 0, was_length: 0, was: .None, version: 1,
+        },
+    ]
+
+    // Build a real `Run.traced()` payload with 1 top-level ix, 1 nested CPI inner call, and return data!
+    let r = Run {
+        held: [],
+        left: 100_000,
+        heap: 32_768,
+        stack: [],
+        trace: [
+            Traced { program: 1, height: 0, caller: NO_PLACE, roles: [], data: [1u8] },
+            Traced {
+                program: 2,
+                height: 1,
+                caller: 0,
+                roles: [Role { index: 0, signer: true, writable: true, first: 0 }, Role { index: 3, signer: false, writable: true, first: 1 }],
+                data: [0xdeu8, 0xadu8, 0xbeu8, 0xefu8],
+            },
+        ],
+        surplus: (0, 0),
+        growth: 0,
+        answer: [0x42u8, 0x43u8, 0x44u8],
+        answerer: mint_new,
+        watched: [],
+        events: [],
+        nonce: SYSTEM,
+        doubt: false,
+        generous: false,
+        lack: .Nothing,
+        logging: true,
+        log: [],
+        log_most: LOG_MOST,
+        logged: 0,
+        full: false,
+    }
+    r.say(b"Program log: line1\ncontinued")
+    r.say(b"")
+    r.say(b"Program log: done")
+    let traced = r.traced()
+
+    let seal1: [u8; 64] = [0x71u8; 64]
+    let tx1 = lres_encode_strict_tx(
+        store, overrides, pre, post_held, [], seal1, .None, 42_000u64, 5_000u64,
+        traced, r.log, r.ends,
+    )
+
+    // Second tx with empty `traced` -> `flags == 0` and 4 zero bytes.
+    let seal2: [u8; 64] = [0x72u8; 64]
+    let tx2 = lres_encode_strict_tx(
+        store, overrides, pre, post_held, [], seal2, .None, 150u64, 5_000u64,
+        [], b"", [],
+    )
+
+    // >255 keys skipped cleanly.
+    let big_keys: Vec<Key> = Vec.with_capacity(256)
+    for k in 0..256 { big_keys.push(who((k % 250).to_u8())) }
+    let big_pre = lres_capture_tx_pre(store, overrides, big_keys)
+    assert big_pre.keys.is_empty()
+    let tx_skip = lres_encode_strict_tx(store, overrides, big_pre, [], [], [0x73u8; 64], .None, 0, 0, [], b"", [])
+    assert tx_skip.is_empty()
+
+    let bres = lres_assemble_block_bres(200, 199, [9u8; 32], 999_000, [tx1.clone(), move tx_skip, tx2.clone()])
+    let page = lres_wrap_bres_page(200, 0, bres)
+    let .Ok(dec) = lres_decode_bres_page(page) else { assert false; return }
+    assert dec.txs.len() == 2
+
+    let d0: view LresDecodedTx = dec.txs[0]
+    assert d0.flags == 3u8
+    assert d0.tokens.len() == 3
+    // ta_new (index 2): newly created, decimals=8 from `post_held`!
+    assert d0.tokens[0].index == 2u8 && d0.tokens[0].flags == 2u8 && d0.tokens[0].decimals == 8u8 && d0.tokens[0].post_amount == 777
+    // ta_ov (index 3): updated, decimals=4 from `overrides`!
+    assert d0.tokens[1].index == 3u8 && d0.tokens[1].flags == 3u8 && d0.tokens[1].decimals == 4u8 && d0.tokens[1].pre_amount == 100 && d0.tokens[1].post_amount == 250
+    // ta_unk (index 4): unknown mint, decimals=255!
+    assert d0.tokens[2].index == 4u8 && d0.tokens[2].flags == 2u8 && d0.tokens[2].decimals == 255u8 && d0.tokens[2].post_amount == 50
+    // Inner CPI call + return data + multi-line logs round-tripped cleanly!
+    assert d0.inner_calls.len() == 1
+    assert d0.inner_calls[0].top_ix == 0u8 && d0.inner_calls[0].depth == 2u8 && d0.inner_calls[0].program == 2u8
+    assert d0.inner_calls[0].accounts == [0u8, 3u8] && d0.inner_calls[0].data == [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+    assert d0.return_program == .Some(mint_new) && d0.return_data == [0x42u8, 0x43u8, 0x44u8]
+    assert d0.logs.len() == 3
+    assert std.bytes.eq(d0.logs[0], b"Program log: line1\ncontinued")
+    assert d0.logs[1].is_empty()
+    assert std.bytes.eq(d0.logs[2], b"Program log: done")
+
+    let d1: view LresDecodedTx = dec.txs[1]
+    assert d1.flags == 0u8 && d1.inner_calls.is_empty() && d1.return_program is .None && d1.traced_raw == [0u8, 0u8, 0u8, 0u8]
+
+    // Verify `no_sum_only` classification & `extra_in_ours` handling in `lres_compare_bres_blocks`.
+    // Build an engine page containing ONLY tx1, with pre_lamports[1] set to LRES_NO_SUM instead of 0.
+    let eng_tx1 = tx1.clone()
+    // Offset of pre_lamports[1] inside tx1: 64(seal) + 2(st,fl) + 2(why_len=0) + 16(units,fee) + 1(nk) + 8(pre[0]) = 93
+    eng_tx1.put_u64_le(93, LRES_NO_SUM)
+    let eng_page = lres_wrap_bres_page(190, 0, lres_assemble_block_bres(200, 199, [9u8; 32], 999_000, [move eng_tx1]))
+
+    let cmp = lres_compare_bres_blocks(page, eng_page)
+    assert cmp.header_match
+    assert !cmp.is_exact()
+    assert cmp.is_clean_ignoring_no_sum()
+    assert cmp.ours_tx_count == 2 && cmp.engine_tx_count == 1
+    assert cmp.matched_txs == 1 && cmp.exact_byte_matches == 0 && cmp.no_sum_only_diffs == 1
+    assert cmp.missing_in_ours == 0 && cmp.extra_in_ours == 1
+    assert cmp.diffs.len() == 1 && cmp.diffs[0].no_sum_only && cmp.diffs[0].fields == ["pre_lamports"]
+}
+
+// ---------------------------------------------------------------------------
+// 6. Parallel Strict Execution & Wave-Free DAG `BRES` v1 Recording Tests
+// ---------------------------------------------------------------------------
+
+test "live_results execute_tx_strict_with_overrides records exact BRES entries for ok, custom error, and fees-only txs" {
+    let store = Store.new(lres_test_sip())
+    store.slot = 488_159_800
+    let rent = RentSysvar.mainnet()
+    store.put(RENT, Account { owner: SYSVAR, lamports: SOL, data: encode_rent(rent), executable: false })
+    store.read_sysvars()
+
+    let alice = who(70)
+    let bob = who(71)
+    let missing_prog = who(72)
+    let bh = who(99)
+    store.put(alice, Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false })
+    store.put(bob, Account { owner: SYSTEM, lamports: 1 * SOL, data: [], executable: false })
+
+    let seal_ok: [u8; 64] = [0xa1u8; 64]
+    let raw_ok = draft(alice, [sending(alice, bob, 2 * SOL)], bh)
+    Vec.copy_from_slice(mut raw_ok, 1, seal_ok, 0, 64)
+
+    let seal_fail: [u8; 64] = [0xb2u8; 64]
+    let raw_fail = draft(alice, [sending(alice, bob, 1 * SOL), sending(alice, bob, 50 * SOL)], bh)
+    Vec.copy_from_slice(mut raw_fail, 1, seal_fail, 0, 64)
+
+    let seal_fee_only: [u8; 64] = [0xc3u8; 64]
+    let raw_fee_only = draft(alice, [Step { program: missing_prog, accounts: [(alice, true, true)], data: [] }], bh)
+    Vec.copy_from_slice(mut raw_fee_only, 1, seal_fee_only, 0, 64)
+
+    let cfg_off = TxExecConfig {
+        features: tx_features_mainnet(),
+        blockhash_queue: [(bh, 5_000u64)],
+        rbh_lamports_per_signature: 5_000u64,
+        lamports_per_signature: 5_000u64,
+        total_epoch_stake: 0u64,
+        commit_to_store: false,
+        verify_signatures: false,
+        record_outputs: false,
+        cached_rent: .Some(rent),
+        record_results: false,
+    }
+    let d_off = execute_tx_strict_with_overrides(store, raw_ok, cfg_off, [])
+    assert d_off.executed && d_off.txn_error == 0u32 && d_off.bres_entry.is_empty()
+
+    let cfg_on = TxExecConfig {
+        features: tx_features_mainnet(),
+        blockhash_queue: [(bh, 5_000u64)],
+        rbh_lamports_per_signature: 5_000u64,
+        lamports_per_signature: 5_000u64,
+        total_epoch_stake: 0u64,
+        commit_to_store: false,
+        verify_signatures: false,
+        record_outputs: false,
+        cached_rent: .Some(rent),
+        record_results: true,
+    }
+
+    let d_ok = execute_tx_strict_with_overrides(store, raw_ok, cfg_on, [])
+    assert d_ok.executed && d_ok.txn_error == 0u32 && !d_ok.bres_entry.is_empty()
+
+    let d_fail = execute_tx_strict_with_overrides(store, raw_fail, cfg_on, [])
+    assert d_fail.executed && d_fail.txn_error == 9u32 && !d_fail.bres_entry.is_empty()
+
+    let d_fee_only = execute_tx_strict_with_overrides(store, raw_fee_only, cfg_on, [])
+    assert d_fee_only.executed && d_fee_only.txn_error == 4u32 && !d_fee_only.bres_entry.is_empty()
+
+    let bres = lres_assemble_block_bres(
+        488_159_800,
+        488_159_799,
+        [0x33u8; 32],
+        1_800_000_000_000,
+        [move d_ok.bres_entry, move d_fail.bres_entry, move d_fee_only.bres_entry],
+    )
+    let page = lres_wrap_bres_page(488_159_800, 0u64, bres)
+    let .Ok(dec) = lres_decode_bres_page(page) else { assert false; return }
+    assert dec.txs.len() == 3
+
+    // Tx 0: succeeding System transfer.
+    let tx0: view LresDecodedTx = dec.txs[0]
+    assert std.bytes.eq(tx0.seal, seal_ok)
+    assert tx0.status == 1u8 && tx0.flags == 3u8 && tx0.why.is_empty()
+    assert tx0.units == 150u64 && tx0.fee == 5_000u64
+    assert tx0.pre_lamports.len() == 3
+    assert tx0.pre_lamports[0] == 10 * SOL && tx0.pre_lamports[1] == 1 * SOL && tx0.pre_lamports[2] == 1u64
+    assert tx0.post_changes.len() == 2
+    assert tx0.post_changes[0].0 == 0u8 && tx0.post_changes[0].1 == 8 * SOL - 5_000u64
+    assert tx0.post_changes[1].0 == 1u8 && tx0.post_changes[1].1 == 3 * SOL
+    assert tx0.logs.len() == 2
+    assert std.bytes.eq(tx0.logs[0], b"Program 11111111111111111111111111111111 invoke [1]")
+    assert std.bytes.eq(tx0.logs[1], b"Program 11111111111111111111111111111111 success")
+
+    // Tx 1: ix 0 succeeds, ix 1 fails with System custom(1) (`InsufficientFunds`) -> rolled back to fee-only.
+    let tx1: view LresDecodedTx = dec.txs[1]
+    assert std.bytes.eq(tx1.seal, seal_fail)
+    assert tx1.status == 2u8 && tx1.flags == 3u8
+    assert std.bytes.eq(tx1.why, b"{\"InstructionError\":[1,{\"Custom\":1}]}")
+    assert tx1.units == 300u64 && tx1.fee == 5_000u64
+    assert tx1.pre_lamports.len() == 3
+    assert tx1.pre_lamports[0] == 10 * SOL && tx1.pre_lamports[1] == 1 * SOL && tx1.pre_lamports[2] == 1u64
+    assert tx1.post_changes.len() == 1
+    assert tx1.post_changes[0].0 == 0u8 && tx1.post_changes[0].1 == 10 * SOL - 5_000u64
+    assert tx1.logs.len() == 5
+    assert std.bytes.eq(tx1.logs[0], b"Program 11111111111111111111111111111111 invoke [1]")
+    assert std.bytes.eq(tx1.logs[1], b"Program 11111111111111111111111111111111 success")
+    assert std.bytes.eq(tx1.logs[2], b"Program 11111111111111111111111111111111 invoke [1]")
+    assert tx1.logs[3].len() >= 32 && std.bytes.eq(tx1.logs[3][0..32], b"Transfer: insufficient lamports ")
+    assert std.bytes.eq(tx1.logs[4], b"Program 11111111111111111111111111111111 failed: custom program error: 0x1")
+
+    // Tx 2: Phase D FeesOnly (`ProgramAccountNotFound`) with `flags == 3`, 0 CU, empty logs.
+    let tx2: view LresDecodedTx = dec.txs[2]
+    assert std.bytes.eq(tx2.seal, seal_fee_only)
+    assert tx2.status == 2u8 && tx2.flags == 3u8
+    assert std.bytes.eq(tx2.why, b"\"ProgramAccountNotFound\"")
+    assert tx2.units == 0u64 && tx2.fee == 5_000u64
+    assert tx2.pre_lamports.len() == 2 && tx2.pre_lamports[0] == 10 * SOL && tx2.pre_lamports[1] == 0u64
+    assert tx2.post_changes.len() == 1 && tx2.post_changes[0].0 == 0u8 && tx2.post_changes[0].1 == 10 * SOL - 5_000u64
+    assert tx2.logs.is_empty()
+}
+
+test "live_results StrictWorkerPool exec_dag_segment across 4 threads preserves exact input tx order" {
+    let store = Store.new(lres_test_sip())
+    store.slot = 488_159_900
+    let rent = RentSysvar.mainnet()
+    store.put(RENT, Account { owner: SYSVAR, lamports: SOL, data: encode_rent(rent), executable: false })
+    store.read_sysvars()
+
+    let bh = who(250)
+    let raws: Vec<Vec<u8>> = []
+    let expected_seals: Vec<[u8; 64]> = []
+
+    // 12 independent conflict-free txs with varying instruction counts (1..4) so 4 workers race freely.
+    for i in 0u64..12 {
+        let payer = who((100 + i).to_u8())
+        let recip = who((120 + i).to_u8())
+        store.put(payer, Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false })
+        store.put(recip, Account { owner: SYSTEM, lamports: 1 * SOL, data: [], executable: false })
+        let ix_count = 1u64 + (i % 4u64)
+        let amount = 100_000u64 * (i + 1u64)
+        let steps: Vec<Step> = []
+        for _ in 0..ix_count {
+            steps.push(sending(payer, recip, amount))
+        }
+        let raw = draft(payer, steps, bh)
+        let seal: [u8; 64] = [(0x80 + i).to_u8(); 64]
+        Vec.copy_from_slice(mut raw, 1, seal, 0, 64)
+        raws.push(move raw)
+        expected_seals.push(seal)
+    }
+
+    // 4-tx dependent conflict chain (including 1 failing tx) to exercise override forwarding + exact order.
+    let chain_a = who(180)
+    let chain_b = who(181)
+    store.put(chain_a, Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false })
+    store.put(chain_b, Account { owner: SYSTEM, lamports: 1 * SOL, data: [], executable: false })
+
+    let chain_raws: Vec<Vec<u8>> = [
+        draft(chain_a, [sending(chain_a, chain_b, 1 * SOL)], bh),
+        draft(chain_a, [sending(chain_a, chain_b, 2 * SOL)], bh),
+        draft(chain_a, [sending(chain_a, chain_b, 50 * SOL)], bh),
+        draft(chain_b, [sending(chain_b, chain_a, 500_000u64)], bh),
+    ]
+    for ci in 0u64..4 {
+        let idx = 12u64 + ci
+        let seal: [u8; 64] = [(0x80 + idx).to_u8(); 64]
+        let raw = chain_raws[ci].clone()
+        Vec.copy_from_slice(mut raw, 1, seal, 0, 64)
+        raws.push(move raw)
+        expected_seals.push(seal)
+    }
+
+    let n = raws.len()
+    assert n == 16
+
+    let cfg = TxExecConfig {
+        features: tx_features_mainnet(),
+        blockhash_queue: [(bh, 5_000u64)],
+        rbh_lamports_per_signature: 5_000u64,
+        lamports_per_signature: 5_000u64,
+        total_epoch_stake: 0u64,
+        commit_to_store: false,
+        verify_signatures: false,
+        record_outputs: false,
+        cached_rent: .Some(rent),
+        record_results: true,
+    }
+
+    let entries: Vec<Vec<u8>> = []
+    let seg_executed: u64 = 0
+    let seg_failed: u64 = 0
+
+    provide { std.sys.Threads.Live } {
+        let pool = StrictWorkerPool.start(4u64)
+        defer { pool.shutdown() }
+        assert pool.worker_count() == 4u64
+
+        let sh_block = std.sync.Shared.new(SlBlockShared {
+            raws: move raws,
+            cfg: move cfg,
+        })
+        let locks = pool.extract_locks(mut store, sh_block, n)
+        let seg = pool.exec_dag_segment(mut store, sh_block, locks, 0, n)
+        std.sync.Shared.release(move sh_block)
+
+        seg_executed = seg.executed_txs
+        seg_failed = seg.failed_txs
+        entries = move seg.bres_entries
+    }
+
+    assert seg_executed == 16 && seg_failed == 1
+    assert entries.len() == 16
+
+    let bres = lres_assemble_block_bres(488_159_900, 488_159_899, [0x44u8; 32], 1_800_000_000_500, entries)
+    let page = lres_wrap_bres_page(488_159_900, 0u64, bres)
+    let .Ok(dec) = lres_decode_bres_page(page) else { assert false; return }
+    assert dec.txs.len() == 16
+
+    // Verify all 12 independent txs landed in exact input order with exact units, balances, and logs.
+    for i in 0u64..12 {
+        let tx: view LresDecodedTx = dec.txs[i]
+        let ix_count = 1u64 + (i % 4u64)
+        let total_sent = ix_count * 100_000u64 * (i + 1u64)
+        assert std.bytes.eq(tx.seal, expected_seals[i])
+        assert tx.status == 1u8 && tx.flags == 3u8 && tx.why.is_empty()
+        assert tx.units == ix_count * 150u64 && tx.fee == 5_000u64
+        assert tx.pre_lamports[0] == 10 * SOL && tx.pre_lamports[1] == 1 * SOL
+        assert tx.post_changes.len() == 2
+        assert tx.post_changes[0].0 == 0u8 && tx.post_changes[0].1 == 10 * SOL - 5_000u64 - total_sent
+        assert tx.post_changes[1].0 == 1u8 && tx.post_changes[1].1 == 1 * SOL + total_sent
+        assert tx.logs.len() == ix_count * 2
+    }
+
+    // Verify the 4-tx dependent conflict chain recorded exact chained pre/post balances and failure refusal.
+    let c0: view LresDecodedTx = dec.txs[12]
+    assert std.bytes.eq(c0.seal, expected_seals[12]) && c0.status == 1u8
+    assert c0.pre_lamports[0] == 10 * SOL && c0.pre_lamports[1] == 1 * SOL
+    assert c0.post_changes[0].1 == 9 * SOL - 5_000u64 && c0.post_changes[1].1 == 2 * SOL
+
+    let c1: view LresDecodedTx = dec.txs[13]
+    assert std.bytes.eq(c1.seal, expected_seals[13]) && c1.status == 1u8
+    assert c1.pre_lamports[0] == 9 * SOL - 5_000u64 && c1.pre_lamports[1] == 2 * SOL
+    assert c1.post_changes[0].1 == 7 * SOL - 10_000u64 && c1.post_changes[1].1 == 4 * SOL
+
+    let c2: view LresDecodedTx = dec.txs[14]
+    assert std.bytes.eq(c2.seal, expected_seals[14]) && c2.status == 2u8
+    assert std.bytes.eq(c2.why, b"{\"InstructionError\":[0,{\"Custom\":1}]}")
+    assert c2.pre_lamports[0] == 7 * SOL - 10_000u64 && c2.pre_lamports[1] == 4 * SOL
+    assert c2.post_changes.len() == 1
+    assert c2.post_changes[0].0 == 0u8 && c2.post_changes[0].1 == 7 * SOL - 15_000u64
+
+    let c3: view LresDecodedTx = dec.txs[15]
+    assert std.bytes.eq(c3.seal, expected_seals[15]) && c3.status == 1u8
+    assert c3.pre_lamports[0] == 4 * SOL && c3.pre_lamports[1] == 7 * SOL - 15_000u64
+    assert c3.post_changes[0].0 == 0u8 && c3.post_changes[0].1 == 4 * SOL - 505_000u64
+    assert c3.post_changes[1].0 == 1u8 && c3.post_changes[1].1 == 7 * SOL + 485_000u64
+}

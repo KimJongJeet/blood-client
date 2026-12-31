@@ -1,0 +1,2022 @@
+/// Pure-Blood Agave 4.5.2 `ZkElGamalProof` Native Program (`ZkE1Gama1Proof11111111111111111111111111111`).
+///
+/// Implements 100% parity with Agave 4.5.2 (`programs/zk-elgamal-proof`, `solana-zk-elgamal-proof-interface 1.0.0`,
+/// `solana-zk-sdk 7.x/8.x`, `merlin 3.0.0`, `curve25519-dalek 4.1.3`):
+/// - Keccak-f[1600], SHA3-512, SHAKE256 XOF, Strobe-128, and Merlin v1.0 transcripts
+/// - Curve25519 prime field (`2^255 - 19`), scalar field (`L`), Ristretto255 compress/decompress/Elligator2,
+///   Pedersen generators `G` & `H`, Bulletproofs `GeneratorsChain`, and Straus/Pippenger MSM
+/// - All 13 `ProofInstruction` variants (`0..=12`), exact CU costs, inline & account-offset modes,
+///   optional `ProofContextState` account initialization (`33 + U` bytes), `CloseContextState`, and feature gate.
+namespace svm
+
+/// `ZkElGamalProof` native program ID (canonical alias of `ZK_PROOFS` from `svm/keys.blood`).
+pub const ZK_ELGAMAL_PROOF: Key = ZK_PROOFS
+
+// ============================================================================
+// Section 1: Instruction Constants & Error Codes
+// ============================================================================
+
+priv const ZKE_CU_CLOSE_CONTEXT_STATE: u64 = 3_300
+priv const ZKE_CU_ZERO_CIPHERTEXT: u64 = 6_000
+priv const ZKE_CU_CT_CT_EQUALITY: u64 = 8_000
+priv const ZKE_CU_CT_COMM_EQUALITY: u64 = 6_400
+priv const ZKE_CU_PUBKEY_VALIDITY: u64 = 2_600
+priv const ZKE_CU_PERCENTAGE_WITH_CAP: u64 = 6_500
+priv const ZKE_CU_RANGE_U64: u64 = 111_000
+priv const ZKE_CU_RANGE_U128: u64 = 200_000
+priv const ZKE_CU_RANGE_U256: u64 = 368_000
+priv const ZKE_CU_GROUPED_2: u64 = 6_400
+priv const ZKE_CU_BATCHED_GROUPED_2: u64 = 13_000
+priv const ZKE_CU_GROUPED_3: u64 = 8_100
+priv const ZKE_CU_BATCHED_GROUPED_3: u64 = 16_400
+
+priv const ZKE_PROOF_ACCOUNT_IX_LEN: u64 = 5
+priv const ZKE_CONTEXT_META_LEN: u64 = 33
+priv const ZKE_MAX_RANGE_COMMITMENTS: u64 = 8
+priv const ZKE_MAX_SINGLE_BIT_LENGTH: u64 = 64
+
+priv const ZKE_TRANSCRIPT_DOMAIN: [u8] = b"solana-zk-elgamal-proof-program-v1"
+priv const ZKE_MERLIN_PROTOCOL_LABEL: [u8] = b"Merlin v1.0"
+priv const ZKE_STROBE_VERSION: [u8] = b"STROBEv1.0.2"
+
+// ============================================================================
+// Section 2: Keccak-f[1600], SHA3-512, SHAKE256, Strobe-128 & Merlin v1.0
+// ============================================================================
+
+priv const ZKE_KECCAK_RC: [u64; 24] = [
+    0x0000000000000001u64, 0x0000000000008082u64, 0x800000000000808au64, 0x8000000080008000u64,
+    0x000000000000808bu64, 0x0000000080000001u64, 0x8000000080008081u64, 0x8000000000008009u64,
+    0x000000000000008au64, 0x0000000000000088u64, 0x0000000080008009u64, 0x000000008000000au64,
+    0x000000008000808bu64, 0x800000000000008bu64, 0x8000000000008089u64, 0x8000000000008003u64,
+    0x8000000000008002u64, 0x8000000000000080u64, 0x000000000000800au64, 0x800000008000000au64,
+    0x8000000080008081u64, 0x8000000000008080u64, 0x0000000080000001u64, 0x8000000080008008u64,
+]
+
+priv const ZKE_KECCAK_RHO: [u64; 25] = [
+    0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14,
+]
+
+priv const ZKE_KECCAK_PI: [u64; 25] = [
+    0, 10, 20, 5, 15, 16, 1, 11, 21, 6, 7, 17, 2, 12, 22, 23, 8, 18, 3, 13, 14, 24, 9, 19, 4,
+]
+
+priv const ZKE_STROBE_R: u64 = 166
+priv const ZKE_FLAG_I: u8 = 1
+priv const ZKE_FLAG_A: u8 = 2
+priv const ZKE_FLAG_C: u8 = 4
+priv const ZKE_FLAG_M: u8 = 16
+priv const ZKE_FLAG_K: u8 = 32
+
+/// In-place Keccak-f[1600] permutation over a 200-byte little-endian state buffer.
+@overflow(wrap)
+priv fn zke_keccak_f1600_bytes(mut st: [u8; 200]) {
+    let a: [u64; 25] = [0u64; 25]
+    for i in 0..25 {
+        a[i] = std.bytes.load_u64_le(st, i * 8)
+    }
+    let c: [u64; 5] = [0u64; 5]
+    let d: [u64; 5] = [0u64; 5]
+    let t: [u64; 25] = [0u64; 25]
+    for r in 0..24 {
+        for x in 0..5 {
+            c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20]
+        }
+        for x in 0..5 {
+            let prev = if x == 0 { 4u64 } else { x - 1 }
+            let next = if x == 4 { 0u64 } else { x + 1 }
+            d[x] = c[prev] ^ c[next].rotate_left(1)
+        }
+        for y in 0..5 {
+            let row = y * 5
+            for x in 0..5 {
+                a[row + x] = a[row + x] ^ d[x]
+            }
+        }
+        for i in 0..25 {
+            t[ZKE_KECCAK_PI[i]] = a[i].rotate_left(ZKE_KECCAK_RHO[i])
+        }
+        for y in 0..5 {
+            let row = y * 5
+            for x in 0..5 {
+                let x1 = if x + 1 >= 5 { x + 1 - 5 } else { x + 1 }
+                let x2 = if x + 2 >= 5 { x + 2 - 5 } else { x + 2 }
+                a[row + x] = t[row + x] ^ ((t[row + x1] ^ 0xffffffffffffffffu64) & t[row + x2])
+            }
+        }
+        a[0] = a[0] ^ ZKE_KECCAK_RC[r]
+    }
+    for i in 0..25 {
+        std.bytes.store_u64_le_slice(mut st, i * 8, a[i])
+    }
+}
+
+/// SHA3-512 over arbitrary bytes (rate = 72 bytes, domain pad = 0x06).
+fn zke_sha3_512(input: [u8]) -> [u8; 64] {
+    let st: [u8; 200] = [0u8; 200]
+    let pos: u64 = 0
+    for i in 0..input.len() {
+        st[pos] = st[pos] ^ input[i]
+        pos += 1
+        if pos == 72 {
+            zke_keccak_f1600_bytes(mut st)
+            pos = 0
+        }
+    }
+    st[pos] = st[pos] ^ 0x06u8
+    st[71] = st[71] ^ 0x80u8
+    zke_keccak_f1600_bytes(mut st)
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64 { out[i] = st[i] }
+    out
+}
+
+/// SHAKE256 XOF reader (rate = 136 bytes, domain pad = 0x1f), used for Bulletproofs `GeneratorsChain`.
+struct ZkeShake256 {
+    st: [u8; 200]
+    pos: u64
+}
+
+fn zke_shake256_init(prefix: [u8], label: [u8]) -> ZkeShake256 {
+    let st: [u8; 200] = [0u8; 200]
+    let pos: u64 = 0
+    for i in 0..prefix.len() {
+        st[pos] = st[pos] ^ prefix[i]
+        pos += 1
+        if pos == 136 {
+            zke_keccak_f1600_bytes(mut st)
+            pos = 0
+        }
+    }
+    for i in 0..label.len() {
+        st[pos] = st[pos] ^ label[i]
+        pos += 1
+        if pos == 136 {
+            zke_keccak_f1600_bytes(mut st)
+            pos = 0
+        }
+    }
+    st[pos] = st[pos] ^ 0x1fu8
+    st[135] = st[135] ^ 0x80u8
+    zke_keccak_f1600_bytes(mut st)
+    ZkeShake256 { st, pos: 0 }
+}
+
+fn zke_shake256_read64(mut xof: ZkeShake256) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64 {
+        if xof.pos == 136 {
+            zke_keccak_f1600_bytes(mut xof.st)
+            xof.pos = 0
+        }
+        out[i] = xof.st[xof.pos]
+        xof.pos += 1
+    }
+    out
+}
+
+/// Strobe-128 state matching `merlin 3.0.0`.
+struct ZkeStrobe128 {
+    state: [u8; 200]
+    pos: u64
+    pos_begin: u64
+    cur_flags: u8
+}
+
+priv fn zke_strobe_run_f(mut s: ZkeStrobe128) {
+    s.state[s.pos] = s.state[s.pos] ^ s.pos_begin.to_u8()
+    s.state[s.pos + 1] = s.state[s.pos + 1] ^ 0x04u8
+    s.state[ZKE_STROBE_R + 1] = s.state[ZKE_STROBE_R + 1] ^ 0x80u8
+    zke_keccak_f1600_bytes(mut s.state)
+    s.pos = 0
+    s.pos_begin = 0
+}
+
+priv fn zke_strobe_absorb(mut s: ZkeStrobe128, data: [u8]) {
+    for i in 0..data.len() {
+        s.state[s.pos] = s.state[s.pos] ^ data[i]
+        s.pos += 1
+        if s.pos == ZKE_STROBE_R {
+            zke_strobe_run_f(mut s)
+        }
+    }
+}
+
+priv fn zke_strobe_squeeze(mut s: ZkeStrobe128, mut out: [u8]) {
+    for i in 0..out.len() {
+        out[i] = s.state[s.pos]
+        s.state[s.pos] = 0u8
+        s.pos += 1
+        if s.pos == ZKE_STROBE_R {
+            zke_strobe_run_f(mut s)
+        }
+    }
+}
+
+priv fn zke_strobe_begin_op(mut s: ZkeStrobe128, flags: u8, more: bool) {
+    if more { return }
+    let old_begin = s.pos_begin.to_u8()
+    s.pos_begin = s.pos + 1
+    s.cur_flags = flags
+    let hdr: [u8; 2] = [old_begin, flags]
+    zke_strobe_absorb(mut s, hdr)
+    let force_f = (flags & (ZKE_FLAG_C | ZKE_FLAG_K)) != 0
+    if force_f && s.pos != 0 {
+        zke_strobe_run_f(mut s)
+    }
+}
+
+priv fn zke_strobe_meta_ad(mut s: ZkeStrobe128, data: [u8], more: bool) {
+    zke_strobe_begin_op(mut s, ZKE_FLAG_M | ZKE_FLAG_A, more)
+    zke_strobe_absorb(mut s, data)
+}
+
+priv fn zke_strobe_ad(mut s: ZkeStrobe128, data: [u8], more: bool) {
+    zke_strobe_begin_op(mut s, ZKE_FLAG_A, more)
+    zke_strobe_absorb(mut s, data)
+}
+
+priv fn zke_strobe_prf(mut s: ZkeStrobe128, mut out: [u8], more: bool) {
+    zke_strobe_begin_op(mut s, ZKE_FLAG_I | ZKE_FLAG_A | ZKE_FLAG_C, more)
+    zke_strobe_squeeze(mut s, mut out)
+}
+
+priv fn zke_strobe_new(protocol_label: [u8]) -> ZkeStrobe128 {
+    let st: [u8; 200] = [0u8; 200]
+    st[0] = 1u8
+    st[1] = (ZKE_STROBE_R + 2).to_u8()
+    st[2] = 1u8
+    st[3] = 0u8
+    st[4] = 1u8
+    st[5] = 96u8
+    for i in 0..12 { st[6 + i] = ZKE_STROBE_VERSION[i] }
+    zke_keccak_f1600_bytes(mut st)
+    let s = ZkeStrobe128 { state: st, pos: 0, pos_begin: 0, cur_flags: 0u8 }
+    zke_strobe_meta_ad(mut s, protocol_label, false)
+    s
+}
+
+/// Merlin v1.0 transcript matching `merlin 3.0.0` and `solana-zk-sdk`'s `TranscriptProtocol`.
+struct ZkeTranscript {
+    strobe: ZkeStrobe128
+}
+
+fn zke_merlin_new(label: [u8]) -> ZkeTranscript {
+    let t = ZkeTranscript { strobe: zke_strobe_new(ZKE_MERLIN_PROTOCOL_LABEL) }
+    zke_merlin_append_message(mut t, b"dom-sep", label)
+    t
+}
+
+fn zke_merlin_new_zk_elgamal(label: [u8]) -> ZkeTranscript {
+    let t = zke_merlin_new(ZKE_TRANSCRIPT_DOMAIN)
+    zke_merlin_append_message(mut t, b"dom-sep", label)
+    t
+}
+
+fn zke_merlin_append_message(mut t: ZkeTranscript, label: [u8], msg: [u8]) {
+    let len_le: [u8; 4] = [0u8; 4]
+    let n = msg.len().to_u32()
+    len_le[0] = (n & 0xffu32).to_u8()
+    len_le[1] = ((n >> 8) & 0xffu32).to_u8()
+    len_le[2] = ((n >> 16) & 0xffu32).to_u8()
+    len_le[3] = ((n >> 24) & 0xffu32).to_u8()
+    zke_strobe_meta_ad(mut t.strobe, label, false)
+    zke_strobe_meta_ad(mut t.strobe, len_le, true)
+    zke_strobe_ad(mut t.strobe, msg, false)
+}
+
+fn zke_merlin_append_u64(mut t: ZkeTranscript, label: [u8], x: u64) {
+    let buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut buf, 0, x)
+    zke_merlin_append_message(mut t, label, buf)
+}
+
+fn zke_merlin_challenge_bytes(mut t: ZkeTranscript, label: [u8], mut dest: [u8]) {
+    let len_le: [u8; 4] = [0u8; 4]
+    let n = dest.len().to_u32()
+    len_le[0] = (n & 0xffu32).to_u8()
+    len_le[1] = ((n >> 8) & 0xffu32).to_u8()
+    len_le[2] = ((n >> 16) & 0xffu32).to_u8()
+    len_le[3] = ((n >> 24) & 0xffu32).to_u8()
+    zke_strobe_meta_ad(mut t.strobe, label, false)
+    zke_strobe_meta_ad(mut t.strobe, len_le, true)
+    zke_strobe_prf(mut t.strobe, mut dest, false)
+}
+
+priv fn zke_bytes32_is_zero(b: [u8]) -> bool {
+    if b.len() != 32 { return false }
+    (std.bytes.load_u64_le(b, 0)
+        | std.bytes.load_u64_le(b, 8)
+        | std.bytes.load_u64_le(b, 16)
+        | std.bytes.load_u64_le(b, 24)) == 0
+}
+
+/// Validates that compressed point bytes are not all-zero (`CompressedRistretto::is_identity`), then appends.
+priv fn zke_merlin_validate_and_append_point(mut t: ZkeTranscript, label: [u8], pt: [u8]) -> bool {
+    if zke_bytes32_is_zero(pt) { return false }
+    zke_merlin_append_message(mut t, label, pt)
+    true
+}
+
+priv fn zke_merlin_append_scalar(mut t: ZkeTranscript, label: [u8], s: [u64; 4]) {
+    zke_merlin_append_message(mut t, label, zke_sc_to_bytes(s))
+}
+
+priv fn zke_merlin_challenge_scalar(mut t: ZkeTranscript, label: [u8]) -> [u64; 4] {
+    let buf: [u8; 64] = [0u8; 64]
+    zke_merlin_challenge_bytes(mut t, label, mut buf)
+    zke_sc_from_bytes_wide(buf)
+}
+
+// ============================================================================
+// Section 3: Curve25519 Prime Field GF(2^255 - 19) & Ristretto255 Arithmetic
+// ============================================================================
+
+priv const ZKE_FE_ZERO: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+priv const ZKE_FE_ONE: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+priv const ZKE_FE_MINUS_ONE: [u64; 4] = [0xffffffffffffffecu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffffffffffffu64]
+
+/// Curve25519 & Ristretto255 constants (verified against `curve25519-dalek 4.1.3`).
+priv const ZKE_FE_D: [u64; 4] = [0x75eb4dca135978a3u64, 0x00700a4d4141d8abu64, 0x8cc740797779e898u64, 0x52036cee2b6ffe73u64]
+priv const ZKE_FE_2D: [u64; 4] = [0xebd69b9426b2f159u64, 0x00e0149a8283b156u64, 0x198e80f2eef3d130u64, 0x2406d9dc56dffce7u64]
+priv const ZKE_FE_I: [u64; 4] = [0xc4ee1b274a0ea0b0u64, 0x2f431806ad2fe478u64, 0x2b4d00993dfbd7a7u64, 0x2b8324804fc1df0bu64]
+priv const ZKE_FE_INVSQRT_A_MINUS_D: [u64; 4] = [0x99c8fdaa805d40eau64, 0x9d2f16175a4172beu64, 0x16c27b91fe01d840u64, 0x786c8905cfaffca2u64]
+priv const ZKE_FE_ONE_MINUS_D_SQ: [u64; 4] = [0xe27c09c1945fc176u64, 0x2c81a138cd5e350fu64, 0x9994abddbe70dfe4u64, 0x029072a8b2b3e0d7u64]
+priv const ZKE_FE_D_MINUS_ONE_SQ: [u64; 4] = [0x31ad5aaa44ed4d20u64, 0xd29e4a2cb01e1999u64, 0x4cdcd32f529b4eebu64, 0x5968b37af66c2241u64]
+priv const ZKE_FE_SQRT_AD_MINUS_ONE: [u64; 4] = [0x7e97f6a0497b2e1bu64, 0xaf9d8e0c1b7854bdu64, 0x0f3cfcc931f5d1fdu64, 0x376931bf2b8348acu64]
+
+/// Compressed Ristretto basepoint `G`.
+priv const ZKE_RISTRETTO_G_COMPRESSED: [u8; 32] = [
+    0xe2u8, 0xf2u8, 0xaeu8, 0x0au8, 0x6au8, 0xbcu8, 0x4eu8, 0x71u8,
+    0xa8u8, 0x84u8, 0xa9u8, 0x61u8, 0xc5u8, 0x00u8, 0x51u8, 0x5fu8,
+    0x58u8, 0xe3u8, 0x0bu8, 0x6au8, 0xa5u8, 0x82u8, 0xddu8, 0x8du8,
+    0xb6u8, 0xa6u8, 0x59u8, 0x45u8, 0xe0u8, 0x8du8, 0x2du8, 0x76u8,
+]
+
+@inline(always) @overflow(wrap)
+priv fn zke_adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let (s, c) = std.u64.carrying_add(a, b, carry != 0)
+    (s, if c { 1u64 } else { 0u64 })
+}
+
+@inline(always) @overflow(wrap)
+priv fn zke_sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+    let (d, w) = std.u64.borrowing_sub(a, b, borrow != 0)
+    (d, if w { 1u64 } else { 0u64 })
+}
+
+@inline(always) @overflow(wrap)
+priv fn zke_mac(acc: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let p = a.mul_wide(b)
+    let (lo1, c1) = std.u64.carrying_add(p.lo, acc, false)
+    let (lo2, c2) = std.u64.carrying_add(lo1, carry, false)
+    let hi = p.hi + (if c1 { 1u64 } else { 0u64 }) + (if c2 { 1u64 } else { 0u64 })
+    (lo2, hi)
+}
+
+@inline(always) @overflow(wrap)
+priv fn zke_fe_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (x0, c) = zke_adc(a[0], b[0], 0)
+    let (x1, c) = zke_adc(a[1], b[1], c)
+    let (x2, c) = zke_adc(a[2], b[2], c)
+    let (x3, c) = zke_adc(a[3], b[3], c)
+    let (x0, c) = zke_adc(x0, 38 * c, 0)
+    let (x1, c) = zke_adc(x1, 0, c)
+    let (x2, c) = zke_adc(x2, 0, c)
+    let (x3, c) = zke_adc(x3, 0, c)
+    [x0 + 38 * c, x1, x2, x3]
+}
+
+@inline(always) @overflow(wrap)
+priv fn zke_fe_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (x0, c) = zke_sbb(a[0], b[0], 0)
+    let (x1, c) = zke_sbb(a[1], b[1], c)
+    let (x2, c) = zke_sbb(a[2], b[2], c)
+    let (x3, c) = zke_sbb(a[3], b[3], c)
+    let (x0, c) = zke_sbb(x0, 38 * c, 0)
+    let (x1, c) = zke_sbb(x1, 0, c)
+    let (x2, c) = zke_sbb(x2, 0, c)
+    let (x3, c) = zke_sbb(x3, 0, c)
+    [x0 - 38 * c, x1, x2, x3]
+}
+
+@inline(always)
+priv fn zke_fe_neg(x: [u64; 4]) -> [u64; 4] { zke_fe_sub(ZKE_FE_ZERO, x) }
+
+@inline(always) @overflow(wrap)
+priv fn zke_fe_row(s0: u64, s1: u64, s2: u64, s3: u64, a: u64, b: [u64; 4]) -> (u64, u64, u64, u64, u64) {
+    let p0 = a.mul_wide(b[0])
+    let p1 = a.mul_wide(b[1])
+    let p2 = a.mul_wide(b[2])
+    let p3 = a.mul_wide(b[3])
+    let (x0, c) = zke_adc(s0, p0.lo, 0)
+    let (x1, c) = zke_adc(s1, p1.lo, c)
+    let (x2, c) = zke_adc(s2, p2.lo, c)
+    let (x3, c) = zke_adc(s3, p3.lo, c)
+    let x4 = p3.hi + c
+    let (x1, c) = zke_adc(x1, p0.hi, 0)
+    let (x2, c) = zke_adc(x2, p1.hi, c)
+    let (x3, c) = zke_adc(x3, p2.hi, c)
+    (x0, x1, x2, x3, x4 + c)
+}
+
+@inline(always) @overflow(wrap)
+priv fn zke_fe_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (x0, x1, x2, x3, x4) = zke_fe_row(0, 0, 0, 0, a[0], b)
+    let (x1, x2, x3, x4, x5) = zke_fe_row(x1, x2, x3, x4, a[1], b)
+    let (x2, x3, x4, x5, x6) = zke_fe_row(x2, x3, x4, x5, a[2], b)
+    let (x3, x4, x5, x6, x7) = zke_fe_row(x3, x4, x5, x6, a[3], b)
+    let (x0, x1, x2, x3, over) = zke_fe_row(x0, x1, x2, x3, 38, [x4, x5, x6, x7])
+    let (x0, c) = zke_adc(x0, 38 * over, 0)
+    let (x1, c) = zke_adc(x1, 0, c)
+    let (x2, c) = zke_adc(x2, 0, c)
+    let (x3, c) = zke_adc(x3, 0, c)
+    [x0 + 38 * c, x1, x2, x3]
+}
+
+priv fn zke_fe_sq_n(x: [u64; 4], n: u64) -> [u64; 4] {
+    let y = x
+    for _ in 0..n { y = zke_fe_mul(y, y) }
+    y
+}
+
+priv fn zke_fe_pow_p58(x: [u64; 4]) -> [u64; 4] {
+    let x2 = zke_fe_sq_n(x, 1)
+    let x9 = zke_fe_mul(zke_fe_sq_n(x2, 2), x)
+    let x11 = zke_fe_mul(x9, x2)
+    let to5 = zke_fe_mul(zke_fe_sq_n(x11, 1), x9)
+    let to10 = zke_fe_mul(zke_fe_sq_n(to5, 5), to5)
+    let to20 = zke_fe_mul(zke_fe_sq_n(to10, 10), to10)
+    let to40 = zke_fe_mul(zke_fe_sq_n(to20, 20), to20)
+    let to50 = zke_fe_mul(zke_fe_sq_n(to40, 10), to10)
+    let to100 = zke_fe_mul(zke_fe_sq_n(to50, 50), to50)
+    let to200 = zke_fe_mul(zke_fe_sq_n(to100, 100), to100)
+    let most = zke_fe_mul(zke_fe_sq_n(to200, 50), to50)
+    zke_fe_mul(zke_fe_sq_n(most, 2), x)
+}
+
+@overflow(wrap)
+priv fn zke_fe_reduce(x: [u64; 4]) -> [u64; 4] {
+    let y = x
+    for _ in 0..2 {
+        let (a0, c) = zke_sbb(y[0], 0xffffffffffffffedu64, 0)
+        let (a1, c) = zke_sbb(y[1], 0xffffffffffffffffu64, c)
+        let (a2, c) = zke_sbb(y[2], 0xffffffffffffffffu64, c)
+        let (a3, c) = zke_sbb(y[3], 0x7fffffffffffffffu64, c)
+        if c == 0 { y = [a0, a1, a2, a3] }
+    }
+    y
+}
+
+priv fn zke_fe_eq(a: [u64; 4], b: [u64; 4]) -> bool {
+    let ra = zke_fe_reduce(a)
+    let rb = zke_fe_reduce(b)
+    ra[0] == rb[0] && ra[1] == rb[1] && ra[2] == rb[2] && ra[3] == rb[3]
+}
+
+priv fn zke_fe_is_zero(a: [u64; 4]) -> bool {
+    let r = zke_fe_reduce(a)
+    (r[0] | r[1] | r[2] | r[3]) == 0
+}
+
+priv fn zke_fe_is_neg(x: [u64; 4]) -> bool { (zke_fe_reduce(x)[0] & 1) == 1 }
+
+priv fn zke_fe_from_bytes(b: [u8]) -> [u64; 4] {
+    [
+        std.bytes.load_u64_le(b, 0),
+        std.bytes.load_u64_le(b, 8),
+        std.bytes.load_u64_le(b, 16),
+        std.bytes.load_u64_le(b, 24) & 0x7fffffffffffffffu64,
+    ]
+}
+
+priv fn zke_fe_to_bytes(x: [u64; 4]) -> [u8; 32] {
+    let y = zke_fe_reduce(x)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..4 { std.bytes.store_u64_le_slice(mut out, i * 8, y[i]) }
+    out
+}
+
+/// `FieldElement::sqrt_ratio_i(u, v)` matching `curve25519-dalek 4.1.3`.
+priv fn zke_fe_sqrt_ratio_i(u: [u64; 4], v: [u64; 4]) -> (bool, [u64; 4]) {
+    let v3 = zke_fe_mul(zke_fe_mul(v, v), v)
+    let v7 = zke_fe_mul(zke_fe_mul(v3, v3), v)
+    let r = zke_fe_mul(zke_fe_mul(u, v3), zke_fe_pow_p58(zke_fe_mul(u, v7)))
+    let check = zke_fe_mul(v, zke_fe_mul(r, r))
+    let neg_u = zke_fe_neg(u)
+    let good = zke_fe_eq(check, u)
+    let flipped = zke_fe_eq(check, neg_u)
+    let flipped_i = zke_fe_eq(check, zke_fe_mul(neg_u, ZKE_FE_I))
+    if flipped || flipped_i { r = zke_fe_mul(r, ZKE_FE_I) }
+    if zke_fe_is_neg(r) { r = zke_fe_neg(r) }
+    (good || flipped, r)
+}
+
+/// Extended twisted Edwards point representing a Ristretto255 coset.
+@derive(Copy)
+struct ZkePoint {
+    x: [u64; 4]
+    y: [u64; 4]
+    z: [u64; 4]
+    t: [u64; 4]
+}
+
+priv const ZKE_PT_IDENTITY: ZkePoint = ZkePoint {
+    x: ZKE_FE_ZERO,
+    y: ZKE_FE_ONE,
+    z: ZKE_FE_ONE,
+    t: ZKE_FE_ZERO,
+}
+
+/// Ristretto identity check (`RistrettoPoint::is_identity` -> `ct_eq(&identity)` -> `X == 0 || Y == 0`).
+fn zke_pt_is_identity(p: ZkePoint) -> bool {
+    zke_fe_is_zero(p.x) || zke_fe_is_zero(p.y)
+}
+
+/// Ristretto coset equality (`X1*Y2 == Y1*X2 || X1*X2 == Y1*Y2`).
+fn zke_pt_eq(p: ZkePoint, q: ZkePoint) -> bool {
+    let x1y2 = zke_fe_mul(p.x, q.y)
+    let y1x2 = zke_fe_mul(p.y, q.x)
+    let x1x2 = zke_fe_mul(p.x, q.x)
+    let y1y2 = zke_fe_mul(p.y, q.y)
+    zke_fe_eq(x1y2, y1x2) || zke_fe_eq(x1x2, y1y2)
+}
+
+priv fn zke_pt_add(p: ZkePoint, q: ZkePoint) -> ZkePoint {
+    let a = zke_fe_mul(zke_fe_sub(p.y, p.x), zke_fe_sub(q.y, q.x))
+    let b = zke_fe_mul(zke_fe_add(p.y, p.x), zke_fe_add(q.y, q.x))
+    let c = zke_fe_mul(zke_fe_mul(p.t, ZKE_FE_2D), q.t)
+    let zz = zke_fe_mul(p.z, q.z)
+    let d = zke_fe_add(zz, zz)
+    let e = zke_fe_sub(b, a)
+    let f = zke_fe_sub(d, c)
+    let g = zke_fe_add(d, c)
+    let h = zke_fe_add(b, a)
+    ZkePoint {
+        x: zke_fe_mul(e, f),
+        y: zke_fe_mul(g, h),
+        z: zke_fe_mul(f, g),
+        t: zke_fe_mul(e, h),
+    }
+}
+
+priv fn zke_pt_double(p: ZkePoint) -> ZkePoint {
+    let a = zke_fe_mul(p.x, p.x)
+    let b = zke_fe_mul(p.y, p.y)
+    let zz = zke_fe_mul(p.z, p.z)
+    let sum = zke_fe_add(p.x, p.y)
+    let e = zke_fe_sub(zke_fe_sub(zke_fe_mul(sum, sum), a), b)
+    let g = zke_fe_sub(b, a)
+    let f = zke_fe_sub(g, zke_fe_add(zz, zz))
+    let h = zke_fe_neg(zke_fe_add(a, b))
+    ZkePoint {
+        x: zke_fe_mul(e, f),
+        y: zke_fe_mul(g, h),
+        z: zke_fe_mul(f, g),
+        t: zke_fe_mul(e, h),
+    }
+}
+
+priv fn zke_pt_neg(p: ZkePoint) -> ZkePoint {
+    ZkePoint { x: zke_fe_neg(p.x), y: p.y, z: p.z, t: zke_fe_neg(p.t) }
+}
+
+/// Canonical Ristretto255 decompression (RFC 9496 / `curve25519-dalek 4.1.3`).
+fn zke_ristretto_decompress(b: [u8]) -> Option<ZkePoint> {
+    if b.len() != 32 { return .None }
+    if (b[31] >> 7) == 1 { return .None }
+    let s = zke_fe_from_bytes(b)
+    let sr = zke_fe_reduce(s)
+    if sr[0] != s[0] || sr[1] != s[1] || sr[2] != s[2] || sr[3] != s[3] { return .None }
+    if (sr[0] & 1) == 1 { return .None }
+    let ss = zke_fe_mul(s, s)
+    let u1 = zke_fe_sub(ZKE_FE_ONE, ss)
+    let u2 = zke_fe_add(ZKE_FE_ONE, ss)
+    let u2u2 = zke_fe_mul(u2, u2)
+    let v = zke_fe_sub(zke_fe_neg(zke_fe_mul(ZKE_FE_D, zke_fe_mul(u1, u1))), u2u2)
+    let (good, root) = zke_fe_sqrt_ratio_i(ZKE_FE_ONE, zke_fe_mul(v, u2u2))
+    let dx = zke_fe_mul(root, u2)
+    let dy = zke_fe_mul(zke_fe_mul(root, dx), v)
+    let x = zke_fe_mul(zke_fe_add(s, s), dx)
+    if zke_fe_is_neg(x) { x = zke_fe_neg(x) }
+    let y = zke_fe_mul(u1, dy)
+    let t = zke_fe_mul(x, y)
+    if !good || zke_fe_is_neg(t) || zke_fe_is_zero(y) { return .None }
+    .Some(ZkePoint { x, y, z: ZKE_FE_ONE, t })
+}
+
+/// Canonical Ristretto255 compression (RFC 9496 / `curve25519-dalek 4.1.3`).
+fn zke_ristretto_compress(p: ZkePoint) -> [u8; 32] {
+    let u1 = zke_fe_mul(zke_fe_add(p.z, p.y), zke_fe_sub(p.z, p.y))
+    let u2 = zke_fe_mul(p.x, p.y)
+    let (_, root) = zke_fe_sqrt_ratio_i(ZKE_FE_ONE, zke_fe_mul(u1, zke_fe_mul(u2, u2)))
+    let d1 = zke_fe_mul(root, u1)
+    let d2 = zke_fe_mul(root, u2)
+    let over = zke_fe_mul(zke_fe_mul(d1, d2), p.t)
+    let x = p.x
+    let y = p.y
+    let d = d2
+    if zke_fe_is_neg(zke_fe_mul(p.t, over)) {
+        x = zke_fe_mul(p.y, ZKE_FE_I)
+        y = zke_fe_mul(p.x, ZKE_FE_I)
+        d = zke_fe_mul(d1, ZKE_FE_INVSQRT_A_MINUS_D)
+    }
+    if zke_fe_is_neg(zke_fe_mul(x, over)) { y = zke_fe_neg(y) }
+    let s = zke_fe_mul(d, zke_fe_sub(p.z, y))
+    if zke_fe_is_neg(s) { s = zke_fe_neg(s) }
+    zke_fe_to_bytes(s)
+}
+
+/// Ristretto-flavored Elligator 2 map (`RistrettoPoint::elligator_ristretto_flavor`).
+priv fn zke_elligator_ristretto(r0: [u64; 4]) -> ZkePoint {
+    let c = ZKE_FE_MINUS_ONE
+    let r = zke_fe_mul(ZKE_FE_I, zke_fe_mul(r0, r0))
+    let n_s = zke_fe_mul(zke_fe_add(r, ZKE_FE_ONE), ZKE_FE_ONE_MINUS_D_SQ)
+    let d_den = zke_fe_mul(zke_fe_sub(c, zke_fe_mul(ZKE_FE_D, r)), zke_fe_add(r, ZKE_FE_D))
+    let (ns_d_is_sq, s_init) = zke_fe_sqrt_ratio_i(n_s, d_den)
+    let s_prime = zke_fe_mul(s_init, r0)
+    if !zke_fe_is_neg(s_prime) { s_prime = zke_fe_neg(s_prime) }
+    let s = if ns_d_is_sq { s_init } else { s_prime }
+    let c_fin = if ns_d_is_sq { c } else { r }
+    let n_t = zke_fe_sub(zke_fe_mul(zke_fe_mul(c_fin, zke_fe_sub(r, ZKE_FE_ONE)), ZKE_FE_D_MINUS_ONE_SQ), d_den)
+    let s_sq = zke_fe_mul(s, s)
+    let cx = zke_fe_mul(zke_fe_add(s, s), d_den)
+    let cz = zke_fe_mul(n_t, ZKE_FE_SQRT_AD_MINUS_ONE)
+    let cy = zke_fe_sub(ZKE_FE_ONE, s_sq)
+    let ct = zke_fe_add(ZKE_FE_ONE, s_sq)
+    ZkePoint {
+        x: zke_fe_mul(cx, ct),
+        y: zke_fe_mul(cy, cz),
+        z: zke_fe_mul(cz, ct),
+        t: zke_fe_mul(cx, cy),
+    }
+}
+
+/// Uniform 64-byte hash-to-group map (`RistrettoPoint::from_uniform_bytes`).
+fn zke_ristretto_from_uniform_bytes(bytes: [u8; 64]) -> ZkePoint {
+    let r1 = zke_fe_from_bytes(bytes[0..32])
+    let r2 = zke_fe_from_bytes(bytes[32..64])
+    zke_pt_add(zke_elligator_ristretto(r1), zke_elligator_ristretto(r2))
+}
+
+/// Pedersen basepoint `G` (`RISTRETTO_BASEPOINT_POINT`).
+fn zke_pedersen_g() -> ZkePoint {
+    zke_ristretto_decompress(ZKE_RISTRETTO_G_COMPRESSED) ?? ZKE_PT_IDENTITY
+}
+
+/// Pedersen basepoint `H = RistrettoPoint::hash_from_bytes::<Sha3_512>(RISTRETTO_BASEPOINT_COMPRESSED)`.
+fn zke_pedersen_h() -> ZkePoint {
+    zke_ristretto_from_uniform_bytes(zke_sha3_512(ZKE_RISTRETTO_G_COMPRESSED))
+}
+
+// ============================================================================
+// Section 4: Curve25519 Scalar Field Arithmetic (mod L)
+// ============================================================================
+
+priv const ZKE_SC_ZERO: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+priv const ZKE_SC_ONE: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+
+/// Group order `L = 2^252 + 27742317777372353535851937790883648493` and multiples/Montgomery constants.
+priv const ZKE_SC_L: [u64; 4] = [0x5812631a5cf5d3edu64, 0x14def9dea2f79cd6u64, 0u64, 0x1000000000000000u64]
+priv const ZKE_SC_L2: [u64; 4] = [0xb024c634b9eba7dau64, 0x29bdf3bd45ef39acu64, 0u64, 0x2000000000000000u64]
+priv const ZKE_SC_L4: [u64; 4] = [0x60498c6973d74fb4u64, 0x537be77a8bde7359u64, 0u64, 0x4000000000000000u64]
+priv const ZKE_SC_L8: [u64; 4] = [0xc09318d2e7ae9f68u64, 0xa6f7cef517bce6b2u64, 0u64, 0x8000000000000000u64]
+priv const ZKE_SC_L_MINUS_2: [u64; 4] = [0x5812631a5cf5d3ebu64, 0x14def9dea2f79cd6u64, 0u64, 0x1000000000000000u64]
+priv const ZKE_SC_INV: u64 = 0xd2b51da312547e1bu64
+priv const ZKE_SC_R: [u64; 4] = [0xd6ec31748d98951du64, 0xc6ef5bf4737dcf70u64, 0xfffffffffffffffeu64, 0x0fffffffffffffffu64]
+priv const ZKE_SC_R2: [u64; 4] = [0xa40611e3449c0f01u64, 0xd00e1ba768859347u64, 0xceec73d217f5be65u64, 0x0399411b7c309a3du64]
+
+@inline(always)
+priv fn zke_u256_ge(a: [u64; 4], b: [u64; 4]) -> bool {
+    if a[3] != b[3] { return a[3] > b[3] }
+    if a[2] != b[2] { return a[2] > b[2] }
+    if a[1] != b[1] { return a[1] > b[1] }
+    a[0] >= b[0]
+}
+
+@inline(always) @overflow(wrap)
+priv fn zke_u256_add(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let (s0, c) = zke_adc(a[0], b[0], 0)
+    let (s1, c) = zke_adc(a[1], b[1], c)
+    let (s2, c) = zke_adc(a[2], b[2], c)
+    let (s3, c) = zke_adc(a[3], b[3], c)
+    ([s0, s1, s2, s3], c)
+}
+
+@inline(always) @overflow(wrap)
+priv fn zke_u256_sub(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let (d0, w) = zke_sbb(a[0], b[0], 0)
+    let (d1, w) = zke_sbb(a[1], b[1], w)
+    let (d2, w) = zke_sbb(a[2], b[2], w)
+    let (d3, w) = zke_sbb(a[3], b[3], w)
+    ([d0, d1, d2, d3], w)
+}
+
+@inline(always)
+priv fn zke_sc_is_zero(a: [u64; 4]) -> bool { (a[0] | a[1] | a[2] | a[3]) == 0 }
+
+@inline(always)
+priv fn zke_sc_from_u64(v: u64) -> [u64; 4] { [v, 0u64, 0u64, 0u64] }
+
+/// Parses a strictly canonical scalar (`< L`).
+fn zke_sc_from_canonical_bytes(b: [u8]) -> Option<[u64; 4]> {
+    if b.len() != 32 { return .None }
+    let s = [
+        std.bytes.load_u64_le(b, 0),
+        std.bytes.load_u64_le(b, 8),
+        std.bytes.load_u64_le(b, 16),
+        std.bytes.load_u64_le(b, 24),
+    ]
+    if zke_u256_ge(s, ZKE_SC_L) { return .None }
+    .Some(s)
+}
+
+priv fn zke_sc_to_bytes(s: [u64; 4]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..4 { std.bytes.store_u64_le_slice(mut out, i * 8, s[i]) }
+    out
+}
+
+@inline(always)
+priv fn zke_sc_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (s, c) = zke_u256_add(a, b)
+    if c != 0 || zke_u256_ge(s, ZKE_SC_L) { zke_u256_sub(s, ZKE_SC_L).0 } else { s }
+}
+
+@inline(always)
+priv fn zke_sc_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (d, w) = zke_u256_sub(a, b)
+    if w != 0 { zke_u256_add(d, ZKE_SC_L).0 } else { d }
+}
+
+@inline(always)
+priv fn zke_sc_neg(a: [u64; 4]) -> [u64; 4] {
+    if zke_sc_is_zero(a) { ZKE_SC_ZERO } else { zke_u256_sub(ZKE_SC_L, a).0 }
+}
+
+/// CIOS Montgomery multiplication modulo `L`: returns `a * b * 2^{-256} mod L`.
+@overflow(wrap)
+priv fn zke_sc_mont_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let t0: u64 = 0
+    let t1: u64 = 0
+    let t2: u64 = 0
+    let t3: u64 = 0
+    let t4: u64 = 0
+    for i in 0..4 {
+        let ai = a[i]
+        let (n0, c) = zke_mac(t0, ai, b[0], 0)
+        let (n1, c) = zke_mac(t1, ai, b[1], c)
+        let (n2, c) = zke_mac(t2, ai, b[2], c)
+        let (n3, c) = zke_mac(t3, ai, b[3], c)
+        let (n4, t5) = zke_adc(t4, c, 0)
+
+        let u = n0 * ZKE_SC_INV
+        let (_, k) = zke_mac(n0, u, ZKE_SC_L[0], 0)
+        let (r0, k) = zke_mac(n1, u, ZKE_SC_L[1], k)
+        let (r1, k) = zke_mac(n2, u, ZKE_SC_L[2], k)
+        let (r2, k) = zke_mac(n3, u, ZKE_SC_L[3], k)
+        let (r3, c2) = zke_adc(n4, k, 0)
+        t0 = r0
+        t1 = r1
+        t2 = r2
+        t3 = r3
+        t4 = t5 + c2
+    }
+    let res = [t0, t1, t2, t3]
+    if t4 != 0 || zke_u256_ge(res, ZKE_SC_L) { zke_u256_sub(res, ZKE_SC_L).0 } else { res }
+}
+
+@inline(always)
+priv fn zke_sc_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    zke_sc_mont_mul(zke_sc_mont_mul(a, b), ZKE_SC_R2)
+}
+
+/// Reduces an arbitrary 256-bit unsigned integer strictly mod `L` (since `2^256 < 16 * L`).
+priv fn zke_sc_reduce_u256(x: [u64; 4]) -> [u64; 4] {
+    let v = x
+    if zke_u256_ge(v, ZKE_SC_L8) { v = zke_u256_sub(v, ZKE_SC_L8).0 }
+    if zke_u256_ge(v, ZKE_SC_L4) { v = zke_u256_sub(v, ZKE_SC_L4).0 }
+    if zke_u256_ge(v, ZKE_SC_L2) { v = zke_u256_sub(v, ZKE_SC_L2).0 }
+    if zke_u256_ge(v, ZKE_SC_L) { v = zke_u256_sub(v, ZKE_SC_L).0 }
+    v
+}
+
+/// `Scalar::from_bytes_mod_order_wide` (512-bit little-endian integer mod `L`).
+fn zke_sc_from_bytes_wide(b: [u8; 64]) -> [u64; 4] {
+    let lo = zke_sc_reduce_u256([
+        std.bytes.load_u64_le(b, 0),
+        std.bytes.load_u64_le(b, 8),
+        std.bytes.load_u64_le(b, 16),
+        std.bytes.load_u64_le(b, 24),
+    ])
+    let hi = zke_sc_reduce_u256([
+        std.bytes.load_u64_le(b, 32),
+        std.bytes.load_u64_le(b, 40),
+        std.bytes.load_u64_le(b, 48),
+        std.bytes.load_u64_le(b, 56),
+    ])
+    zke_sc_add(lo, zke_sc_mul(hi, ZKE_SC_R))
+}
+
+/// Multiplicative inverse mod `L` (`a^(L-2) mod L`; returns `0` for `0` matching `curve25519-dalek`).
+priv fn zke_sc_inv(a: [u64; 4]) -> [u64; 4] {
+    if zke_sc_is_zero(a) { return ZKE_SC_ZERO }
+    let base_m = zke_sc_mont_mul(a, ZKE_SC_R2)
+    let res_m = ZKE_SC_R
+    let started = false
+    let limb: u64 = 4
+    while limb > 0 {
+        limb -= 1
+        let w = ZKE_SC_L_MINUS_2[limb]
+        let bit: u64 = 64
+        while bit > 0 {
+            bit -= 1
+            let set = ((w >> bit) & 1) == 1
+            if started {
+                res_m = zke_sc_mont_mul(res_m, res_m)
+                if set { res_m = zke_sc_mont_mul(res_m, base_m) }
+            } else if set {
+                res_m = base_m
+                started = true
+            }
+        }
+    }
+    zke_sc_mont_mul(res_m, ZKE_SC_ONE)
+}
+
+/// Montgomery batch inversion (`Scalar::batch_invert`); mutates `xs` to `xs[i]^{-1}` and returns `prod(xs[i]^{-1})`.
+priv fn zke_sc_batch_invert(mut xs: Vec<[u64; 4]>) -> [u64; 4] {
+    let n = xs.len()
+    if n == 0 { return ZKE_SC_ONE }
+    let scratch: Vec<[u64; 4]> = Vec.with_capacity<[u64; 4]>(n)
+    let acc = ZKE_SC_ONE
+    for i in 0..n {
+        scratch.push(acc)
+        acc = zke_sc_mul(acc, xs[i])
+    }
+    acc = zke_sc_inv(acc)
+    let ret = acc
+    let i = n
+    while i > 0 {
+        i -= 1
+        let tmp = zke_sc_mul(acc, xs[i])
+        xs[i] = zke_sc_mul(acc, scratch[i])
+        acc = tmp
+    }
+    ret
+}
+
+/// `sum_of_powers(x, n) = 1 + x + x^2 + ... + x^(n-1) mod L`.
+priv fn zke_sc_sum_of_powers(x: [u64; 4], n: u64) -> [u64; 4] {
+    if n == 0 { return ZKE_SC_ZERO }
+    if n == 1 { return ZKE_SC_ONE }
+    if (n & (n - 1)) == 0 {
+        let m = n
+        let result = zke_sc_add(ZKE_SC_ONE, x)
+        let factor = x
+        while m > 2 {
+            factor = zke_sc_mul(factor, factor)
+            result = zke_sc_add(result, zke_sc_mul(factor, result))
+            m = m / 2
+        }
+        return result
+    }
+    let result = ZKE_SC_ZERO
+    let cur = ZKE_SC_ONE
+    for _ in 0..n {
+        result = zke_sc_add(result, cur)
+        cur = zke_sc_mul(cur, x)
+    }
+    result
+}
+
+// ============================================================================
+// Section 5: Ristretto255 Scalar Mul & Multiscalar Multiplication (Straus + Pippenger)
+// ============================================================================
+
+priv fn zke_pt_mul(s: [u64; 4], p: ZkePoint) -> ZkePoint {
+    let table: [ZkePoint; 16] = [ZKE_PT_IDENTITY; 16]
+    table[1] = p
+    for k in 2..16 {
+        table[k] = zke_pt_add(table[k - 1], p)
+    }
+    let acc = ZKE_PT_IDENTITY
+    let started = false
+    let win: u64 = 64
+    while win > 0 {
+        win -= 1
+        if started {
+            for _ in 0..4 { acc = zke_pt_double(acc) }
+        }
+        let limb = win / 16
+        let shift = (win % 16) * 4
+        let d = (s[limb] >> shift) & 15
+        if d != 0 {
+            acc = if started { zke_pt_add(acc, table[d]) } else { table[d] }
+            started = true
+        }
+    }
+    acc
+}
+
+/// 4-bit signed Straus MSM for small point counts (`<= 32`, used by all 9 Sigma proofs).
+priv fn zke_pt_msm_straus(scalars: [[u64; 4]], points: [ZkePoint]) -> ZkePoint {
+    let n = points.len()
+    if n == 0 { return ZKE_PT_IDENTITY }
+    let digits: Vec<[i8; 64]> = Vec.with_capacity<[i8; 64]>(n)
+    for i in 0..n {
+        let sb = zke_sc_to_bytes(scalars[i])
+        let out: [i8; 64] = [0i8; 64]
+        let carry: i8 = 0
+        for k in 0..64 {
+            let d = ((sb[k / 2] >> (4 * (k & 1)).to_u8()) & 15).to_i8() + carry
+            carry = if d > 7 { 1 } else { 0 }
+            out[k] = d - 16 * carry
+        }
+        digits.push(out)
+    }
+    let table: Vec<ZkePoint> = Vec.with_capacity<ZkePoint>(8 * n)
+    for i in 0..n {
+        let p = points[i]
+        let q = p
+        for k in 0..8 {
+            table.push(q)
+            if k < 7 { q = zke_pt_add(q, p) }
+        }
+    }
+    let sum = ZKE_PT_IDENTITY
+    let k: u64 = 64
+    while k > 0 {
+        k -= 1
+        for _ in 0..4 { sum = zke_pt_double(sum) }
+        for i in 0..n {
+            let d = digits[i][k].to_i64()
+            if d > 0 { sum = zke_pt_add(sum, table[8 * i + d.to_u64() - 1]) }
+            if d < 0 { sum = zke_pt_add(sum, zke_pt_neg(table[8 * i + (0 - d).to_u64() - 1])) }
+        }
+    }
+    sum
+}
+
+/// Unsigned 6-bit Pippenger bucket MSM for large point counts (`> 32`, used by Bulletproofs U64/U128/U256).
+priv fn zke_pt_msm_pippenger(scalars: [[u64; 4]], points: [ZkePoint]) -> ZkePoint {
+    let n = points.len()
+    if n == 0 { return ZKE_PT_IDENTITY }
+    let total = ZKE_PT_IDENTITY
+    let has_total = false
+    let win: u64 = 43
+    while win > 0 {
+        win -= 1
+        if has_total {
+            for _ in 0..6 { total = zke_pt_double(total) }
+        }
+        let buckets: [ZkePoint; 63] = [ZKE_PT_IDENTITY; 63]
+        let used: [bool; 63] = [false; 63]
+        let bit_pos = win * 6
+        let limb = bit_pos / 64
+        let off = bit_pos % 64
+        for i in 0..n {
+            let s = scalars[i]
+            let d = (s[limb] >> off) & 63
+            if off > 58 && limb + 1 < 4 {
+                d = (d | (s[limb + 1] << (64 - off))) & 63
+            }
+            if d != 0 {
+                let b = d - 1
+                if used[b] {
+                    buckets[b] = zke_pt_add(buckets[b], points[i])
+                } else {
+                    buckets[b] = points[i]
+                    used[b] = true
+                }
+            }
+        }
+        let running = ZKE_PT_IDENTITY
+        let has_running = false
+        let win_sum = ZKE_PT_IDENTITY
+        let has_win = false
+        let b: u64 = 63
+        while b > 0 {
+            b -= 1
+            if used[b] {
+                running = if has_running { zke_pt_add(running, buckets[b]) } else { buckets[b] }
+                has_running = true
+            }
+            if has_running {
+                win_sum = if has_win { zke_pt_add(win_sum, running) } else { running }
+                has_win = true
+            }
+        }
+        if has_win {
+            total = if has_total { zke_pt_add(total, win_sum) } else { win_sum }
+            has_total = true
+        }
+    }
+    total
+}
+
+fn zke_pt_msm(scalars: [[u64; 4]], points: [ZkePoint]) -> ZkePoint {
+    if points.len() <= 32 {
+        zke_pt_msm_straus(scalars, points)
+    } else {
+        zke_pt_msm_pippenger(scalars, points)
+    }
+}
+
+// ============================================================================
+// Section 6: All 9 Sigma Proof Verifiers (`solana-zk-sdk` 7.x/8.x parity)
+// ============================================================================
+
+/// Proof 1: `VerifyZeroCiphertext` (ctx 96B, proof 96B, total 192B).
+priv fn zke_verify_zero_ciphertext(raw: [u8]) -> bool {
+    if raw.len() != 192 { return false }
+    let .Some(p_pt) = zke_ristretto_decompress(raw[0..32]) else { return false }
+    let .Some(c_pt) = zke_ristretto_decompress(raw[32..64]) else { return false }
+    let .Some(d_pt) = zke_ristretto_decompress(raw[64..96]) else { return false }
+    let y_p_bytes = raw[96..128]
+    let y_d_bytes = raw[128..160]
+    let .Some(z_sc) = zke_sc_from_canonical_bytes(raw[160..192]) else { return false }
+
+    if zke_pt_is_identity(p_pt) || zke_pt_is_identity(c_pt) || zke_pt_is_identity(d_pt) {
+        return false
+    }
+
+    let tr = zke_merlin_new_zk_elgamal(b"zero-ciphertext-instruction")
+    zke_merlin_append_message(mut tr, b"pubkey", raw[0..32])
+    zke_merlin_append_message(mut tr, b"ciphertext", raw[32..96])
+    zke_merlin_append_message(mut tr, b"dom-sep", b"zero-ciphertext-proof")
+
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y_P", y_p_bytes) { return false }
+    zke_merlin_append_message(mut tr, b"Y_D", y_d_bytes)
+
+    let c_sc = zke_merlin_challenge_scalar(mut tr, b"c")
+    zke_merlin_append_scalar(mut tr, b"z", z_sc)
+    let w_sc = zke_merlin_challenge_scalar(mut tr, b"w")
+
+    let .Some(y_p) = zke_ristretto_decompress(y_p_bytes) else { return false }
+    let .Some(y_d) = zke_ristretto_decompress(y_d_bytes) else { return false }
+
+    let w_neg = zke_sc_neg(w_sc)
+    let h_gen = zke_pedersen_h()
+    let scalars: [[u64; 4]; 6] = [
+        z_sc,
+        zke_sc_neg(c_sc),
+        zke_sc_neg(ZKE_SC_ONE),
+        zke_sc_mul(w_sc, z_sc),
+        zke_sc_mul(w_neg, c_sc),
+        w_neg,
+    ]
+    let points: [ZkePoint; 6] = [p_pt, h_gen, y_p, d_pt, c_pt, y_d]
+    zke_pt_is_identity(zke_pt_msm(scalars, points))
+}
+
+/// Proof 2: `VerifyCiphertextCiphertextEquality` (ctx 192B, proof 224B, total 416B).
+priv fn zke_verify_ct_ct_equality(raw: [u8]) -> bool {
+    if raw.len() != 416 { return false }
+    let .Some(p1) = zke_ristretto_decompress(raw[0..32]) else { return false }
+    let .Some(p2) = zke_ristretto_decompress(raw[32..64]) else { return false }
+    let .Some(c1) = zke_ristretto_decompress(raw[64..96]) else { return false }
+    let .Some(d1) = zke_ristretto_decompress(raw[96..128]) else { return false }
+    let .Some(c2) = zke_ristretto_decompress(raw[128..160]) else { return false }
+    let .Some(d2) = zke_ristretto_decompress(raw[160..192]) else { return false }
+
+    let y0_b = raw[192..224]
+    let y1_b = raw[224..256]
+    let y2_b = raw[256..288]
+    let y3_b = raw[288..320]
+    let .Some(z_s) = zke_sc_from_canonical_bytes(raw[320..352]) else { return false }
+    let .Some(z_x) = zke_sc_from_canonical_bytes(raw[352..384]) else { return false }
+    let .Some(z_r) = zke_sc_from_canonical_bytes(raw[384..416]) else { return false }
+
+    if zke_pt_is_identity(p1) || zke_pt_is_identity(p2) || zke_pt_is_identity(c1) || zke_pt_is_identity(d1) {
+        return false
+    }
+
+    let tr = zke_merlin_new_zk_elgamal(b"ciphertext-ciphertext-equality-instruction")
+    zke_merlin_append_message(mut tr, b"first-pubkey", raw[0..32])
+    zke_merlin_append_message(mut tr, b"second-pubkey", raw[32..64])
+    zke_merlin_append_message(mut tr, b"first-ciphertext", raw[64..128])
+    zke_merlin_append_message(mut tr, b"second-ciphertext", raw[128..192])
+    zke_merlin_append_message(mut tr, b"dom-sep", b"ciphertext-ciphertext-equality-proof")
+
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y_0", y0_b) { return false }
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y_1", y1_b) { return false }
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y_2", y2_b) { return false }
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y_3", y3_b) { return false }
+
+    let c_sc = zke_merlin_challenge_scalar(mut tr, b"c")
+    zke_merlin_append_scalar(mut tr, b"z_s", z_s)
+    zke_merlin_append_scalar(mut tr, b"z_x", z_x)
+    zke_merlin_append_scalar(mut tr, b"z_r", z_r)
+    let w = zke_merlin_challenge_scalar(mut tr, b"w")
+    let ww = zke_sc_mul(w, w)
+    let www = zke_sc_mul(w, ww)
+
+    let .Some(y0) = zke_ristretto_decompress(y0_b) else { return false }
+    let .Some(y1) = zke_ristretto_decompress(y1_b) else { return false }
+    let .Some(y2) = zke_ristretto_decompress(y2_b) else { return false }
+    let .Some(y3) = zke_ristretto_decompress(y3_b) else { return false }
+
+    let w_neg = zke_sc_neg(w)
+    let ww_neg = zke_sc_neg(ww)
+    let www_neg = zke_sc_neg(www)
+    let g_gen = zke_pedersen_g()
+    let h_gen = zke_pedersen_h()
+
+    let scalars: [[u64; 4]; 14] = [
+        z_s,
+        zke_sc_neg(c_sc),
+        zke_sc_neg(ZKE_SC_ONE),
+        zke_sc_mul(w, z_x),
+        zke_sc_mul(w, z_s),
+        zke_sc_mul(w_neg, c_sc),
+        w_neg,
+        zke_sc_mul(ww, z_x),
+        zke_sc_mul(ww, z_r),
+        zke_sc_mul(ww_neg, c_sc),
+        ww_neg,
+        zke_sc_mul(www, z_r),
+        zke_sc_mul(www_neg, c_sc),
+        www_neg,
+    ]
+    let points: [ZkePoint; 14] = [p1, h_gen, y0, g_gen, d1, c1, y1, g_gen, h_gen, c2, y2, p2, d2, y3]
+    zke_pt_is_identity(zke_pt_msm(scalars, points))
+}
+
+/// Proof 3: `VerifyCiphertextCommitmentEquality` (ctx 128B, proof 192B, total 320B).
+priv fn zke_verify_ct_comm_equality(raw: [u8]) -> bool {
+    if raw.len() != 320 { return false }
+    let .Some(p_pt) = zke_ristretto_decompress(raw[0..32]) else { return false }
+    let .Some(c_ct) = zke_ristretto_decompress(raw[32..64]) else { return false }
+    let .Some(d_pt) = zke_ristretto_decompress(raw[64..96]) else { return false }
+    let .Some(c_comm) = zke_ristretto_decompress(raw[96..128]) else { return false }
+
+    let y0_b = raw[128..160]
+    let y1_b = raw[160..192]
+    let y2_b = raw[192..224]
+    let .Some(z_s) = zke_sc_from_canonical_bytes(raw[224..256]) else { return false }
+    let .Some(z_x) = zke_sc_from_canonical_bytes(raw[256..288]) else { return false }
+    let .Some(z_r) = zke_sc_from_canonical_bytes(raw[288..320]) else { return false }
+
+    if zke_pt_is_identity(p_pt)
+        || zke_pt_is_identity(c_ct)
+        || zke_pt_is_identity(d_pt)
+        || zke_pt_is_identity(c_comm)
+    {
+        return false
+    }
+
+    let tr = zke_merlin_new_zk_elgamal(b"ciphertext-commitment-equality-instruction")
+    zke_merlin_append_message(mut tr, b"pubkey", raw[0..32])
+    zke_merlin_append_message(mut tr, b"ciphertext", raw[32..96])
+    zke_merlin_append_message(mut tr, b"commitment", raw[96..128])
+    zke_merlin_append_message(mut tr, b"dom-sep", b"ciphertext-commitment-equality-proof")
+
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y_0", y0_b) { return false }
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y_1", y1_b) { return false }
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y_2", y2_b) { return false }
+
+    let c_sc = zke_merlin_challenge_scalar(mut tr, b"c")
+    zke_merlin_append_scalar(mut tr, b"z_s", z_s)
+    zke_merlin_append_scalar(mut tr, b"z_x", z_x)
+    zke_merlin_append_scalar(mut tr, b"z_r", z_r)
+    let w = zke_merlin_challenge_scalar(mut tr, b"w")
+    let ww = zke_sc_mul(w, w)
+
+    let .Some(y0) = zke_ristretto_decompress(y0_b) else { return false }
+    let .Some(y1) = zke_ristretto_decompress(y1_b) else { return false }
+    let .Some(y2) = zke_ristretto_decompress(y2_b) else { return false }
+
+    let w_neg = zke_sc_neg(w)
+    let ww_neg = zke_sc_neg(ww)
+    let g_gen = zke_pedersen_g()
+    let h_gen = zke_pedersen_h()
+
+    let scalars: [[u64; 4]; 11] = [
+        z_s,
+        zke_sc_neg(c_sc),
+        zke_sc_neg(ZKE_SC_ONE),
+        zke_sc_mul(w, z_x),
+        zke_sc_mul(w, z_s),
+        zke_sc_mul(w_neg, c_sc),
+        w_neg,
+        zke_sc_mul(ww, z_x),
+        zke_sc_mul(ww, z_r),
+        zke_sc_mul(ww_neg, c_sc),
+        ww_neg,
+    ]
+    let points: [ZkePoint; 11] = [p_pt, h_gen, y0, g_gen, d_pt, c_ct, y1, g_gen, h_gen, c_comm, y2]
+    zke_pt_is_identity(zke_pt_msm(scalars, points))
+}
+
+/// Proof 4: `VerifyPubkeyValidity` (ctx 32B, proof 64B, total 96B).
+priv fn zke_verify_pubkey_validity(raw: [u8]) -> bool {
+    if raw.len() != 96 { return false }
+    let .Some(p_pt) = zke_ristretto_decompress(raw[0..32]) else { return false }
+    let y_bytes = raw[32..64]
+    let .Some(z_sc) = zke_sc_from_canonical_bytes(raw[64..96]) else { return false }
+
+    if zke_pt_is_identity(p_pt) { return false }
+
+    let tr = zke_merlin_new_zk_elgamal(b"pubkey-validity-instruction")
+    zke_merlin_append_message(mut tr, b"pubkey", raw[0..32])
+    zke_merlin_append_message(mut tr, b"dom-sep", b"pubkey-proof")
+
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y", y_bytes) { return false }
+    let c_sc = zke_merlin_challenge_scalar(mut tr, b"c")
+    let .Some(y_pt) = zke_ristretto_decompress(y_bytes) else { return false }
+
+    let h_gen = zke_pedersen_h()
+    let scalars: [[u64; 4]; 3] = [z_sc, zke_sc_neg(c_sc), zke_sc_neg(ZKE_SC_ONE)]
+    let points: [ZkePoint; 3] = [h_gen, p_pt, y_pt]
+    zke_pt_is_identity(zke_pt_msm(scalars, points))
+}
+
+/// Proof 5: `VerifyPercentageWithCap` (ctx 104B, proof 256B, total 360B).
+priv fn zke_verify_percentage_with_cap(raw: [u8]) -> bool {
+    if raw.len() != 360 { return false }
+    let .Some(c_max) = zke_ristretto_decompress(raw[0..32]) else { return false }
+    let .Some(c_delta) = zke_ristretto_decompress(raw[32..64]) else { return false }
+    let .Some(c_claimed) = zke_ristretto_decompress(raw[64..96]) else { return false }
+    let max_value = std.bytes.load_u64_le(raw, 96)
+
+    let y_max_b = raw[104..136]
+    let .Some(z_max) = zke_sc_from_canonical_bytes(raw[136..168]) else { return false }
+    let .Some(c_max_proof) = zke_sc_from_canonical_bytes(raw[168..200]) else { return false }
+    let y_delta_b = raw[200..232]
+    let y_claimed_b = raw[232..264]
+    let .Some(z_x) = zke_sc_from_canonical_bytes(raw[264..296]) else { return false }
+    let .Some(z_delta) = zke_sc_from_canonical_bytes(raw[296..328]) else { return false }
+    let .Some(z_claimed) = zke_sc_from_canonical_bytes(raw[328..360]) else { return false }
+
+    if zke_pt_is_identity(c_max) || zke_pt_is_identity(c_delta) || zke_pt_is_identity(c_claimed) {
+        return false
+    }
+
+    let tr = zke_merlin_new_zk_elgamal(b"percentage-with-cap-instruction")
+    zke_merlin_append_message(mut tr, b"percentage-commitment", raw[0..32])
+    zke_merlin_append_message(mut tr, b"delta-commitment", raw[32..64])
+    zke_merlin_append_message(mut tr, b"claimed-commitment", raw[64..96])
+    zke_merlin_append_u64(mut tr, b"max-value", max_value)
+    zke_merlin_append_message(mut tr, b"dom-sep", b"percentage-with-cap-proof")
+
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y_max_proof", y_max_b) { return false }
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y_delta", y_delta_b) { return false }
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y_claimed", y_claimed_b) { return false }
+
+    let .Some(y_max) = zke_ristretto_decompress(y_max_b) else { return false }
+    let .Some(y_delta) = zke_ristretto_decompress(y_delta_b) else { return false }
+    let .Some(y_claimed) = zke_ristretto_decompress(y_claimed_b) else { return false }
+
+    let c_sc = zke_merlin_challenge_scalar(mut tr, b"c")
+    let c_eq = zke_sc_sub(c_sc, c_max_proof)
+
+    zke_merlin_append_scalar(mut tr, b"z_max", z_max)
+    zke_merlin_append_scalar(mut tr, b"c_max_proof", c_max_proof)
+    zke_merlin_append_scalar(mut tr, b"z_x", z_x)
+    zke_merlin_append_scalar(mut tr, b"z_delta_real", z_delta)
+    zke_merlin_append_scalar(mut tr, b"z_claimed", z_claimed)
+    let w = zke_merlin_challenge_scalar(mut tr, b"w")
+    let ww = zke_sc_mul(w, w)
+
+    let m_sc = zke_sc_from_u64(max_value)
+    let w_neg = zke_sc_neg(w)
+    let ww_neg = zke_sc_neg(ww)
+    let g_gen = zke_pedersen_g()
+    let h_gen = zke_pedersen_h()
+
+    let scalars: [[u64; 4]; 12] = [
+        c_max_proof,
+        zke_sc_mul(zke_sc_neg(c_max_proof), m_sc),
+        zke_sc_neg(z_max),
+        ZKE_SC_ONE,
+        zke_sc_mul(w, z_x),
+        zke_sc_mul(w, z_delta),
+        zke_sc_mul(w_neg, c_eq),
+        w_neg,
+        zke_sc_mul(ww, z_x),
+        zke_sc_mul(ww, z_claimed),
+        zke_sc_mul(ww_neg, c_eq),
+        ww_neg,
+    ]
+    let points: [ZkePoint; 12] = [
+        c_max, g_gen, h_gen, y_max,
+        g_gen, h_gen, c_delta, y_delta,
+        g_gen, h_gen, c_claimed, y_claimed,
+    ]
+    zke_pt_is_identity(zke_pt_msm(scalars, points))
+}
+
+/// Shared direct verifier for 2-handle grouped ciphertext validity proofs (Proofs 9 & 10).
+priv fn zke_verify_grouped_2_direct(
+    p1: ZkePoint,
+    p2: ZkePoint,
+    c_pt: ZkePoint,
+    d1: ZkePoint,
+    d2: ZkePoint,
+    proof: [u8],
+    mut tr: ZkeTranscript,
+) -> bool {
+    if proof.len() != 160 { return false }
+    let y0_b = proof[0..32]
+    let y1_b = proof[32..64]
+    let y2_b = proof[64..96]
+    let .Some(z_r) = zke_sc_from_canonical_bytes(proof[96..128]) else { return false }
+    let .Some(z_x) = zke_sc_from_canonical_bytes(proof[128..160]) else { return false }
+
+    zke_merlin_append_message(mut tr, b"dom-sep", b"validity-proof")
+    zke_merlin_append_u64(mut tr, b"handles", 2)
+
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y_0", y0_b) { return false }
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y_1", y1_b) { return false }
+    zke_merlin_append_message(mut tr, b"Y_2", y2_b)
+
+    let c_sc = zke_merlin_challenge_scalar(mut tr, b"c")
+    zke_merlin_append_scalar(mut tr, b"z_r", z_r)
+    zke_merlin_append_scalar(mut tr, b"z_x", z_x)
+    let w = zke_merlin_challenge_scalar(mut tr, b"w")
+    let ww = zke_sc_mul(w, w)
+
+    let .Some(y0) = zke_ristretto_decompress(y0_b) else { return false }
+    let .Some(y1) = zke_ristretto_decompress(y1_b) else { return false }
+    let .Some(y2) = zke_ristretto_decompress(y2_b) else { return false }
+
+    let w_neg = zke_sc_neg(w)
+    let ww_neg = zke_sc_neg(ww)
+    let g_gen = zke_pedersen_g()
+    let h_gen = zke_pedersen_h()
+
+    let scalars: [[u64; 4]; 10] = [
+        z_r,
+        z_x,
+        zke_sc_neg(c_sc),
+        zke_sc_neg(ZKE_SC_ONE),
+        zke_sc_mul(w, z_r),
+        zke_sc_mul(w_neg, c_sc),
+        w_neg,
+        zke_sc_mul(ww, z_r),
+        zke_sc_mul(ww_neg, c_sc),
+        ww_neg,
+    ]
+    let points: [ZkePoint; 10] = [h_gen, g_gen, c_pt, y0, p1, d1, y1, p2, d2, y2]
+    zke_pt_is_identity(zke_pt_msm(scalars, points))
+}
+
+/// Proof 9: `VerifyGroupedCiphertext2HandlesValidity` (ctx 160B, proof 160B, total 320B).
+priv fn zke_verify_grouped_2(raw: [u8]) -> bool {
+    if raw.len() != 320 { return false }
+    let .Some(p1) = zke_ristretto_decompress(raw[0..32]) else { return false }
+    let .Some(p2) = zke_ristretto_decompress(raw[32..64]) else { return false }
+    let .Some(c_pt) = zke_ristretto_decompress(raw[64..96]) else { return false }
+    let .Some(d1) = zke_ristretto_decompress(raw[96..128]) else { return false }
+    let .Some(d2) = zke_ristretto_decompress(raw[128..160]) else { return false }
+
+    if zke_pt_is_identity(p1) || zke_pt_is_identity(c_pt) { return false }
+
+    let tr = zke_merlin_new_zk_elgamal(b"grouped-ciphertext-validity-2-handles-instruction")
+    zke_merlin_append_message(mut tr, b"first-pubkey", raw[0..32])
+    zke_merlin_append_message(mut tr, b"second-pubkey", raw[32..64])
+    zke_merlin_append_message(mut tr, b"grouped-ciphertext", raw[64..160])
+    zke_verify_grouped_2_direct(p1, p2, c_pt, d1, d2, raw[160..320], mut tr)
+}
+
+/// Proof 10: `VerifyBatchedGroupedCiphertext2HandlesValidity` (ctx 256B, proof 160B, total 416B).
+priv fn zke_verify_batched_grouped_2(raw: [u8]) -> bool {
+    if raw.len() != 416 { return false }
+    let .Some(p1) = zke_ristretto_decompress(raw[0..32]) else { return false }
+    let .Some(p2) = zke_ristretto_decompress(raw[32..64]) else { return false }
+    let .Some(c_lo) = zke_ristretto_decompress(raw[64..96]) else { return false }
+    let .Some(d1_lo) = zke_ristretto_decompress(raw[96..128]) else { return false }
+    let .Some(d2_lo) = zke_ristretto_decompress(raw[128..160]) else { return false }
+    let .Some(c_hi) = zke_ristretto_decompress(raw[160..192]) else { return false }
+    let .Some(d1_hi) = zke_ristretto_decompress(raw[192..224]) else { return false }
+    let .Some(d2_hi) = zke_ristretto_decompress(raw[224..256]) else { return false }
+
+    if zke_pt_is_identity(p1) || zke_pt_is_identity(c_lo) || zke_pt_is_identity(c_hi) {
+        return false
+    }
+
+    let tr = zke_merlin_new_zk_elgamal(b"batched-grouped-ciphertext-validity-2-handles-instruction")
+    zke_merlin_append_message(mut tr, b"first-pubkey", raw[0..32])
+    zke_merlin_append_message(mut tr, b"second-pubkey", raw[32..64])
+    zke_merlin_append_message(mut tr, b"grouped-ciphertext-lo", raw[64..160])
+    zke_merlin_append_message(mut tr, b"grouped-ciphertext-hi", raw[160..256])
+    zke_merlin_append_message(mut tr, b"dom-sep", b"batched-validity-proof")
+    zke_merlin_append_u64(mut tr, b"handles", 2)
+
+    let t = zke_merlin_challenge_scalar(mut tr, b"t")
+    let c_b = zke_pt_add(c_lo, zke_pt_mul(t, c_hi))
+    let d1_b = zke_pt_add(d1_lo, zke_pt_mul(t, d1_hi))
+    let d2_b = zke_pt_add(d2_lo, zke_pt_mul(t, d2_hi))
+    zke_verify_grouped_2_direct(p1, p2, c_b, d1_b, d2_b, raw[256..416], mut tr)
+}
+
+/// Shared direct verifier for 3-handle grouped ciphertext validity proofs (Proofs 11 & 12).
+priv fn zke_verify_grouped_3_direct(
+    p1: ZkePoint,
+    p2: ZkePoint,
+    p3: ZkePoint,
+    c_pt: ZkePoint,
+    d1: ZkePoint,
+    d2: ZkePoint,
+    d3: ZkePoint,
+    proof: [u8],
+    mut tr: ZkeTranscript,
+) -> bool {
+    if proof.len() != 192 { return false }
+    let y0_b = proof[0..32]
+    let y1_b = proof[32..64]
+    let y2_b = proof[64..96]
+    let y3_b = proof[96..128]
+    let .Some(z_r) = zke_sc_from_canonical_bytes(proof[128..160]) else { return false }
+    let .Some(z_x) = zke_sc_from_canonical_bytes(proof[160..192]) else { return false }
+
+    zke_merlin_append_message(mut tr, b"dom-sep", b"validity-proof")
+    zke_merlin_append_u64(mut tr, b"handles", 3)
+
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y_0", y0_b) { return false }
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y_1", y1_b) { return false }
+    if !zke_merlin_validate_and_append_point(mut tr, b"Y_2", y2_b) { return false }
+    zke_merlin_append_message(mut tr, b"Y_3", y3_b)
+
+    let c_sc = zke_merlin_challenge_scalar(mut tr, b"c")
+    zke_merlin_append_scalar(mut tr, b"z_r", z_r)
+    zke_merlin_append_scalar(mut tr, b"z_x", z_x)
+    let w = zke_merlin_challenge_scalar(mut tr, b"w")
+    let ww = zke_sc_mul(w, w)
+    let www = zke_sc_mul(w, ww)
+
+    let .Some(y0) = zke_ristretto_decompress(y0_b) else { return false }
+    let .Some(y1) = zke_ristretto_decompress(y1_b) else { return false }
+    let .Some(y2) = zke_ristretto_decompress(y2_b) else { return false }
+    let .Some(y3) = zke_ristretto_decompress(y3_b) else { return false }
+
+    let w_neg = zke_sc_neg(w)
+    let ww_neg = zke_sc_neg(ww)
+    let www_neg = zke_sc_neg(www)
+    let g_gen = zke_pedersen_g()
+    let h_gen = zke_pedersen_h()
+
+    let scalars: [[u64; 4]; 13] = [
+        z_r,
+        z_x,
+        zke_sc_neg(c_sc),
+        zke_sc_neg(ZKE_SC_ONE),
+        zke_sc_mul(w, z_r),
+        zke_sc_mul(w_neg, c_sc),
+        w_neg,
+        zke_sc_mul(ww, z_r),
+        zke_sc_mul(ww_neg, c_sc),
+        ww_neg,
+        zke_sc_mul(www, z_r),
+        zke_sc_mul(www_neg, c_sc),
+        www_neg,
+    ]
+    let points: [ZkePoint; 13] = [h_gen, g_gen, c_pt, y0, p1, d1, y1, p2, d2, y2, p3, d3, y3]
+    zke_pt_is_identity(zke_pt_msm(scalars, points))
+}
+
+/// Proof 11: `VerifyGroupedCiphertext3HandlesValidity` (ctx 224B, proof 192B, total 416B).
+priv fn zke_verify_grouped_3(raw: [u8]) -> bool {
+    if raw.len() != 416 { return false }
+    let .Some(p1) = zke_ristretto_decompress(raw[0..32]) else { return false }
+    let .Some(p2) = zke_ristretto_decompress(raw[32..64]) else { return false }
+    let .Some(p3) = zke_ristretto_decompress(raw[64..96]) else { return false }
+    let .Some(c_pt) = zke_ristretto_decompress(raw[96..128]) else { return false }
+    let .Some(d1) = zke_ristretto_decompress(raw[128..160]) else { return false }
+    let .Some(d2) = zke_ristretto_decompress(raw[160..192]) else { return false }
+    let .Some(d3) = zke_ristretto_decompress(raw[192..224]) else { return false }
+
+    if zke_pt_is_identity(p1) || zke_pt_is_identity(p2) || zke_pt_is_identity(c_pt) {
+        return false
+    }
+
+    let tr = zke_merlin_new_zk_elgamal(b"grouped-ciphertext-validity-3-handles-instruction")
+    zke_merlin_append_message(mut tr, b"first-pubkey", raw[0..32])
+    zke_merlin_append_message(mut tr, b"second-pubkey", raw[32..64])
+    zke_merlin_append_message(mut tr, b"third-pubkey", raw[64..96])
+    zke_merlin_append_message(mut tr, b"grouped-ciphertext", raw[96..224])
+    zke_verify_grouped_3_direct(p1, p2, p3, c_pt, d1, d2, d3, raw[224..416], mut tr)
+}
+
+/// Proof 12: `VerifyBatchedGroupedCiphertext3HandlesValidity` (ctx 352B, proof 192B, total 544B).
+priv fn zke_verify_batched_grouped_3(raw: [u8]) -> bool {
+    if raw.len() != 544 { return false }
+    let .Some(p1) = zke_ristretto_decompress(raw[0..32]) else { return false }
+    let .Some(p2) = zke_ristretto_decompress(raw[32..64]) else { return false }
+    let .Some(p3) = zke_ristretto_decompress(raw[64..96]) else { return false }
+    let .Some(c_lo) = zke_ristretto_decompress(raw[96..128]) else { return false }
+    let .Some(d1_lo) = zke_ristretto_decompress(raw[128..160]) else { return false }
+    let .Some(d2_lo) = zke_ristretto_decompress(raw[160..192]) else { return false }
+    let .Some(d3_lo) = zke_ristretto_decompress(raw[192..224]) else { return false }
+    let .Some(c_hi) = zke_ristretto_decompress(raw[224..256]) else { return false }
+    let .Some(d1_hi) = zke_ristretto_decompress(raw[256..288]) else { return false }
+    let .Some(d2_hi) = zke_ristretto_decompress(raw[288..320]) else { return false }
+    let .Some(d3_hi) = zke_ristretto_decompress(raw[320..352]) else { return false }
+
+    if zke_pt_is_identity(p1)
+        || zke_pt_is_identity(p2)
+        || zke_pt_is_identity(c_lo)
+        || zke_pt_is_identity(c_hi)
+    {
+        return false
+    }
+
+    let tr = zke_merlin_new_zk_elgamal(b"batched-grouped-ciphertext-validity-3-handles-instruction")
+    zke_merlin_append_message(mut tr, b"first-pubkey", raw[0..32])
+    zke_merlin_append_message(mut tr, b"second-pubkey", raw[32..64])
+    zke_merlin_append_message(mut tr, b"third-pubkey", raw[64..96])
+    zke_merlin_append_message(mut tr, b"grouped-ciphertext-lo", raw[96..224])
+    zke_merlin_append_message(mut tr, b"grouped-ciphertext-hi", raw[224..352])
+    zke_merlin_append_message(mut tr, b"dom-sep", b"batched-validity-proof")
+    zke_merlin_append_u64(mut tr, b"handles", 3)
+
+    let t = zke_merlin_challenge_scalar(mut tr, b"t")
+    let c_b = zke_pt_add(c_lo, zke_pt_mul(t, c_hi))
+    let d1_b = zke_pt_add(d1_lo, zke_pt_mul(t, d1_hi))
+    let d2_b = zke_pt_add(d2_lo, zke_pt_mul(t, d2_hi))
+    let d3_b = zke_pt_add(d3_lo, zke_pt_mul(t, d3_hi))
+    zke_verify_grouped_3_direct(p1, p2, p3, c_b, d1_b, d2_b, d3_b, raw[352..544], mut tr)
+}
+
+// ============================================================================
+// Section 7: Batched Bulletproofs Range Proofs (Proofs 6, 7, 8 — U64/U128/U256)
+// ============================================================================
+
+/// Computes `delta(y, z) = (z - z^2) * <1, y^nm> - sum_{j=0..m-1} z^(j+3) * <1, 2^{n_j}>`.
+priv fn zke_bp_delta(bit_lengths: [u64], nm: u64, y: [u64; 4], z: [u64; 4]) -> [u64; 4] {
+    let sum_y = zke_sc_sum_of_powers(y, nm)
+    let zz = zke_sc_mul(z, z)
+    let agg = zke_sc_mul(zke_sc_sub(z, zz), sum_y)
+    let exp_z = zke_sc_mul(zz, z)
+    let two = zke_sc_from_u64(2)
+    for i in 0..bit_lengths.len() {
+        let sum_2 = zke_sc_sum_of_powers(two, bit_lengths[i])
+        agg = zke_sc_sub(agg, zke_sc_mul(exp_z, sum_2))
+        exp_z = zke_sc_mul(exp_z, z)
+    }
+    agg
+}
+
+/// Floor of `log2(x)` for `x >= 1`.
+priv fn zke_floor_log2(x: u64) -> u64 {
+    let r: u64 = 0
+    let v = x
+    while v > 1 {
+        v = v >> 1
+        r += 1
+    }
+    r
+}
+
+/// Verifies a batched Bulletproofs range proof for `expected_nm` bits (`64`, `128`, or `256`).
+priv fn zke_verify_batched_range_proof(raw: [u8], expected_nm: u64, lg_n: u64) -> bool {
+    let proof_len = (7 + 2 * lg_n + 2) * 32
+    let total_len = 264 + proof_len
+    if raw.len() != total_len { return false }
+
+    // 1. Validate BatchedRangeProofContext (`commitments[8]` + `bit_lengths[8]`).
+    let comms: Vec<ZkePoint> = Vec.with_capacity<ZkePoint>(ZKE_MAX_RANGE_COMMITMENTS)
+    let bit_lengths: Vec<u64> = Vec.with_capacity<u64>(ZKE_MAX_RANGE_COMMITMENTS)
+    let m: u64 = 0
+    while m < ZKE_MAX_RANGE_COMMITMENTS {
+        let c_slice = raw[m * 32..m * 32 + 32]
+        if zke_bytes32_is_zero(c_slice) { break }
+        let .Some(pt) = zke_ristretto_decompress(c_slice) else { return false }
+        if zke_pt_is_identity(pt) { return false }
+        comms.push(pt)
+        let bl = raw[256 + m].to_u64()
+        if bl == 0 || bl > ZKE_MAX_SINGLE_BIT_LENGTH { return false }
+        bit_lengths.push(bl)
+        m += 1
+    }
+    if m == 0 { return false }
+
+    // All trailing commitments and bit lengths must be strictly zero.
+    for i in m..ZKE_MAX_RANGE_COMMITMENTS {
+        if !zke_bytes32_is_zero(raw[i * 32..i * 32 + 32]) { return false }
+        if raw[256 + i] != 0u8 { return false }
+    }
+
+    let nm: u64 = 0
+    for i in 0..m { nm += bit_lengths[i] }
+    if nm != expected_nm { return false }
+
+    // 2. Parse RangeProof + InnerProductProof fields (canonical scalars, compressed points).
+    let p = raw[264..total_len]
+    let a_bytes = p[0..32]
+    let s_bytes = p[32..64]
+    let t1_bytes = p[64..96]
+    let t2_bytes = p[96..128]
+    let .Some(t_x) = zke_sc_from_canonical_bytes(p[128..160]) else { return false }
+    let .Some(t_x_blinding) = zke_sc_from_canonical_bytes(p[160..192]) else { return false }
+    let .Some(e_blinding) = zke_sc_from_canonical_bytes(p[192..224]) else { return false }
+
+    let ipp = p[224..proof_len]
+    let ab_off = 2 * lg_n * 32
+    let .Some(ipp_a) = zke_sc_from_canonical_bytes(ipp[ab_off..ab_off + 32]) else { return false }
+    let .Some(ipp_b) = zke_sc_from_canonical_bytes(ipp[ab_off + 32..ab_off + 64]) else { return false }
+
+    // 3. Reconstruct Merlin transcript & challenges.
+    let tr = zke_merlin_new_zk_elgamal(b"batched-range-proof-instruction")
+    zke_merlin_append_message(mut tr, b"commitments", raw[0..256])
+    zke_merlin_append_message(mut tr, b"bit-lengths", raw[256..264])
+    zke_merlin_append_message(mut tr, b"dom-sep", b"range-proof")
+    zke_merlin_append_u64(mut tr, b"n", nm)
+
+    if !zke_merlin_validate_and_append_point(mut tr, b"A", a_bytes) { return false }
+    if !zke_merlin_validate_and_append_point(mut tr, b"S", s_bytes) { return false }
+
+    let y = zke_merlin_challenge_scalar(mut tr, b"y")
+    let z = zke_merlin_challenge_scalar(mut tr, b"z")
+    let zz = zke_sc_mul(z, z)
+    let minus_z = zke_sc_neg(z)
+
+    if !zke_merlin_validate_and_append_point(mut tr, b"T_1", t1_bytes) { return false }
+    if !zke_merlin_validate_and_append_point(mut tr, b"T_2", t2_bytes) { return false }
+
+    let x = zke_merlin_challenge_scalar(mut tr, b"x")
+
+    zke_merlin_append_scalar(mut tr, b"t_x", t_x)
+    zke_merlin_append_scalar(mut tr, b"t_x_blinding", t_x_blinding)
+    zke_merlin_append_scalar(mut tr, b"e_blinding", e_blinding)
+
+    let w = zke_merlin_challenge_scalar(mut tr, b"w")
+    // Legacy unused challenge `c` must still be squeezed to advance transcript state.
+    let _legacy_c = zke_merlin_challenge_scalar(mut tr, b"c")
+
+    // 4. Inner-product proof verification scalars (`u_i^2`, `u_i^{-2}`, `s_i`).
+    zke_merlin_append_message(mut tr, b"dom-sep", b"inner-product")
+    zke_merlin_append_u64(mut tr, b"n", nm)
+
+    let challenges: Vec<[u64; 4]> = Vec.with_capacity<[u64; 4]>(lg_n)
+    let challenges_inv: Vec<[u64; 4]> = Vec.with_capacity<[u64; 4]>(lg_n)
+    for i in 0..lg_n {
+        let pos = 2 * i * 32
+        if !zke_merlin_validate_and_append_point(mut tr, b"L", ipp[pos..pos + 32]) { return false }
+        if !zke_merlin_validate_and_append_point(mut tr, b"R", ipp[pos + 32..pos + 64]) { return false }
+        let u = zke_merlin_challenge_scalar(mut tr, b"u")
+        challenges.push(u)
+        challenges_inv.push(u)
+    }
+
+    let allinv = zke_sc_batch_invert(mut challenges_inv)
+    let u_sq: Vec<[u64; 4]> = Vec.with_capacity<[u64; 4]>(lg_n)
+    let u_inv_sq: Vec<[u64; 4]> = Vec.with_capacity<[u64; 4]>(lg_n)
+    for i in 0..lg_n {
+        u_sq.push(zke_sc_mul(challenges[i], challenges[i]))
+        u_inv_sq.push(zke_sc_mul(challenges_inv[i], challenges_inv[i]))
+    }
+
+    let s_vec: Vec<[u64; 4]> = Vec.with_capacity<[u64; 4]>(nm)
+    s_vec.push(allinv)
+    for i in 1..nm {
+        let lg_i = zke_floor_log2(i)
+        let k = 1u64 << lg_i
+        let u_lg_i_sq = u_sq[lg_n - 1 - lg_i]
+        s_vec.push(zke_sc_mul(s_vec[i - k], u_lg_i_sq))
+    }
+
+    zke_merlin_append_scalar(mut tr, b"ipp_a", ipp_a)
+    zke_merlin_append_scalar(mut tr, b"ipp_b", ipp_b)
+    let d = zke_merlin_challenge_scalar(mut tr, b"d")
+
+    // 5. Decompress proof points (`A`, `S`, `T_1`, `T_2`, `L_vec`, `R_vec`).
+    let .Some(a_pt) = zke_ristretto_decompress(a_bytes) else { return false }
+    let .Some(s_pt) = zke_ristretto_decompress(s_bytes) else { return false }
+    let .Some(t1_pt) = zke_ristretto_decompress(t1_bytes) else { return false }
+    let .Some(t2_pt) = zke_ristretto_decompress(t2_bytes) else { return false }
+
+    let l_pts: Vec<ZkePoint> = Vec.with_capacity<ZkePoint>(lg_n)
+    let r_pts: Vec<ZkePoint> = Vec.with_capacity<ZkePoint>(lg_n)
+    for i in 0..lg_n {
+        let pos = 2 * i * 32
+        let .Some(lp) = zke_ristretto_decompress(ipp[pos..pos + 32]) else { return false }
+        let .Some(rp) = zke_ristretto_decompress(ipp[pos + 32..pos + 64]) else { return false }
+        l_pts.push(lp)
+        r_pts.push(rp)
+    }
+
+    // 6. Assemble mega-check scalars and points (6 + 2*lg_n + 2*nm + m terms).
+    let total_terms = 6 + 2 * lg_n + 2 * nm + m
+    let scalars: Vec<[u64; 4]> = Vec.with_capacity<[u64; 4]>(total_terms)
+    let points: Vec<ZkePoint> = Vec.with_capacity<ZkePoint>(total_terms)
+
+    let g_gen = zke_pedersen_g()
+    let h_gen = zke_pedersen_h()
+    let d_x = zke_sc_mul(d, x)
+    let d_xx = zke_sc_mul(d_x, x)
+    let h_scalar = zke_sc_sub(zke_sc_neg(e_blinding), zke_sc_mul(d, t_x_blinding))
+    let delta_yz = zke_bp_delta(bit_lengths, nm, y, z)
+    let basepoint_scalar = zke_sc_add(
+        zke_sc_mul(w, zke_sc_sub(t_x, zke_sc_mul(ipp_a, ipp_b))),
+        zke_sc_mul(d, zke_sc_sub(delta_yz, t_x)),
+    )
+
+    scalars.push(ZKE_SC_ONE); points.push(a_pt)
+    scalars.push(x); points.push(s_pt)
+    scalars.push(d_x); points.push(t1_pt)
+    scalars.push(d_xx); points.push(t2_pt)
+    scalars.push(h_scalar); points.push(h_gen)
+    scalars.push(basepoint_scalar); points.push(g_gen)
+
+    for i in 0..lg_n { scalars.push(u_sq[i]); points.push(l_pts[i]) }
+    for i in 0..lg_n { scalars.push(u_inv_sq[i]); points.push(r_pts[i]) }
+
+    // `gs[i] = -z - a * s[i]` paired with `G_vec[i]` from SHAKE256("GeneratorsChain" || "G").
+    let g_chain = zke_shake256_init(b"GeneratorsChain", b"G")
+    for i in 0..nm {
+        let g_i = zke_ristretto_from_uniform_bytes(zke_shake256_read64(mut g_chain))
+        scalars.push(zke_sc_sub(minus_z, zke_sc_mul(ipp_a, s_vec[i])))
+        points.push(g_i)
+    }
+
+    // `concat_z_and_2` = `z^0 * 2^{0..n_0} || z^1 * 2^{0..n_1} || ...`
+    let concat_z_and_2: Vec<[u64; 4]> = Vec.with_capacity<[u64; 4]>(nm)
+    let exp_z = ZKE_SC_ONE
+    let two = zke_sc_from_u64(2)
+    for j in 0..m {
+        let exp_2 = ZKE_SC_ONE
+        for _ in 0..bit_lengths[j] {
+            concat_z_and_2.push(zke_sc_mul(exp_2, exp_z))
+            exp_2 = zke_sc_mul(exp_2, two)
+        }
+        exp_z = zke_sc_mul(exp_z, z)
+    }
+
+    // `hs[i] = z + y^{-i} * (z^2 * concat_z_and_2[i] - b * s[nm - 1 - i])` paired with `H_vec[i]`.
+    let y_inv = zke_sc_inv(y)
+    let exp_y_inv = ZKE_SC_ONE
+    let h_chain = zke_shake256_init(b"GeneratorsChain", b"H")
+    for i in 0..nm {
+        let h_i = zke_ristretto_from_uniform_bytes(zke_shake256_read64(mut h_chain))
+        let s_i_inv = s_vec[nm - 1 - i]
+        let inner = zke_sc_sub(zke_sc_mul(zz, concat_z_and_2[i]), zke_sc_mul(ipp_b, s_i_inv))
+        scalars.push(zke_sc_add(z, zke_sc_mul(exp_y_inv, inner)))
+        points.push(h_i)
+        exp_y_inv = zke_sc_mul(exp_y_inv, y_inv)
+    }
+
+    // Commitment terms `d * z^2 * z^j * V_j`.
+    let exp_z_v = ZKE_SC_ONE
+    let d_zz = zke_sc_mul(d, zz)
+    for j in 0..m {
+        scalars.push(zke_sc_mul(d_zz, exp_z_v))
+        points.push(comms[j])
+        exp_z_v = zke_sc_mul(exp_z_v, z)
+    }
+
+    zke_pt_is_identity(zke_pt_msm(scalars, points))
+}
+
+/// Dispatches proof verification for instruction discriminators `1..=12`.
+fn zke_verify_proof_data(disc: u8, raw: [u8]) -> bool {
+    match disc {
+        1u8 => zke_verify_zero_ciphertext(raw),
+        2u8 => zke_verify_ct_ct_equality(raw),
+        3u8 => zke_verify_ct_comm_equality(raw),
+        4u8 => zke_verify_pubkey_validity(raw),
+        5u8 => zke_verify_percentage_with_cap(raw),
+        6u8 => zke_verify_batched_range_proof(raw, 64, 6),
+        7u8 => zke_verify_batched_range_proof(raw, 128, 7),
+        8u8 => zke_verify_batched_range_proof(raw, 256, 8),
+        9u8 => zke_verify_grouped_2(raw),
+        10u8 => zke_verify_batched_grouped_2(raw),
+        11u8 => zke_verify_grouped_3(raw),
+        12u8 => zke_verify_batched_grouped_3(raw),
+        _ => false,
+    }
+}
+
+// ============================================================================
+// Section 8: Native Program Entrypoint & Account State Handlers
+// ============================================================================
+
+priv fn zke_key_of(r: Run, frame: Frame, i: u64) -> Key {
+    r.held[frame.roles[i].index].key
+}
+
+priv fn zke_signed(r: Run, frame: Frame, i: u64) -> bool {
+    let target = r.held[frame.roles[i].index].key
+    for role in frame.roles {
+        if role.signer && r.held[role.index].key == target { return true }
+    }
+    false
+}
+
+/// `(context_len, total_proof_data_len)` for proof discriminators `1..=12`.
+priv fn zke_proof_sizes(disc: u8) -> (u64, u64) {
+    match disc {
+        1u8 => (96, 192),
+        2u8 => (192, 416),
+        3u8 => (128, 320),
+        4u8 => (32, 96),
+        5u8 => (104, 360),
+        6u8 => (264, 936),
+        7u8 => (264, 1000),
+        8u8 => (264, 1064),
+        9u8 => (160, 320),
+        10u8 => (256, 416),
+        11u8 => (224, 416),
+        12u8 => (352, 544),
+        _ => (0, 0),
+    }
+}
+
+/// Processes proof verification (`1..=12`), supporting both inline (`data.len() != 5`) and
+/// account-offset (`data.len() == 5`) proof sourcing plus optional `ProofContextState` creation.
+/// When `verify == false` (trusted `svm replay` fast path), skips cryptographic verification.
+priv fn Run.zke_process_verify(mut r: Run, frame: Frame, data: [u8], disc: u8, verify: bool) fails { Wrong } {
+    let (ctx_len, total_len) = zke_proof_sizes(disc)
+    let accessed_accounts: u64 = 0
+    let context_bytes: Vec<u8> = []
+
+    if data.len() == ZKE_PROOF_ACCOUNT_IX_LEN {
+        if frame.roles.len() < 1 { fail MISSING_ACCOUNT }
+        let proof_idx = frame.roles[0].index
+        accessed_accounts = 1
+        let offset = std.bytes.load_u32_le(data, 1).to_u64()
+        let acct_len = r.held[proof_idx].data.len()
+        if offset > acct_len || total_len > acct_len - offset {
+            fail INVALID_ACCOUNT
+        }
+        let raw = r.held[proof_idx].data.view_of()[offset..offset + total_len]
+        if verify && !zke_verify_proof_data(disc, raw) {
+            r.say(b"proof verification failed")
+            fail INVALID_INSTRUCTION
+        }
+        context_bytes = raw[0..ctx_len].to_vec()
+    } else {
+        if data.len() != 1 + total_len {
+            r.say(b"invalid proof data")
+            fail INVALID_INSTRUCTION
+        }
+        let raw = data[1..1 + total_len]
+        if verify && !zke_verify_proof_data(disc, raw) {
+            r.say(b"proof verification failed")
+            fail INVALID_INSTRUCTION
+        }
+        context_bytes = raw[0..ctx_len].to_vec()
+    }
+
+    // Create context state if additional accounts (`[accessed_accounts]`, `[accessed_accounts + 1]`) are provided.
+    if frame.roles.len() >= accessed_accounts + 2 {
+        let authority_key = zke_key_of(r, frame, accessed_accounts + 1)
+        let ctx_role = frame.roles[accessed_accounts]
+        let ctx_idx = ctx_role.index
+
+        if r.held[ctx_idx].owner != ZK_PROOFS {
+            fail INVALID_OWNER
+        }
+        let cur_len = r.held[ctx_idx].data.len()
+        if cur_len < ZKE_CONTEXT_META_LEN {
+            fail INVALID_ACCOUNT
+        }
+        if r.held[ctx_idx].data[32] != 0u8 {
+            fail INITIALIZED
+        }
+        let expected_len = ZKE_CONTEXT_META_LEN + ctx_len
+        if cur_len != expected_len {
+            fail INVALID_ACCOUNT
+        }
+
+        let state_data = Vec.with_capacity<u8>(expected_len)
+        state_data.push_bytes(authority_key.bytes)
+        state_data.push(disc)
+        state_data.push_bytes(context_bytes)
+
+        r.check_length(ZK_PROOFS, ctx_role, cur_len, expected_len)?
+        r.set_data(ctx_idx, move state_data)
+    }
+}
+
+/// Processes `CloseContextState (0)` matching Agave 4.5.2 exact check order and error codes.
+priv fn Run.zke_process_close(mut r: Run, frame: Frame) fails { Wrong } {
+    if frame.roles.len() < 3 { fail MISSING_ACCOUNT }
+    if !zke_signed(r, frame, 2) { fail MISSING_SIGNATURE }
+
+    let owner_pubkey = zke_key_of(r, frame, 2)
+    let ctx_pubkey = zke_key_of(r, frame, 0)
+    let dst_pubkey = zke_key_of(r, frame, 1)
+    if ctx_pubkey == dst_pubkey { fail INVALID_INSTRUCTION }
+
+    let ctx_role = frame.roles[0]
+    let ctx_idx = ctx_role.index
+    if r.held[ctx_idx].owner != ZK_PROOFS { fail INVALID_OWNER }
+    let ctx_len = r.held[ctx_idx].data.len()
+    if ctx_len < ZKE_CONTEXT_META_LEN { fail INVALID_ACCOUNT }
+    if r.held[ctx_idx].data[32] == 0u8 { fail UNINITIALIZED }
+    let expected_owner = key_at(r.held[ctx_idx].data, 0)
+    if owner_pubkey != expected_owner { fail INVALID_OWNER }
+
+    let dst_role = frame.roles[1]
+    let dst_idx = dst_role.index
+    let ctx_lamports = r.held[ctx_idx].lamports
+    let dst_lamports = r.held[dst_idx].lamports
+    if dst_lamports > std.u64.MAX - ctx_lamports { fail OVERFLOW }
+
+    r.set_lamports(ZK_PROOFS, dst_role, dst_lamports + ctx_lamports)?
+    r.set_lamports(ZK_PROOFS, ctx_role, 0)?
+    r.check_length(ZK_PROOFS, ctx_role, ctx_len, 0)?
+    r.set_data(ctx_idx, [])
+    r.set_owner(ZK_PROOFS, ctx_role, SYSTEM)?
+}
+
+priv fn Run.zke_exec(mut r: Run, frame: Frame, data: [u8], disabled: bool, verify: bool) fails { Wrong } {
+    if disabled {
+        r.say(b"zk-elgamal-proof program is temporarily disabled")
+        fail INVALID_INSTRUCTION
+    }
+    if data.len() == 0 { fail INVALID_INSTRUCTION }
+    let disc = data[0]
+    let cost: u64 = match disc {
+        0u8 => ZKE_CU_CLOSE_CONTEXT_STATE,
+        1u8 => ZKE_CU_ZERO_CIPHERTEXT,
+        2u8 => ZKE_CU_CT_CT_EQUALITY,
+        3u8 => ZKE_CU_CT_COMM_EQUALITY,
+        4u8 => ZKE_CU_PUBKEY_VALIDITY,
+        5u8 => ZKE_CU_PERCENTAGE_WITH_CAP,
+        6u8 => ZKE_CU_RANGE_U64,
+        7u8 => ZKE_CU_RANGE_U128,
+        8u8 => ZKE_CU_RANGE_U256,
+        9u8 => ZKE_CU_GROUPED_2,
+        10u8 => ZKE_CU_BATCHED_GROUPED_2,
+        11u8 => ZKE_CU_GROUPED_3,
+        12u8 => ZKE_CU_BATCHED_GROUPED_3,
+        _ => fail INVALID_INSTRUCTION,
+    }
+    if r.left < cost {
+        r.left = 0
+        fail NO_UNITS
+    }
+    r.left -= cost
+
+    match disc {
+        0u8 => {
+            r.say(b"CloseContextState")
+            r.zke_process_close(frame)?
+        },
+        1u8 => {
+            r.say(b"VerifyZeroCiphertext")
+            r.zke_process_verify(frame, data, 1u8, verify)?
+        },
+        2u8 => {
+            r.say(b"VerifyCiphertextCiphertextEquality")
+            r.zke_process_verify(frame, data, 2u8, verify)?
+        },
+        3u8 => {
+            r.say(b"VerifyCiphertextCommitmentEquality")
+            r.zke_process_verify(frame, data, 3u8, verify)?
+        },
+        4u8 => {
+            r.say(b"VerifyPubkeyValidity")
+            r.zke_process_verify(frame, data, 4u8, verify)?
+        },
+        5u8 => {
+            r.say(b"VerifyPercentageWithCap")
+            r.zke_process_verify(frame, data, 5u8, verify)?
+        },
+        6u8 => {
+            r.say(b"VerifyBatchedRangeProofU64")
+            r.zke_process_verify(frame, data, 6u8, verify)?
+        },
+        7u8 => {
+            r.say(b"VerifyBatchedRangeProofU128")
+            r.zke_process_verify(frame, data, 7u8, verify)?
+        },
+        8u8 => {
+            r.say(b"VerifyBatchedRangeProofU256")
+            r.zke_process_verify(frame, data, 8u8, verify)?
+        },
+        9u8 => {
+            r.say(b"VerifyGroupedCiphertext2HandlesValidity")
+            r.zke_process_verify(frame, data, 9u8, verify)?
+        },
+        10u8 => {
+            r.say(b"VerifyBatchedGroupedCiphertext2HandlesValidity")
+            r.zke_process_verify(frame, data, 10u8, verify)?
+        },
+        11u8 => {
+            r.say(b"VerifyGroupedCiphertext3HandlesValidity")
+            r.zke_process_verify(frame, data, 11u8, verify)?
+        },
+        12u8 => {
+            r.say(b"VerifyBatchedGroupedCiphertext3HandlesValidity")
+            r.zke_process_verify(frame, data, 12u8, verify)?
+        },
+        _ => fail INVALID_INSTRUCTION,
+    }
+}
+
+/// Executes a `ZkElGamalProof` native program instruction with full Agave 4.5.2 cryptographic verification.
+///
+/// `disabled` corresponds to `feat_disable_zk_elgamal_proof_program && !feat_reenable_zk_elgamal_proof_program`.
+pub fn Run.zk_elgamal_proof(mut r: Run, store: Store, frame: Frame, data: [u8], disabled: bool) fails { Wrong } {
+    let _ = store
+    r.zke_exec(frame, data, disabled, true)?
+}
+
+/// Trusted fast path for `svm replay` (`Store.trusts_proofs == true`): applies the exact same CU costs,
+/// account layout checks, context-state writes, and `CloseContextState` logic without re-verifying proofs.
+fn Run.zk_proofs(mut r: Run, frame: Frame, data: [u8]) fails { Wrong } {
+    r.zke_exec(frame, data, false, false)?
+}

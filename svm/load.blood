@@ -1,0 +1,4093 @@
+/// Complete, strict, feature-aware Agave v4.5.2 transaction loading & execution engine,
+/// plus System Program and Precompile parity helpers.
+namespace svm
+
+// ============================================================================
+// Exact Agave v4.5.2 Feature Gate First-8-Byte LE `u64` IDs
+// ============================================================================
+
+priv const TXL_FEAT_ENABLE_TX_V1: u64 = 0x9c92e629e8d74f0du64
+priv const TXL_FEAT_INCREASE_TX_V1_LOCK_LIMIT: u64 = 0xd1c6c076ac3fd910u64
+priv const TXL_FEAT_LIMIT_IX_ACCOUNTS: u64 = 0x7428565ab3b6d152u64
+priv const TXL_FEAT_STATIC_IX_LIMIT: u64 = 0xdab5b6a991a03e4bu64
+priv const TXL_FEAT_REQUIRE_STATIC_NONCE: u64 = 0xa9e3bfbaf8d67260u64
+priv const TXL_FEAT_FORMALIZE_LTDS: u64 = 0xe72f76507222e3bbu64
+priv const TXL_FEAT_LTDS_FEE_ONLY: u64 = 0x902a0ec624adfb04u64
+priv const TXL_FEAT_LOADERV3_PD_FLOOR: u64 = 0xb0e642812b3e0576u64
+priv const TXL_FEAT_RELAX_POST_EXEC_RENT: u64 = 0x4153c63f859c899cu64
+priv const TXL_FEAT_RELAX_FEE_PAYER: u64 = 0x39ff54f20ee0791au64
+priv const TXL_FEAT_PRECOMPILE_TO_SVM: u64 = 0x8ef4f4fdbc3d6c85u64
+priv const TXL_FEAT_BLS_VOTE: u64 = 0xe24990064fed4a91u64
+priv const TXL_FEAT_CREATE_ALLOW_PREFUND: u64 = 0x632b9b7c9e9a3257u64
+priv const TXL_FEAT_ENABLE_SECP256R1: u64 = 0xa3a6f94db269070du64
+priv const TXL_FEAT_ED25519_STRICT: u64 = 0x91a7af96555ea309u64
+priv const TXL_FEAT_REMOVE_EXEC_CHECKS: u64 = 0x7864cf278798ebd7u64
+priv const TXL_FEAT_DEPLETE_CU_ON_VM_FAIL: u64 = 0xeee4f782117a3096u64
+priv const TXL_FEAT_DIRECT_ACCOUNT_PTRS: u64 = 0x4326215512ec440cu64
+priv const TXL_FEAT_BLAKE3_SYSCALL: u64 = 0xb70571e63638394du64
+priv const TXL_FEAT_BLAKE3_SYSCALL_ALT: u64 = 0xe994a4b8eeea84f4u64
+priv const TXL_FEAT_ZK_ELGAMAL_ENABLED: u64 = 0x8e1411a93085cb0eu64
+priv const TXL_FEAT_ZK_ELGAMAL_DISABLED: u64 = 0xec3a4c069e71cb0eu64
+priv const TXL_FEAT_ZK_ELGAMAL_REENABLED: u64 = 0x2e9fa2046b77cb0eu64
+
+// ============================================================================
+// Exact Protosol / Agave 4.5.2 TransactionError & InstructionError Constants
+// ============================================================================
+
+priv const TXL_TXERR_OK: u32 = 0u32
+priv const TXL_TXERR_ACCOUNT_LOADED_TWICE: u32 = 2u32
+priv const TXL_TXERR_ACCOUNT_NOT_FOUND: u32 = 3u32
+priv const TXL_TXERR_PROGRAM_ACCOUNT_NOT_FOUND: u32 = 4u32
+priv const TXL_TXERR_INSUFFICIENT_FUNDS_FOR_FEE: u32 = 5u32
+priv const TXL_TXERR_INVALID_ACCOUNT_FOR_FEE: u32 = 6u32
+priv const TXL_TXERR_BLOCKHASH_NOT_FOUND: u32 = 8u32
+priv const TXL_TXERR_INSTRUCTION_ERROR: u32 = 9u32
+priv const TXL_TXERR_SIGNATURE_FAILURE: u32 = 13u32
+priv const TXL_TXERR_INVALID_PROGRAM_FOR_EXECUTION: u32 = 14u32
+priv const TXL_TXERR_SANITIZE_FAILURE: u32 = 15u32
+priv const TXL_TXERR_UNSUPPORTED_VERSION: u32 = 19u32
+priv const TXL_TXERR_TOO_MANY_ACCOUNT_LOCKS: u32 = 23u32
+priv const TXL_TXERR_ALT_NOT_FOUND: u32 = 24u32
+priv const TXL_TXERR_ALT_INVALID_OWNER: u32 = 25u32
+priv const TXL_TXERR_ALT_INVALID_DATA: u32 = 26u32
+priv const TXL_TXERR_ALT_INVALID_INDEX: u32 = 27u32
+priv const TXL_TXERR_DUPLICATE_INSTRUCTION: u32 = 31u32
+priv const TXL_TXERR_INSUFFICIENT_FUNDS_FOR_RENT: u32 = 32u32
+priv const TXL_TXERR_MAX_LOADED_DATA_EXCEEDED: u32 = 33u32
+priv const TXL_TXERR_INVALID_LOADED_DATA_LIMIT: u32 = 34u32
+priv const TXL_TXERR_UNBALANCED_TRANSACTION: u32 = 37u32
+
+priv const TXL_IXERR_INVALID_INSTRUCTION_DATA: u32 = 3u32
+priv const TXL_IXERR_CUSTOM: u32 = 26u32
+
+// Limits & constants matching Agave v4.5.2.
+priv const TXL_LEGACY_MAX_BYTES: u64 = 1232u64
+priv const TXL_V1_MAX_BYTES: u64 = 4096u64
+priv const TXL_V1_MAX_SIGS: u64 = 12u64
+priv const TXL_V1_MAX_KEYS: u64 = 96u64
+priv const TXL_DEFAULT_LOCK_LIMIT: u64 = 64u64
+priv const TXL_V1_INCREASED_LOCK_LIMIT: u64 = 96u64
+priv const TXL_MAX_INSTRUCTIONS: u64 = 64u64
+priv const TXL_MAX_IX_ACCOUNTS: u64 = 255u64
+priv const TXL_MAX_CU_LIMIT: u64 = 1_400_000u64
+priv const TXL_DEFAULT_IX_CU: u64 = 200_000u64
+priv const TXL_DEFAULT_BUILTIN_CU: u64 = 3_000u64
+priv const TXL_MAX_LOADED_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const TXL_MIN_HEAP_BYTES: u64 = 32u64 * 1024u64
+priv const TXL_MAX_HEAP_BYTES: u64 = 256u64 * 1024u64
+priv const TXL_ACCOUNT_BASE_SIZE: u64 = 64u64
+priv const TXL_ALT_BASE_SIZE: u64 = 8248u64
+priv const TXL_ALT_META_SIZE: u64 = 56u64
+priv const TXL_PROGRAMDATA_META_SIZE: u64 = 45u64
+priv const TXL_NONCE_SIZE: u64 = 80u64
+priv const TXL_MAX_BLOCKHASH_AGE: u64 = 151u64
+priv const TXL_SYSTEM_CU_COST: u64 = 150u64
+priv const TXL_COMPUTE_BUDGET_CU_COST: u64 = 150u64
+priv const TXL_MAX_ACCOUNT_DATA: u64 = 10u64 * 1024u64 * 1024u64
+
+priv const TXL_ZK_ELGAMAL: Key = ZK_PROOFS
+
+// System custom errors & extra InstructionError codes not named in `wrong.blood`.
+priv const TXL_SYS_IN_USE: Wrong = custom(0)
+priv const TXL_SYS_NEGATIVE: Wrong = custom(1)
+priv const TXL_SYS_BAD_LENGTH: Wrong = custom(3)
+priv const TXL_SYS_SEED_MISMATCH: Wrong = custom(5)
+priv const TXL_SYS_NO_BLOCKHASHES: Wrong = custom(6)
+priv const TXL_SYS_NONCE_FRESH: Wrong = custom(7)
+priv const TXL_WRONG_EXEC_DATA: Wrong = Wrong { number: 26, code: 0 }
+priv const TXL_WRONG_EXEC_LAMPORTS: Wrong = Wrong { number: 27, code: 0 }
+
+// ============================================================================
+// Public Configuration & Output Types
+// ============================================================================
+
+/// Feature-gate snapshot controlling exact Agave v4.5.2 transaction, System, and Precompile semantics.
+pub struct TxFeatures {
+    enable_tx_v1: bool = true
+    increase_tx_v1_account_lock_limit: bool = false
+    limit_instruction_accounts: bool = true
+    static_instruction_limit: bool = true
+    require_static_nonce_account: bool = true
+    formalize_loaded_transaction_data_size: bool = true
+    define_ltds_fee_only_semantics: bool = true
+    loaderv3_programdata_size_floor: bool = true
+    relax_post_exec_min_balance_check: bool = true
+    relax_fee_payer_constraint: bool = false
+    move_precompile_verification_to_svm: bool = true
+    bls_pubkey_management_in_vote_account: bool = true
+    create_account_allow_prefund: bool = true
+    enable_secp256r1_precompile: bool = true
+    ed25519_precompile_verify_strict: bool = true
+    remove_accounts_executable_flag_checks: bool = true
+    deplete_cu_meter_on_vm_failure: bool = true
+    direct_account_pointers: bool = true
+    blake3_syscall_enabled: bool = false
+    zk_elgamal_enabled: bool = true
+    zk_elgamal_disabled: bool = true
+    zk_elgamal_reenabled: bool = true
+    raw_features: Vec<u64> = []
+}
+
+priv fn txl_has_feat(features: [u64], id: u64) -> bool {
+    for f in features { if f == id { return true } }
+    false
+}
+
+/// Builds a `TxFeatures` snapshot strictly from a list of active first-8-byte LE `u64` feature IDs
+/// in a single linear pass.
+pub fn tx_features_from_list(features: [u64]) -> TxFeatures {
+    let tf = TxFeatures {
+        enable_tx_v1: false,
+        increase_tx_v1_account_lock_limit: false,
+        limit_instruction_accounts: false,
+        static_instruction_limit: false,
+        require_static_nonce_account: false,
+        formalize_loaded_transaction_data_size: false,
+        define_ltds_fee_only_semantics: false,
+        loaderv3_programdata_size_floor: false,
+        relax_post_exec_min_balance_check: false,
+        relax_fee_payer_constraint: false,
+        move_precompile_verification_to_svm: false,
+        bls_pubkey_management_in_vote_account: false,
+        create_account_allow_prefund: false,
+        enable_secp256r1_precompile: false,
+        ed25519_precompile_verify_strict: false,
+        remove_accounts_executable_flag_checks: false,
+        deplete_cu_meter_on_vm_failure: false,
+        direct_account_pointers: false,
+        blake3_syscall_enabled: false,
+        zk_elgamal_enabled: false,
+        zk_elgamal_disabled: false,
+        zk_elgamal_reenabled: false,
+        raw_features: features.to_vec(),
+    }
+    for f in features {
+        match f {
+            TXL_FEAT_ENABLE_TX_V1 => { tf.enable_tx_v1 = true },
+            TXL_FEAT_INCREASE_TX_V1_LOCK_LIMIT => { tf.increase_tx_v1_account_lock_limit = true },
+            TXL_FEAT_LIMIT_IX_ACCOUNTS => { tf.limit_instruction_accounts = true },
+            TXL_FEAT_STATIC_IX_LIMIT => { tf.static_instruction_limit = true },
+            TXL_FEAT_REQUIRE_STATIC_NONCE => { tf.require_static_nonce_account = true },
+            TXL_FEAT_FORMALIZE_LTDS => { tf.formalize_loaded_transaction_data_size = true },
+            TXL_FEAT_LTDS_FEE_ONLY => { tf.define_ltds_fee_only_semantics = true },
+            TXL_FEAT_LOADERV3_PD_FLOOR => { tf.loaderv3_programdata_size_floor = true },
+            TXL_FEAT_RELAX_POST_EXEC_RENT => { tf.relax_post_exec_min_balance_check = true },
+            TXL_FEAT_RELAX_FEE_PAYER => { tf.relax_fee_payer_constraint = true },
+            TXL_FEAT_PRECOMPILE_TO_SVM => { tf.move_precompile_verification_to_svm = true },
+            TXL_FEAT_BLS_VOTE => { tf.bls_pubkey_management_in_vote_account = true },
+            TXL_FEAT_CREATE_ALLOW_PREFUND => { tf.create_account_allow_prefund = true },
+            TXL_FEAT_ENABLE_SECP256R1 => { tf.enable_secp256r1_precompile = true },
+            TXL_FEAT_ED25519_STRICT => { tf.ed25519_precompile_verify_strict = true },
+            TXL_FEAT_REMOVE_EXEC_CHECKS => { tf.remove_accounts_executable_flag_checks = true },
+            TXL_FEAT_DEPLETE_CU_ON_VM_FAIL => { tf.deplete_cu_meter_on_vm_failure = true },
+            TXL_FEAT_DIRECT_ACCOUNT_PTRS => { tf.direct_account_pointers = true },
+            TXL_FEAT_BLAKE3_SYSCALL | TXL_FEAT_BLAKE3_SYSCALL_ALT => { tf.blake3_syscall_enabled = true },
+            TXL_FEAT_ZK_ELGAMAL_ENABLED => { tf.zk_elgamal_enabled = true },
+            TXL_FEAT_ZK_ELGAMAL_DISABLED => { tf.zk_elgamal_disabled = true },
+            TXL_FEAT_ZK_ELGAMAL_REENABLED => { tf.zk_elgamal_reenabled = true },
+            _ => {},
+        }
+    }
+    tf
+}
+
+/// Returns the Agave v4.5.2 mainnet default `TxFeatures` snapshot (with complete `raw_features`
+/// so Vote, Loaders v1-v4, System, Precompile, and ZkElGamal dispatch all stay consistent).
+pub fn tx_features_mainnet() -> TxFeatures {
+    tx_features_from_list([
+        // Transaction & SVM features active on mainnet epoch 1129+
+        TXL_FEAT_ENABLE_TX_V1,
+        TXL_FEAT_LIMIT_IX_ACCOUNTS,
+        TXL_FEAT_STATIC_IX_LIMIT,
+        TXL_FEAT_REQUIRE_STATIC_NONCE,
+        TXL_FEAT_FORMALIZE_LTDS,
+        TXL_FEAT_LTDS_FEE_ONLY,
+        TXL_FEAT_LOADERV3_PD_FLOOR,
+        TXL_FEAT_RELAX_POST_EXEC_RENT,
+        TXL_FEAT_PRECOMPILE_TO_SVM,
+        TXL_FEAT_BLS_VOTE,
+        TXL_FEAT_CREATE_ALLOW_PREFUND,
+        TXL_FEAT_ENABLE_SECP256R1,
+        TXL_FEAT_ED25519_STRICT,
+        TXL_FEAT_REMOVE_EXEC_CHECKS,
+        TXL_FEAT_DEPLETE_CU_ON_VM_FAIL,
+        TXL_FEAT_DIRECT_ACCOUNT_PTRS,
+        TXL_FEAT_ZK_ELGAMAL_ENABLED,
+        TXL_FEAT_ZK_ELGAMAL_DISABLED,
+        TXL_FEAT_ZK_ELGAMAL_REENABLED,
+        // Vote alpenglow + custom_commission_collector (SIMD-0232)
+        0xb2513619e40fef85u64, // alpenglow (migrated at slot 459,648,000)
+        0x1dd8741ccebef821u64,
+        // Loader v3 active mainnet features
+        0x9f4323f726178849u64, // enable_bpf_loader_set_authority_checked_ix
+        0x0aa7b29de47f96cbu64, // loader_v3_set_program_data_to_elf_length (SIMD-0433)
+        0xbe56a012b91e1808u64, // loader_v3_minimum_extend_program_size (SIMD-0431)
+        0xb0399cb49a7f7396u64, // disable_sbpf_v0_v1_v2_deployment (SIMD-0500)
+        0xefc2cb9c2b40f3ffu64, // enable_sbpf_v1
+        0x408e6a8a269a6ad1u64, // enable_sbpf_v2
+        0x0f1fc5fdd7907244u64, // enable_sbpf_v3
+    ])
+}
+
+/// Per-transaction execution configuration passed to `Bank.execute_tx_strict`.
+pub struct TxExecConfig {
+    features: TxFeatures
+    blockhash_queue: Vec<(Key, u64)>
+    rbh_lamports_per_signature: u64 = 5000
+    lamports_per_signature: u64 = 5000
+    total_epoch_stake: u64 = 0
+    commit_to_store: bool = true
+    verify_signatures: bool = false
+    record_outputs: bool = true
+    cached_rent: Option<RentSysvar> = .None
+    record_results: bool = false
+}
+
+/// Compact execution delta produced by `execute_tx_strict_readonly` / `execute_tx_strict_inline`
+/// for parallel Sealevel waves and fast full-replay execution.
+pub struct StrictTxDelta {
+    executed: bool
+    txn_error: u32
+    sig_count: u64
+    transaction_fee: u64
+    prioritization_fee: u64
+    incinerator_modified: bool
+    writes: Vec<(Key, Account)>
+    bres_entry: Vec<u8> = []
+}
+
+/// Full execution result produced by `Bank.execute_tx_strict`, matching Agave 4.5.2 / protosol `TxnResult`.
+pub struct TxExecOutput {
+    executed: bool
+    txn_error: u32
+    instruction_error: u32
+    instruction_error_index: u32
+    custom_error: u32
+    return_data: Vec<u8>
+    executed_units: u64
+    depleted_units: u64
+    transaction_fee: u64
+    prioritization_fee: u64
+    loaded_accounts_data_size: u64
+    modified_accounts: Vec<(Key, Account)>
+    rollback_accounts: Vec<(Key, Account)>
+    sig_count: u64
+    cu_avail: u64 = 0
+    ed25519_sigs: u64 = 0
+    secp256k1_sigs: u64 = 0
+    secp256r1_sigs: u64 = 0
+    ix_data_bytes: u64 = 0
+    allocated_bytes: u64 = 0
+    write_keys: Vec<Key> = []
+    precompile_error: bool = false
+}
+
+/// Converts internal `Wrong` to exact Agave v4.5.2 / protosol `(instruction_error, custom_error)` codes.
+/// Properly accounts for `Custom(u32)` at code 26 and `BorshIoError` at code 45 (discriminant 44).
+pub fn wrong_to_protosol_code(w: Wrong) -> (u32, u32) {
+    if w.number == CUSTOM {
+        return (TXL_IXERR_CUSTOM, w.code)
+    }
+    let n = w.number.to_u32()
+    if n < 25u32 {
+        return (n + 1u32, 0u32)
+    }
+    if n <= 42u32 {
+        return (n + 2u32, 0u32)
+    }
+    if n <= 51u32 {
+        return (n + 3u32, 0u32)
+    }
+    if n == 52u32 {
+        return (45u32, 0u32)
+    }
+    (n + 1u32, 0u32)
+}
+
+priv fn txl_unprocessed(txn_error: u32, ix_err: u32, ix_idx: u32, custom_err: u32) -> TxExecOutput {
+    TxExecOutput {
+        executed: false,
+        txn_error,
+        instruction_error: ix_err,
+        instruction_error_index: ix_idx,
+        custom_error: custom_err,
+        return_data: [],
+        executed_units: 0,
+        depleted_units: 0,
+        transaction_fee: 0,
+        prioritization_fee: 0,
+        loaded_accounts_data_size: 0,
+        modified_accounts: [],
+        rollback_accounts: [],
+        sig_count: 0,
+    }
+}
+
+// ============================================================================
+// Pure-Blood Strict Precompile Verifiers (`Ed25519`, `Secp256k1`, `Secp256r1`)
+// ============================================================================
+
+priv const TXL_PC_CURRENT_IX: u16 = 0xffffu16
+
+// Ed25519 curve constants.
+priv const TXL_ED_P: [u64; 4] = [0xffffffffffffffedu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffffffffffffu64]
+priv const TXL_ED_P_MINUS_1: [u64; 4] = [0xffffffffffffffecu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffffffffffffu64]
+priv const TXL_ED_L: [u64; 4] = [0x5812631a5cf5d3edu64, 0x14def9dea2f79cd6u64, 0x0000000000000000u64, 0x1000000000000000u64]
+priv const TXL_U256_ZERO: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+priv const TXL_U256_ONE: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+
+/// Compressed Edwards25519 identity point (y = 1, x = 0).
+priv const TXL_ED_IDENTITY: [u8; 32] = [
+    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// Compressed Edwards25519 canonical basepoint B (y = 4/5 mod p, x positive/even).
+priv const TXL_ED_BASEPOINT: [u8; 32] = [
+    0x58u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8,
+    0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8,
+    0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8,
+    0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8,
+]
+
+/// Scalar 8 in 32-byte little-endian form for algebraic small-order check `[8]A == I`.
+priv const TXL_ED_SCALAR_8: [u8; 32] = [
+    8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// The 8 canonical encodings of the order-8 torsion subgroup of Edwards25519 (SIMD-0376 / solana-ed25519).
+priv const TXL_ED_SMALL_ORDER: [[u8; 32]; 8] = [
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80],
+    [0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    [0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05],
+    [0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x85],
+    [0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a],
+    [0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0xfa],
+    [0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f],
+]
+
+priv struct TxlMontMod {
+    m: [u64; 4]
+    m_inv: u64
+    one: [u64; 4]
+    r2: [u64; 4]
+    m_minus_2: [u64; 4]
+}
+
+priv struct TxlCurve {
+    fp: TxlMontMod
+    fn_mod: TxlMontMod
+    a_m: [u64; 4]
+    b_m: [u64; 4]
+    gx_m: [u64; 4]
+    gy_m: [u64; 4]
+    sqrt_exp: [u64; 4]
+}
+
+@derive(Copy)
+priv struct TxlJacPoint {
+    x: [u64; 4]
+    y: [u64; 4]
+    z: [u64; 4]
+    inf: bool
+}
+
+priv const TXL_K256_P: TxlMontMod = TxlMontMod {
+    m: [0xfffffffefffffc2fu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64],
+    m_inv: 0xd838091dd2253531u64,
+    one: [0x00000001000003d1u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64],
+    r2: [0x000007a2000e90a1u64, 0x0000000000000001u64, 0x0000000000000000u64, 0x0000000000000000u64],
+    m_minus_2: [0xfffffffefffffc2du64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64],
+}
+
+priv const TXL_K256_N: TxlMontMod = TxlMontMod {
+    m: [0xbfd25e8cd0364141u64, 0xbaaedce6af48a03bu64, 0xfffffffffffffffeu64, 0xffffffffffffffffu64],
+    m_inv: 0x4b0dff665588b13fu64,
+    one: [0x402da1732fc9bebfu64, 0x4551231950b75fc4u64, 0x0000000000000001u64, 0x0000000000000000u64],
+    r2: [0x896cf21467d7d140u64, 0x741496c20e7cf878u64, 0xe697f5e45bcd07c6u64, 0x9d671cd581c69bc5u64],
+    m_minus_2: [0xbfd25e8cd036413fu64, 0xbaaedce6af48a03bu64, 0xfffffffffffffffeu64, 0xffffffffffffffffu64],
+}
+
+priv const TXL_K256_SQRT_EXP: [u64; 4] = [0xffffffffbfffff0cu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x3fffffffffffffffu64]
+priv const TXL_K256_GX: [u64; 4] = [0x59f2815b16f81798u64, 0x029bfcdb2dce28d9u64, 0x55a06295ce870b07u64, 0x79be667ef9dcbbacu64]
+priv const TXL_K256_GY: [u64; 4] = [0x9c47d08ffb10d4b8u64, 0xfd17b448a6855419u64, 0x5da4fbfc0e1108a8u64, 0x483ada7726a3c465u64]
+
+priv const TXL_P256_P: TxlMontMod = TxlMontMod {
+    m: [0xffffffffffffffffu64, 0x00000000ffffffffu64, 0x0000000000000000u64, 0xffffffff00000001u64],
+    m_inv: 0x0000000000000001u64,
+    one: [0x0000000000000001u64, 0xffffffff00000000u64, 0xffffffffffffffffu64, 0x00000000fffffffeu64],
+    r2: [0x0000000000000003u64, 0xfffffffbffffffffu64, 0xfffffffffffffffeu64, 0x00000004fffffffdu64],
+    m_minus_2: [0xfffffffffffffffdu64, 0x00000000ffffffffu64, 0x0000000000000000u64, 0xffffffff00000001u64],
+}
+
+priv const TXL_P256_N: TxlMontMod = TxlMontMod {
+    m: [0xf3b9cac2fc632551u64, 0xbce6faada7179e84u64, 0xffffffffffffffffu64, 0xffffffff00000000u64],
+    m_inv: 0xccd1c8aaee00bc4fu64,
+    one: [0x0c46353d039cdaafu64, 0x4319055258e8617bu64, 0x0000000000000000u64, 0x00000000ffffffffu64],
+    r2: [0x83244c95be79eea2u64, 0x4699799c49bd6fa6u64, 0x2845b2392b6bec59u64, 0x66e12d94f3d95620u64],
+    m_minus_2: [0xf3b9cac2fc63254fu64, 0xbce6faada7179e84u64, 0xffffffffffffffffu64, 0xffffffff00000000u64],
+}
+
+priv const TXL_P256_HALF_N: [u64; 4] = [0x79dce5617e3192a8u64, 0xde737d56d38bcf42u64, 0x7fffffffffffffffu64, 0x7fffffff80000000u64]
+priv const TXL_P256_SQRT_EXP: [u64; 4] = [0x0000000000000000u64, 0x0000000040000000u64, 0x4000000000000000u64, 0x3fffffffc0000000u64]
+priv const TXL_P256_A: [u64; 4] = [0xfffffffffffffffcu64, 0x00000000ffffffffu64, 0x0000000000000000u64, 0xffffffff00000001u64]
+priv const TXL_P256_B: [u64; 4] = [0x3bce3c3e27d2604bu64, 0x651d06b0cc53b0f6u64, 0xb3ebbd55769886bcu64, 0x5ac635d8aa3a93e7u64]
+priv const TXL_P256_GX: [u64; 4] = [0xf4a13945d898c296u64, 0x77037d812deb33a0u64, 0xf8bce6e563a440f2u64, 0x6b17d1f2e12c4247u64]
+priv const TXL_P256_GY: [u64; 4] = [0xcbb6406837bf51f5u64, 0x2bce33576b315eceu64, 0x8ee7eb4a7c0f9e16u64, 0x4fe342e2fe1a7f9bu64]
+
+@inline
+priv fn txl_u256_is_zero(a: [u64; 4]) -> bool {
+    (a[0] | a[1] | a[2] | a[3]) == 0
+}
+
+@inline
+priv fn txl_u256_cmp(a: [u64; 4], b: [u64; 4]) -> i64 {
+    let i: u64 = 4
+    while i > 0 {
+        i -= 1
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    0
+}
+
+@inline @overflow(wrap)
+priv fn txl_u256_add_carry(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+    let (s0, c0) = std.u64.carrying_add(a[0], b[0], false)
+    let (s1, c1) = std.u64.carrying_add(a[1], b[1], c0)
+    let (s2, c2) = std.u64.carrying_add(a[2], b[2], c1)
+    let (s3, c3) = std.u64.carrying_add(a[3], b[3], c2)
+    ([s0, s1, s2, s3], c3)
+}
+
+@inline @overflow(wrap)
+priv fn txl_u256_sub_borrow(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+    let (d0, b0) = std.u64.borrowing_sub(a[0], b[0], false)
+    let (d1, b1) = std.u64.borrowing_sub(a[1], b[1], b0)
+    let (d2, b2) = std.u64.borrowing_sub(a[2], b[2], b1)
+    let (d3, b3) = std.u64.borrowing_sub(a[3], b[3], b2)
+    ([d0, d1, d2, d3], b3)
+}
+
+@inline @overflow(wrap)
+priv fn txl_u256_add_raw(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (s, _) = txl_u256_add_carry(a, b)
+    s
+}
+
+@inline @overflow(wrap)
+priv fn txl_u256_sub_raw(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (d, _) = txl_u256_sub_borrow(a, b)
+    d
+}
+
+priv fn txl_load_u64_be(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 56)
+        | (b[at + 1].to_u64() << 48)
+        | (b[at + 2].to_u64() << 40)
+        | (b[at + 3].to_u64() << 32)
+        | (b[at + 4].to_u64() << 24)
+        | (b[at + 5].to_u64() << 16)
+        | (b[at + 6].to_u64() << 8)
+        | b[at + 7].to_u64()
+}
+
+priv fn txl_store_u64_be(mut dst: [u8], at: u64, v: u64) {
+    dst[at] = ((v >> 56) & 0xff).to_u8()
+    dst[at + 1] = ((v >> 48) & 0xff).to_u8()
+    dst[at + 2] = ((v >> 40) & 0xff).to_u8()
+    dst[at + 3] = ((v >> 32) & 0xff).to_u8()
+    dst[at + 4] = ((v >> 24) & 0xff).to_u8()
+    dst[at + 5] = ((v >> 16) & 0xff).to_u8()
+    dst[at + 6] = ((v >> 8) & 0xff).to_u8()
+    dst[at + 7] = (v & 0xff).to_u8()
+}
+
+priv fn txl_be_to_u256(b: [u8]) -> [u64; 4] {
+    [
+        txl_load_u64_be(b, 24),
+        txl_load_u64_be(b, 16),
+        txl_load_u64_be(b, 8),
+        txl_load_u64_be(b, 0),
+    ]
+}
+
+priv fn txl_u256_to_be(x: [u64; 4], mut dst: [u8], at: u64) {
+    txl_store_u64_be(mut dst, at, x[3])
+    txl_store_u64_be(mut dst, at + 8, x[2])
+    txl_store_u64_be(mut dst, at + 16, x[1])
+    txl_store_u64_be(mut dst, at + 24, x[0])
+}
+
+@inline
+priv fn txl_u256_bit(x: [u64; 4], bit: u64) -> bool {
+    ((x[bit / 64] >> (bit % 64)) & 1u64) == 1u64
+}
+
+@inline
+priv fn txl_u256_reduce_once(x: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    if txl_u256_cmp(x, m) >= 0 { txl_u256_sub_raw(x, m) } else { x }
+}
+
+@overflow(wrap)
+priv fn txl_mont_mul(a: [u64; 4], b: [u64; 4], md: TxlMontMod) -> [u64; 4] {
+    let t: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let m = md.m
+    for i in 0..4 {
+        let ai = a[i]
+        let carry: u64 = 0
+        for j in 0..4 {
+            let prod = ai.mul_wide(b[j])
+            let (s1, c1) = std.u64.carrying_add(t[j], prod.lo, false)
+            let (s2, c2) = std.u64.carrying_add(s1, carry, false)
+            t[j] = s2
+            carry = prod.hi + (if c1 { 1u64 } else { 0u64 }) + (if c2 { 1u64 } else { 0u64 })
+        }
+        let (t4_new, c_top) = std.u64.carrying_add(t[4], carry, false)
+        t[4] = t4_new
+        let t5: u64 = if c_top { 1u64 } else { 0u64 }
+
+        let u = t[0] * md.m_inv
+        let p0 = u.mul_wide(m[0])
+        let (_, c0) = std.u64.carrying_add(t[0], p0.lo, false)
+        let carry2 = p0.hi + (if c0 { 1u64 } else { 0u64 })
+        for j in 1..4 {
+            let prod = u.mul_wide(m[j])
+            let (s1, c1) = std.u64.carrying_add(t[j], prod.lo, false)
+            let (s2, c2) = std.u64.carrying_add(s1, carry2, false)
+            t[j - 1] = s2
+            carry2 = prod.hi + (if c1 { 1u64 } else { 0u64 }) + (if c2 { 1u64 } else { 0u64 })
+        }
+        let (s4, c4) = std.u64.carrying_add(t[4], carry2, false)
+        t[3] = s4
+        t[4] = t5 + (if c4 { 1u64 } else { 0u64 })
+    }
+    let out: [u64; 4] = [t[0], t[1], t[2], t[3]]
+    if t[4] != 0 || txl_u256_cmp(out, m) >= 0 {
+        out = txl_u256_sub_raw(out, m)
+    }
+    out
+}
+
+@inline
+priv fn txl_mont_sq(a: [u64; 4], md: TxlMontMod) -> [u64; 4] { txl_mont_mul(a, a, md) }
+
+@inline
+priv fn txl_mont_to(x: [u64; 4], md: TxlMontMod) -> [u64; 4] { txl_mont_mul(x, md.r2, md) }
+
+@inline
+priv fn txl_mont_from(x: [u64; 4], md: TxlMontMod) -> [u64; 4] { txl_mont_mul(x, TXL_U256_ONE, md) }
+
+@inline
+priv fn txl_mont_add(a: [u64; 4], b: [u64; 4], md: TxlMontMod) -> [u64; 4] {
+    let (s, carry) = txl_u256_add_carry(a, b)
+    if carry || txl_u256_cmp(s, md.m) >= 0 { txl_u256_sub_raw(s, md.m) } else { s }
+}
+
+@inline
+priv fn txl_mont_sub(a: [u64; 4], b: [u64; 4], md: TxlMontMod) -> [u64; 4] {
+    let (d, borrow) = txl_u256_sub_borrow(a, b)
+    if borrow { txl_u256_add_raw(d, md.m) } else { d }
+}
+
+@inline
+priv fn txl_mont_neg(a: [u64; 4], md: TxlMontMod) -> [u64; 4] {
+    if txl_u256_is_zero(a) { a } else { txl_u256_sub_raw(md.m, a) }
+}
+
+@inline
+priv fn txl_mont_double(a: [u64; 4], md: TxlMontMod) -> [u64; 4] { txl_mont_add(a, a, md) }
+
+priv fn txl_mont_pow(base_m: [u64; 4], exp: [u64; 4], md: TxlMontMod) -> [u64; 4] {
+    let acc = md.one
+    let bit: u64 = 256
+    while bit > 0 {
+        bit -= 1
+        acc = txl_mont_sq(acc, md)
+        if txl_u256_bit(exp, bit) {
+            acc = txl_mont_mul(acc, base_m, md)
+        }
+    }
+    acc
+}
+
+priv fn txl_mont_inv(a_m: [u64; 4], md: TxlMontMod) -> [u64; 4] {
+    txl_mont_pow(a_m, md.m_minus_2, md)
+}
+
+priv fn txl_k256_curve() -> TxlCurve {
+    TxlCurve {
+        fp: TXL_K256_P,
+        fn_mod: TXL_K256_N,
+        a_m: TXL_U256_ZERO,
+        b_m: txl_mont_to([7u64, 0u64, 0u64, 0u64], TXL_K256_P),
+        gx_m: txl_mont_to(TXL_K256_GX, TXL_K256_P),
+        gy_m: txl_mont_to(TXL_K256_GY, TXL_K256_P),
+        sqrt_exp: TXL_K256_SQRT_EXP,
+    }
+}
+
+priv fn txl_p256_curve() -> TxlCurve {
+    TxlCurve {
+        fp: TXL_P256_P,
+        fn_mod: TXL_P256_N,
+        a_m: txl_mont_to(TXL_P256_A, TXL_P256_P),
+        b_m: txl_mont_to(TXL_P256_B, TXL_P256_P),
+        gx_m: txl_mont_to(TXL_P256_GX, TXL_P256_P),
+        gy_m: txl_mont_to(TXL_P256_GY, TXL_P256_P),
+        sqrt_exp: TXL_P256_SQRT_EXP,
+    }
+}
+
+priv fn txl_jac_inf() -> TxlJacPoint {
+    TxlJacPoint { x: TXL_U256_ZERO, y: TXL_U256_ZERO, z: TXL_U256_ZERO, inf: true }
+}
+
+priv fn txl_jac_double(p: TxlJacPoint, c: TxlCurve) -> TxlJacPoint {
+    if p.inf || txl_u256_is_zero(p.y) || txl_u256_is_zero(p.z) { return txl_jac_inf() }
+    let fp = c.fp
+    let y2 = txl_mont_sq(p.y, fp)
+    let xy2 = txl_mont_mul(p.x, y2, fp)
+    let s = txl_mont_double(txl_mont_double(xy2, fp), fp)
+    let x2 = txl_mont_sq(p.x, fp)
+    let three_x2 = txl_mont_add(txl_mont_double(x2, fp), x2, fp)
+    let m = if txl_u256_is_zero(c.a_m) {
+        three_x2
+    } else {
+        let z2 = txl_mont_sq(p.z, fp)
+        let z4 = txl_mont_sq(z2, fp)
+        txl_mont_add(three_x2, txl_mont_mul(c.a_m, z4, fp), fp)
+    }
+    let m2 = txl_mont_sq(m, fp)
+    let x3 = txl_mont_sub(m2, txl_mont_double(s, fp), fp)
+    let y4 = txl_mont_sq(y2, fp)
+    let eight_y4 = txl_mont_double(txl_mont_double(txl_mont_double(y4, fp), fp), fp)
+    let y3 = txl_mont_sub(txl_mont_mul(m, txl_mont_sub(s, x3, fp), fp), eight_y4, fp)
+    let z3 = txl_mont_double(txl_mont_mul(p.y, p.z, fp), fp)
+    TxlJacPoint { x: x3, y: y3, z: z3, inf: txl_u256_is_zero(z3) }
+}
+
+priv fn txl_jac_add(p1: TxlJacPoint, p2: TxlJacPoint, c: TxlCurve) -> TxlJacPoint {
+    if p1.inf { return p2 }
+    if p2.inf { return p1 }
+    let fp = c.fp
+    let z1z1 = txl_mont_sq(p1.z, fp)
+    let z2z2 = txl_mont_sq(p2.z, fp)
+    let u1 = txl_mont_mul(p1.x, z2z2, fp)
+    let u2 = txl_mont_mul(p2.x, z1z1, fp)
+    let s1 = txl_mont_mul(p1.y, txl_mont_mul(p2.z, z2z2, fp), fp)
+    let s2 = txl_mont_mul(p2.y, txl_mont_mul(p1.z, z1z1, fp), fp)
+    if u1 == u2 {
+        if s1 == s2 { return txl_jac_double(p1, c) }
+        return txl_jac_inf()
+    }
+    let h = txl_mont_sub(u2, u1, fp)
+    let r = txl_mont_sub(s2, s1, fp)
+    let h2 = txl_mont_sq(h, fp)
+    let h3 = txl_mont_mul(h, h2, fp)
+    let u1h2 = txl_mont_mul(u1, h2, fp)
+    let r2 = txl_mont_sq(r, fp)
+    let x3 = txl_mont_sub(txl_mont_sub(r2, h3, fp), txl_mont_double(u1h2, fp), fp)
+    let y3 = txl_mont_sub(txl_mont_mul(r, txl_mont_sub(u1h2, x3, fp), fp), txl_mont_mul(s1, h3, fp), fp)
+    let z3 = txl_mont_mul(txl_mont_mul(p1.z, p2.z, fp), h, fp)
+    TxlJacPoint { x: x3, y: y3, z: z3, inf: txl_u256_is_zero(z3) }
+}
+
+priv fn txl_jac_mul2(u1: [u64; 4], p1: TxlJacPoint, u2: [u64; 4], p2: TxlJacPoint, c: TxlCurve) -> TxlJacPoint {
+    let p12 = txl_jac_add(p1, p2, c)
+    let acc = txl_jac_inf()
+    let bit: u64 = 256
+    while bit > 0 {
+        bit -= 1
+        acc = txl_jac_double(acc, c)
+        let b1 = txl_u256_bit(u1, bit)
+        let b2 = txl_u256_bit(u2, bit)
+        if b1 && b2 {
+            acc = txl_jac_add(acc, p12, c)
+        } else if b1 {
+            acc = txl_jac_add(acc, p1, c)
+        } else if b2 {
+            acc = txl_jac_add(acc, p2, c)
+        }
+    }
+    acc
+}
+
+priv fn txl_decompress_y_m(x_m: [u64; 4], odd_y: bool, c: TxlCurve) -> Option<[u64; 4]> {
+    let fp = c.fp
+    let x2 = txl_mont_sq(x_m, fp)
+    let x3 = txl_mont_mul(x2, x_m, fp)
+    let rhs = if txl_u256_is_zero(c.a_m) {
+        txl_mont_add(x3, c.b_m, fp)
+    } else {
+        txl_mont_add(txl_mont_add(x3, txl_mont_mul(c.a_m, x_m, fp), fp), c.b_m, fp)
+    }
+    let y_m = txl_mont_pow(rhs, c.sqrt_exp, fp)
+    if txl_mont_sq(y_m, fp) != rhs { return .None }
+    let y_std = txl_mont_from(y_m, fp)
+    let is_odd = (y_std[0] & 1u64) == 1u64
+    if is_odd != odd_y { y_m = txl_mont_neg(y_m, fp) }
+    .Some(y_m)
+}
+
+/// Checks whether a 32-byte compressed Edwards25519 encoding is canonical and NOT one of the 8 small-order points.
+priv fn txl_ed_accepts_point_encoding(bytes: [u8]) -> bool {
+    let sign_bit = bytes[31] >> 7
+    let y_le: [u64; 4] = [
+        std.bytes.load_u64_le(bytes, 0),
+        std.bytes.load_u64_le(bytes, 8),
+        std.bytes.load_u64_le(bytes, 16),
+        std.bytes.load_u64_le(bytes, 24) & 0x7fff_ffff_ffff_ffffu64,
+    ]
+    if txl_u256_cmp(y_le, TXL_ED_P) >= 0 { return false }
+    // Non-canonical negative zero x = 0 occurs at y = 1 and y = p - 1 with sign_bit = 1.
+    if sign_bit == 1 && (y_le == TXL_U256_ONE || y_le == TXL_ED_P_MINUS_1) { return false }
+    for small in TXL_ED_SMALL_ORDER {
+        if std.bytes.eq(bytes, small) { return false }
+    }
+    true
+}
+
+/// Reduces a 64-byte little-endian SHA-512 digest modulo the Ed25519 group order `L`.
+@overflow(wrap)
+priv fn txl_ed_reduce_sha512_mod_l(digest: [u8; 64]) -> [u8; 32] {
+    let rem: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let bit: u64 = 512
+    while bit > 0 {
+        bit -= 1
+        let b = ((digest[bit / 8] >> (bit % 8).to_u8()) & 1u8).to_u64()
+        let c0 = rem[0] >> 63
+        let c1 = rem[1] >> 63
+        let c2 = rem[2] >> 63
+        let c3 = rem[3] >> 63
+        rem[0] = (rem[0] << 1) | b
+        rem[1] = (rem[1] << 1) | c0
+        rem[2] = (rem[2] << 1) | c1
+        rem[3] = (rem[3] << 1) | c2
+        rem[4] = (rem[4] << 1) | c3
+
+        let ge = if rem[4] > 0 {
+            true
+        } else {
+            txl_u256_cmp([rem[0], rem[1], rem[2], rem[3]], TXL_ED_L) >= 0
+        }
+        if ge {
+            let (d0, b0) = std.u64.borrowing_sub(rem[0], TXL_ED_L[0], false)
+            let (d1, b1) = std.u64.borrowing_sub(rem[1], TXL_ED_L[1], b0)
+            let (d2, b2) = std.u64.borrowing_sub(rem[2], TXL_ED_L[2], b1)
+            let (d3, b3) = std.u64.borrowing_sub(rem[3], TXL_ED_L[3], b2)
+            let (d4, _) = std.u64.borrowing_sub(rem[4], 0u64, b3)
+            rem = [d0, d1, d2, d3, d4]
+        }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..4 {
+        std.bytes.store_u64_le_slice(mut out, i * 8, rem[i])
+    }
+    out
+}
+
+/// Exact Agave 4.5.2 `solana_ed25519::VerificationKey::verify_dalek` (accept/reject identical to
+/// `ed25519-dalek 1.0.1` `verify_strict` when `strict == true`, or non-strict `verify` when `false`):
+/// - Permissive `A` decompression (`curve25519-dalek` `CompressedEdwardsY::decompress`).
+/// - Rejects small-order `A` algebraically (`[8]A == I`) when `strict == true` (including non-canonical encodings).
+/// - Rejects non-canonical or small-order `R` when `strict == true`.
+/// - Enforces canonical `s < L`.
+/// - Verifies non-cofactored equation `expected_R = [s]B + [h](-A)` with `expected_R.compress() == R_bytes`.
+priv fn txl_ed25519_verify_dalek(pk: [u8], msg: [u8], sig: [u8], strict: bool) fails { Wrong } {
+    if sig.len() != 64 { fail PRECOMPILE_INVALID_SIGNATURE }
+    if (sig[63] & 0xe0u8) != 0u8 { fail PRECOMPILE_INVALID_SIGNATURE }
+    if pk.len() != 32 { fail PRECOMPILE_INVALID_PUBLIC_KEY }
+
+    // Permissive decompression of A (`VerificationKey::try_from`).
+    let .Some(neg_a) = curve_work(false, 1, TXL_ED_IDENTITY, pk) else {
+        fail PRECOMPILE_INVALID_PUBLIC_KEY
+    }
+
+    // Algebraic small-order check on A (`self.minus_A.is_small_order()`).
+    if strict {
+        let .Some(a8) = curve_work(false, 2, TXL_ED_SCALAR_8, pk) else {
+            fail PRECOMPILE_INVALID_SIGNATURE
+        }
+        if std.bytes.eq(a8, TXL_ED_IDENTITY) {
+            fail PRECOMPILE_INVALID_SIGNATURE
+        }
+        if !txl_ed_accepts_point_encoding(sig[0..32]) {
+            fail PRECOMPILE_INVALID_SIGNATURE
+        }
+    }
+
+    let s_le: [u64; 4] = [
+        std.bytes.load_u64_le(sig, 32),
+        std.bytes.load_u64_le(sig, 40),
+        std.bytes.load_u64_le(sig, 48),
+        std.bytes.load_u64_le(sig, 56),
+    ]
+    if txl_u256_cmp(s_le, TXL_ED_L) >= 0 {
+        fail PRECOMPILE_INVALID_SIGNATURE
+    }
+
+    // Challenge scalar h = SHA512(R || A || msg) mod L.
+    let buf = Vec.with_capacity_u8(64 + msg.len())
+    buf.push_bytes(sig[0..32])
+    buf.push_bytes(pk)
+    buf.push_bytes(msg)
+    let digest: [u8; 64] = [0u8; 64]
+    std.crypto.sha512_into(buf, mut digest)
+    let h_bytes = txl_ed_reduce_sha512_mod_l(digest)
+
+    // expected_R = [s]B + [h](-A).
+    let scalars: [u8; 64] = [0u8; 64]
+    let points: [u8; 64] = [0u8; 64]
+    for i in 0..32 {
+        scalars[i] = sig[32 + i]
+        scalars[32 + i] = h_bytes[i]
+        points[i] = TXL_ED_BASEPOINT[i]
+        points[32 + i] = neg_a[i]
+    }
+    let .Some(expected_r) = curve_work_many(false, scalars, points) else {
+        fail PRECOMPILE_INVALID_SIGNATURE
+    }
+    if !std.bytes.eq(expected_r, sig[0..32]) {
+        fail PRECOMPILE_INVALID_SIGNATURE
+    }
+}
+
+priv fn txl_secp256k1_recover_eth_addr(msg_hash: [u8; 32], sig64: [u8], recovery_id: u8) -> [u8; 20] fails { Wrong } {
+    if sig64.len() != 64 { fail PRECOMPILE_INVALID_SIGNATURE }
+    let c = txl_k256_curve()
+    let r = txl_be_to_u256(sig64[0..32])
+    let s = txl_be_to_u256(sig64[32..64])
+    // Agave `secp256k1.rs` parses `Signature` BEFORE `RecoveryId`.
+    if txl_u256_is_zero(r) || txl_u256_cmp(r, c.fn_mod.m) >= 0 { fail PRECOMPILE_INVALID_SIGNATURE }
+    if txl_u256_is_zero(s) || txl_u256_cmp(s, c.fn_mod.m) >= 0 { fail PRECOMPILE_INVALID_SIGNATURE }
+    if recovery_id >= 4u8 { fail PRECOMPILE_INVALID_RECOVERY_ID }
+
+    let rx = r
+    if (recovery_id & 2u8) != 0u8 {
+        let (sum, carry) = txl_u256_add_carry(r, c.fn_mod.m)
+        if carry || txl_u256_cmp(sum, c.fp.m) >= 0 { fail PRECOMPILE_INVALID_SIGNATURE }
+        rx = sum
+    }
+    let rx_m = txl_mont_to(rx, c.fp)
+    let .Some(ry_m) = txl_decompress_y_m(rx_m, (recovery_id & 1u8) == 1u8, c) else {
+        fail PRECOMPILE_INVALID_SIGNATURE
+    }
+
+    let z = txl_u256_reduce_once(txl_be_to_u256(msg_hash), c.fn_mod.m)
+    let z_m = txl_mont_to(z, c.fn_mod)
+    let r_m = txl_mont_to(r, c.fn_mod)
+    let s_m = txl_mont_to(s, c.fn_mod)
+    let r_inv_m = txl_mont_inv(r_m, c.fn_mod)
+    let u1 = txl_mont_from(txl_mont_mul(txl_mont_neg(z_m, c.fn_mod), r_inv_m, c.fn_mod), c.fn_mod)
+    let u2 = txl_mont_from(txl_mont_mul(s_m, r_inv_m, c.fn_mod), c.fn_mod)
+
+    let g_pt = TxlJacPoint { x: c.gx_m, y: c.gy_m, z: c.fp.one, inf: false }
+    let r_pt = TxlJacPoint { x: rx_m, y: ry_m, z: c.fp.one, inf: false }
+    let q_pt = txl_jac_mul2(u1, g_pt, u2, r_pt, c)
+    if q_pt.inf || txl_u256_is_zero(q_pt.z) { fail PRECOMPILE_INVALID_SIGNATURE }
+
+    let z_inv = txl_mont_inv(q_pt.z, c.fp)
+    let z_inv2 = txl_mont_sq(z_inv, c.fp)
+    let z_inv3 = txl_mont_mul(z_inv2, z_inv, c.fp)
+    let qx = txl_mont_from(txl_mont_mul(q_pt.x, z_inv2, c.fp), c.fp)
+    let qy = txl_mont_from(txl_mont_mul(q_pt.y, z_inv3, c.fp), c.fp)
+
+    let uncomp: [u8; 64] = [0u8; 64]
+    txl_u256_to_be(qx, mut uncomp, 0)
+    txl_u256_to_be(qy, mut uncomp, 32)
+    let digest = std.crypto.keccak256(uncomp)
+    let addr: [u8; 20] = [0u8; 20]
+    for i in 0..20 { addr[i] = digest[12 + i] }
+    addr
+}
+
+/// Exact Agave 4.5.2 SIMD-0075 Secp256r1 ECDSA check ordering:
+/// checks `1 <= r < n` and `1 <= s <= n/2` BEFORE validating/decompressing compressed pubkey.
+priv fn txl_p256_verify_ecdsa(pubkey33: [u8], msg: [u8], sig64: [u8]) fails { Wrong } {
+    if sig64.len() != 64 { fail PRECOMPILE_INVALID_SIGNATURE }
+    let c = txl_p256_curve()
+    let r = txl_be_to_u256(sig64[0..32])
+    let s = txl_be_to_u256(sig64[32..64])
+    if txl_u256_is_zero(r) || txl_u256_cmp(r, c.fn_mod.m) >= 0 { fail PRECOMPILE_INVALID_SIGNATURE }
+    if txl_u256_is_zero(s) || txl_u256_cmp(s, TXL_P256_HALF_N) > 0 { fail PRECOMPILE_INVALID_SIGNATURE }
+
+    if pubkey33.len() != 33 { fail PRECOMPILE_INVALID_PUBLIC_KEY }
+    let prefix = pubkey33[0]
+    if prefix != 0x02u8 && prefix != 0x03u8 { fail PRECOMPILE_INVALID_PUBLIC_KEY }
+    let qx = txl_be_to_u256(pubkey33[1..33])
+    if txl_u256_cmp(qx, c.fp.m) >= 0 { fail PRECOMPILE_INVALID_PUBLIC_KEY }
+    let qx_m = txl_mont_to(qx, c.fp)
+    let .Some(qy_m) = txl_decompress_y_m(qx_m, prefix == 0x03u8, c) else {
+        fail PRECOMPILE_INVALID_PUBLIC_KEY
+    }
+
+    let digest = std.crypto.sha256(msg)
+    let z = txl_u256_reduce_once(txl_be_to_u256(digest), c.fn_mod.m)
+    let s_m = txl_mont_to(s, c.fn_mod)
+    let s_inv_m = txl_mont_inv(s_m, c.fn_mod)
+    let z_m = txl_mont_to(z, c.fn_mod)
+    let r_m = txl_mont_to(r, c.fn_mod)
+    let u1 = txl_mont_from(txl_mont_mul(z_m, s_inv_m, c.fn_mod), c.fn_mod)
+    let u2 = txl_mont_from(txl_mont_mul(r_m, s_inv_m, c.fn_mod), c.fn_mod)
+
+    let g_pt = TxlJacPoint { x: c.gx_m, y: c.gy_m, z: c.fp.one, inf: false }
+    let q_pt = TxlJacPoint { x: qx_m, y: qy_m, z: c.fp.one, inf: false }
+    let r_pt = txl_jac_mul2(u1, g_pt, u2, q_pt, c)
+    if r_pt.inf || txl_u256_is_zero(r_pt.z) { fail PRECOMPILE_INVALID_SIGNATURE }
+
+    let z_inv = txl_mont_inv(r_pt.z, c.fp)
+    let z_inv2 = txl_mont_sq(z_inv, c.fp)
+    let rx = txl_mont_from(txl_mont_mul(r_pt.x, z_inv2, c.fp), c.fp)
+    let rx_mod_n = txl_u256_reduce_once(rx, c.fn_mod.m)
+    if rx_mod_n != r { fail PRECOMPILE_INVALID_SIGNATURE }
+}
+
+priv fn txl_pc_slice_u16(
+    cur_data: [u8],
+    all_ix_datas: [Vec<u8>],
+    ix_idx: u16,
+    offset: u16,
+    size: u64,
+) -> [u8] from { cur_data, all_ix_datas } fails { Wrong } {
+    let target: [u8] = if ix_idx == TXL_PC_CURRENT_IX {
+        cur_data
+    } else {
+        let idx = ix_idx.to_u64()
+        if idx >= all_ix_datas.len() { fail PRECOMPILE_INVALID_DATA_OFFSETS }
+        all_ix_datas[idx]
+    }
+    let start = offset.to_u64()
+    if start > target.len() || size > target.len() - start { fail PRECOMPILE_INVALID_DATA_OFFSETS }
+    target[start..start + size]
+}
+
+/// Exact Agave 4.5.2 `secp256k1::get_data_slice` error codes:
+/// out-of-range instruction index -> `InvalidDataOffsets` (3), out-of-range byte slice -> `InvalidSignature` (2).
+priv fn txl_pc_k256_slice_u8(
+    all_ix_datas: [Vec<u8>],
+    ix_idx: u8,
+    offset: u16,
+    size: u64,
+) -> [u8] from { all_ix_datas } fails { Wrong } {
+    let idx = ix_idx.to_u64()
+    if idx >= all_ix_datas.len() { fail PRECOMPILE_INVALID_DATA_OFFSETS }
+    let target: [u8] = all_ix_datas[idx]
+    let start = offset.to_u64()
+    if start > target.len() || size > target.len() - start { fail PRECOMPILE_INVALID_SIGNATURE }
+    target[start..start + size]
+}
+
+/// Feature-aware strict precompile verifier matching Agave 4.5.2 `precompiles/src/{ed25519,secp256k1,secp256r1}.rs`.
+/// Returns `Ok(())` or fails with exact `PrecompileError` mapped to `InstructionError::Custom(0..=4)`
+/// (or `UNSUPPORTED_PROGRAM` if `Secp256r1` is disabled in `feats`).
+pub fn verify_precompile_strict(program: Key, data: [u8], all_ix_datas: [Vec<u8>], feats: TxFeatures) fails { Wrong } {
+    if program == ED25519 {
+        if data.len() < 2 { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+        let num_sigs = data[0].to_u64()
+        if num_sigs == 0 && data.len() > 2 { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+        let expected = num_sigs * 14 + 2
+        if data.len() < expected { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+
+        for i in 0..num_sigs {
+            let at = 2 + i * 14
+            let sig_off = std.bytes.load_u16_le(data, at)
+            let sig_ix = std.bytes.load_u16_le(data, at + 2)
+            let pk_off = std.bytes.load_u16_le(data, at + 4)
+            let pk_ix = std.bytes.load_u16_le(data, at + 6)
+            let msg_off = std.bytes.load_u16_le(data, at + 8)
+            let msg_size = std.bytes.load_u16_le(data, at + 10).to_u64()
+            let msg_ix = std.bytes.load_u16_le(data, at + 12)
+
+            // Exact Agave `ed25519.rs` check ordering: sig slice -> sig top 3 bits -> pk slice -> pk parse -> msg slice -> verify.
+            let sig = txl_pc_slice_u16(data, all_ix_datas, sig_ix, sig_off, 64)?
+            if (sig[63] & 0xe0u8) != 0u8 { fail PRECOMPILE_INVALID_SIGNATURE }
+            let pk = txl_pc_slice_u16(data, all_ix_datas, pk_ix, pk_off, 32)?
+            if !is_point(false, pk) { fail PRECOMPILE_INVALID_PUBLIC_KEY }
+            let msg = txl_pc_slice_u16(data, all_ix_datas, msg_ix, msg_off, msg_size)?
+            txl_ed25519_verify_dalek(pk, msg, sig, feats.ed25519_precompile_verify_strict)?
+        }
+        return
+    }
+
+    if program == SECP256K1 {
+        if data.len() < 1 { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+        let num_sigs = data[0].to_u64()
+        if num_sigs == 0 && data.len() > 1 { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+        let expected = num_sigs * 11 + 1
+        if data.len() < expected { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+
+        for i in 0..num_sigs {
+            let at = 1 + i * 11
+            let sig_off = std.bytes.load_u16_le(data, at).to_u64()
+            let sig_ix = data[at + 2].to_u64()
+            let eth_off = std.bytes.load_u16_le(data, at + 3)
+            let eth_ix = data[at + 5]
+            let msg_off = std.bytes.load_u16_le(data, at + 6)
+            let msg_size = std.bytes.load_u16_le(data, at + 8).to_u64()
+            let msg_ix = data[at + 10]
+
+            // Exact Agave `secp256k1.rs` error precedence for signature index/bounds.
+            if sig_ix >= all_ix_datas.len() { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+            let sig_ix_data: [u8] = all_ix_datas[sig_ix]
+            if sig_off > sig_ix_data.len() || 65 > sig_ix_data.len() - sig_off {
+                fail PRECOMPILE_INVALID_SIGNATURE
+            }
+            let sig64 = sig_ix_data[sig_off..sig_off + 64]
+            let recid = sig_ix_data[sig_off + 64]
+
+            // Validate signature scalar bounds before recovery id, matching libsecp256k1::Signature::parse_standard_slice.
+            let c_n = TXL_K256_N.m
+            let r_val = txl_be_to_u256(sig64[0..32])
+            let s_val = txl_be_to_u256(sig64[32..64])
+            if txl_u256_is_zero(r_val) || txl_u256_cmp(r_val, c_n) >= 0 { fail PRECOMPILE_INVALID_SIGNATURE }
+            if txl_u256_is_zero(s_val) || txl_u256_cmp(s_val, c_n) >= 0 { fail PRECOMPILE_INVALID_SIGNATURE }
+            if recid >= 4u8 { fail PRECOMPILE_INVALID_RECOVERY_ID }
+
+            let eth_addr = txl_pc_k256_slice_u8(all_ix_datas, eth_ix, eth_off, 20)?
+            let msg = txl_pc_k256_slice_u8(all_ix_datas, msg_ix, msg_off, msg_size)?
+
+            let msg_hash = std.crypto.keccak256(msg)
+            let recovered = txl_secp256k1_recover_eth_addr(msg_hash, sig64, recid)?
+            if !std.bytes.eq(recovered, eth_addr) { fail PRECOMPILE_INVALID_SIGNATURE }
+        }
+        return
+    }
+
+    if program == SECP256R1 {
+        if !feats.enable_secp256r1_precompile { fail UNSUPPORTED_PROGRAM }
+        if data.len() < 2 { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+        let num_sigs = data[0].to_u64()
+        if num_sigs == 0 || num_sigs > 8 { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+        let expected = num_sigs * 14 + 2
+        if data.len() < expected { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+
+        for i in 0..num_sigs {
+            let at = 2 + i * 14
+            let sig_off = std.bytes.load_u16_le(data, at)
+            let sig_ix = std.bytes.load_u16_le(data, at + 2)
+            let pk_off = std.bytes.load_u16_le(data, at + 4)
+            let pk_ix = std.bytes.load_u16_le(data, at + 6)
+            let msg_off = std.bytes.load_u16_le(data, at + 8)
+            let msg_size = std.bytes.load_u16_le(data, at + 10).to_u64()
+            let msg_ix = std.bytes.load_u16_le(data, at + 12)
+
+            let sig = txl_pc_slice_u16(data, all_ix_datas, sig_ix, sig_off, 64)?
+            let pk = txl_pc_slice_u16(data, all_ix_datas, pk_ix, pk_off, 33)?
+            let msg = txl_pc_slice_u16(data, all_ix_datas, msg_ix, msg_off, msg_size)?
+            txl_p256_verify_ecdsa(pk, msg, sig)?
+        }
+        return
+    }
+
+    fail UNSUPPORTED_PROGRAM
+}
+
+// ============================================================================
+// Exact Agave v4.5.2 System Program Parity (`Run.system_strict`)
+// ============================================================================
+
+@derive(Copy)
+priv struct TxlNonceState {
+    version: u32
+    set: bool
+    authority: Key
+    value: Key
+    lps: u64
+}
+
+priv fn txl_read_nonce_state(data: [u8]) -> Option<TxlNonceState> {
+    let it = std.bytes.Reader.new(data)
+    let version = it.u32_le()?
+    let state = it.u32_le()?
+    if version > 1 || state > 1 { return .None }
+    if state == 0 {
+        return .Some(TxlNonceState { version, set: false, authority: SYSTEM, value: SYSTEM, lps: 0 })
+    }
+    let authority = key_at(it.take(32)?, 0)
+    let value = key_at(it.take(32)?, 0)
+    let lps = it.u64_le()?
+    .Some(TxlNonceState { version, set: true, authority, value, lps })
+}
+
+priv fn txl_sys_need(frame: Frame, count: u64) fails { Wrong } {
+    if frame.roles.len() < count { fail MISSING_ACCOUNT }
+}
+
+priv fn txl_sys_key_of(r: Run, frame: Frame, i: u64) -> Key {
+    r.held[frame.roles[i].index].key
+}
+
+priv fn txl_sys_signs(r: Run, frame: Frame, key: Key) -> bool {
+    for role in frame.roles {
+        if role.signer && r.held[role.index].key == key { return true }
+    }
+    false
+}
+
+priv fn txl_sys_signed(r: Run, frame: Frame, i: u64) -> bool {
+    txl_sys_signs(r, frame, txl_sys_key_of(r, frame, i))
+}
+
+priv fn txl_sys_agrees(r: Run, frame: Frame, i: u64, base: Option<Key>) -> bool {
+    txl_sys_signs(r, frame, base ?? txl_sys_key_of(r, frame, i))
+}
+
+/// System Program honors the instruction's resolved `role.writable` flag when invoked through
+/// `Run.native` (`r.strict_features is .Some`), matching Agave 4.5.2 (`system_processor.rs` never
+/// re-checks `reserved()`; transaction-level demotion already clears `tx.writable[i]` in
+/// `execute_tx_strict`, while `KIND_INSTR`'s `mock_compile_message` uses an empty reserved-key set).
+/// Direct unit calls (`r.strict_features is .None`) retain the defensive `!reserved()` guard.
+priv fn txl_sys_role_writable(r: Run, role: Role) -> bool {
+    if r.strict_features is .Some {
+        role.writable
+    } else {
+        role.writable && !r.held[role.index].key.reserved()
+    }
+}
+
+priv fn txl_sys_check_change(r: Run, role: Role, feats: TxFeatures) fails { Wrong } {
+    if !feats.remove_accounts_executable_flag_checks && r.held[role.index].executable {
+        fail TXL_WRONG_EXEC_DATA
+    }
+    if !txl_sys_role_writable(r, role) { fail READONLY_DATA }
+    if r.held[role.index].owner != SYSTEM { fail MODIFIED_STRANGERS }
+}
+
+@overflow(wrap)
+priv fn txl_sys_shift(mut r: Run, was: u64, now: u64) {
+    let low = r.surplus.0 + now
+    let high = r.surplus.1 + (if low < now { 1u64 } else { 0u64 })
+    let less_val = low - was
+    r.surplus = (less_val, high - (if low < was { 1u64 } else { 0u64 }))
+}
+
+priv fn txl_sys_set_lamports(mut r: Run, role: Role, lamports: u64, feats: TxFeatures) fails { Wrong } {
+    let was = r.held[role.index].lamports
+    if r.held[role.index].owner != SYSTEM && lamports < was { fail SPENT_STRANGERS }
+    if !txl_sys_role_writable(r, role) { fail READONLY_LAMPORTS }
+    if !feats.remove_accounts_executable_flag_checks && r.held[role.index].executable {
+        fail TXL_WRONG_EXEC_LAMPORTS
+    }
+    txl_sys_shift(mut r, was, lamports)
+    r.held[role.index].lamports = lamports
+}
+
+priv fn txl_sys_add_lamports(mut r: Run, role: Role, lamports: u64, feats: TxFeatures) fails { Wrong } {
+    let have = r.held[role.index].lamports
+    if lamports > std.u64.MAX - have { fail OVERFLOW }
+    txl_sys_set_lamports(mut r, role, have + lamports, feats)?
+}
+
+priv fn txl_sys_set_owner(mut r: Run, role: Role, owner: Key, feats: TxFeatures) fails { Wrong } {
+    if r.held[role.index].owner != SYSTEM || !txl_sys_role_writable(r, role) { fail MODIFIED_OWNER }
+    if !feats.remove_accounts_executable_flag_checks && r.held[role.index].executable { fail MODIFIED_OWNER }
+    for b in r.held[role.index].data { if b != 0 { fail MODIFIED_OWNER } }
+    if r.held[role.index].owner == owner { return }
+    r.held[role.index].owner = owner
+    r.held[role.index].version += 1
+}
+
+priv fn txl_sys_check_length(mut r: Run, role: Role, was: u64, length: u64, feats: TxFeatures) fails { Wrong } {
+    if length > TXL_MAX_ACCOUNT_DATA { fail INVALID_REALLOC }
+    if length > was && r.growth + (length - was) > LARGEST_GROWTH { fail TOO_MUCH_GROWTH }
+    txl_sys_check_change(r, role, feats)?
+    if length > was {
+        r.growth += length - was
+    } else {
+        r.growth = r.growth - std.num.min(r.growth, was - length)
+    }
+}
+
+priv fn txl_sys_read_seed(mut it: std.bytes.Reader) -> Option<Vec<u8>> {
+    let length = it.u64_le()?
+    // Matches `PACKET_DATA_WINCODE_CONFIG` preallocation cap (1232B).
+    if length > TXL_LEGACY_MAX_BYTES { return .None }
+    let text = it.take(length)?
+    if std.bytes.is_valid_utf8(text) { .Some(text.to_vec()) } else { .None }
+}
+
+priv fn txl_sys_seeded(base: Key, seed: [u8], owner: Key) -> Key fails { Wrong } {
+    if seed.len() > 32 { fail wrong_from(0) }
+    if std.bytes.eq(owner.bytes[11..32], b"ProgramDerivedAddress") { fail wrong_from(2) }
+    let bytes = Vec.with_capacity_u8(96)
+    bytes.push_bytes(base.bytes)
+    bytes.push_bytes(seed)
+    bytes.push_bytes(owner.bytes)
+    Key { bytes: std.crypto.sha256(bytes) }
+}
+
+priv fn txl_sys_check_seed(mut r: Run, address: Key, base: Key, seed: [u8], owner: Key) fails { Wrong } {
+    let made = txl_sys_seeded(base, seed, owner)?
+    if address == made { return }
+    if r.logging {
+        r.say(std.bytes.of_str("Create: address ${address.text()} does not match derived address ${made.text()}"))
+    }
+    fail TXL_SYS_SEED_MISMATCH
+}
+
+priv fn txl_sys_say_key(mut r: Run, before: str, key: Key, after: str) {
+    if !r.logging { return }
+    r.say(std.bytes.of_str("$before${key.text()}$after"))
+}
+
+priv fn txl_sys_say_address(mut r: Run, before: str, frame: Frame, i: u64, base: Option<Key>, after: str) {
+    if !r.logging { return }
+    let by = if base is .Some(key) { "Some(${key.text()})" } else { "None" }
+    txl_sys_say_key(mut r, "$before Address { address: ", txl_sys_key_of(r, frame, i), ", base: $by } $after")
+}
+
+priv fn txl_sys_allocate(mut r: Run, frame: Frame, i: u64, base: Option<Key>, space: u64, feats: TxFeatures) fails { Wrong } {
+    let role = frame.roles[i]
+    if !txl_sys_agrees(r, frame, i, base) {
+        txl_sys_say_address(mut r, "Allocate: 'to' account", frame, i, base, "must sign")
+        fail MISSING_SIGNATURE
+    }
+    if r.held[role.index].data.len() > 0 || r.held[role.index].owner != SYSTEM {
+        txl_sys_say_address(mut r, "Allocate: account", frame, i, base, "already in use")
+        fail TXL_SYS_IN_USE
+    }
+    if space > TXL_MAX_ACCOUNT_DATA {
+        if r.logging { r.say(std.bytes.of_str("Allocate: requested $space, max allowed 10485760")) }
+        fail TXL_SYS_BAD_LENGTH
+    }
+    txl_sys_check_length(mut r, role, 0, space, feats)?
+    if space > 0 { r.set_data(role.index, Vec.zeroed_u8(space)) }
+}
+
+priv fn txl_sys_assign(mut r: Run, frame: Frame, i: u64, base: Option<Key>, owner: Key, feats: TxFeatures) fails { Wrong } {
+    let role = frame.roles[i]
+    if r.held[role.index].owner == owner { return }
+    if !txl_sys_agrees(r, frame, i, base) {
+        txl_sys_say_address(mut r, "Assign: account", frame, i, base, "must sign")
+        fail MISSING_SIGNATURE
+    }
+    txl_sys_set_owner(mut r, role, owner, feats)?
+}
+
+priv fn txl_sys_move_lamports(mut r: Run, frame: Frame, from: u64, to: u64, lamports: u64, feats: TxFeatures) fails { Wrong } {
+    let role = frame.roles[from]
+    if r.held[role.index].data.len() > 0 {
+        r.say(b"Transfer: `from` must not carry data")
+        fail INVALID_ARGUMENT
+    }
+    let have = r.held[role.index].lamports
+    if lamports > have {
+        if r.logging { r.say(std.bytes.of_str("Transfer: insufficient lamports $have, need $lamports")) }
+        fail TXL_SYS_NEGATIVE
+    }
+    txl_sys_set_lamports(mut r, role, have - lamports, feats)?
+    txl_sys_add_lamports(mut r, frame.roles[to], lamports, feats)?
+}
+
+priv fn txl_sys_transfer(mut r: Run, frame: Frame, from: u64, to: u64, lamports: u64, feats: TxFeatures) fails { Wrong } {
+    if !frame.roles[from].signer {
+        txl_sys_say_key(mut r, "Transfer: `from` account ", txl_sys_key_of(r, frame, from), " must sign")
+        fail MISSING_SIGNATURE
+    }
+    txl_sys_move_lamports(mut r, frame, from, to, lamports, feats)?
+}
+
+priv fn txl_sys_create(mut r: Run, frame: Frame, base: Option<Key>, lamports: u64, space: u64, owner: Key, feats: TxFeatures) fails { Wrong } {
+    if r.held[frame.roles[1].index].lamports > 0 {
+        txl_sys_say_address(mut r, "Create Account: account", frame, 1, base, "already in use")
+        fail TXL_SYS_IN_USE
+    }
+    txl_sys_allocate(mut r, frame, 1, base, space, feats)?
+    txl_sys_assign(mut r, frame, 1, base, owner, feats)?
+    txl_sys_transfer(mut r, frame, 0, 1, lamports, feats)?
+}
+
+priv fn txl_sys_check_names(r: Run, frame: Frame, i: u64, key: Key) fails { Wrong } {
+    txl_sys_need(frame, i + 1)?
+    if txl_sys_key_of(r, frame, i) != key { fail INVALID_ARGUMENT }
+}
+
+/// Validates `SysvarRecentBlockhashes` account check and returns `(entry_count, last_blockhash, last_lps)`.
+/// Does NOT fail on `entry_count == 0` so `WithdrawNonceAccount` matches Agave 4.5.2.
+priv fn txl_sys_check_rbh_sysvar(r: Run, store: Store, frame: Frame, i: u64) -> (u64, Option<(Key, u64)>) fails { Wrong } {
+    txl_sys_check_names(r, frame, i, BLOCKHASHES)?
+    let .Some(raw) = store.sysvar(BLOCKHASHES) else { fail UNSUPPORTED_SYSVAR }
+    if raw.len() < 8 { fail UNSUPPORTED_SYSVAR }
+    let count = std.bytes.load_u64_le(raw, 0)
+    if count > (raw.len() - 8) / 40 { fail UNSUPPORTED_SYSVAR }
+    if count == 0 { return (0u64, .None) }
+    let last_off = 8 + (count - 1) * 40
+    let bh = key_at(raw, last_off)
+    let lps = std.bytes.load_u64_le(raw, last_off + 32)
+    (count, .Some((bh, lps)))
+}
+
+priv fn txl_sys_check_rent_sysvar(r: Run, store: Store, frame: Frame, i: u64) fails { Wrong } {
+    txl_sys_check_names(r, frame, i, RENT)?
+    let .Some(raw) = store.sysvar(RENT) else { fail UNSUPPORTED_SYSVAR }
+    if raw.len() < 16 { fail UNSUPPORTED_SYSVAR }
+}
+
+priv fn txl_sys_write_nonce(mut r: Run, frame: Frame, i: u64, nonce: TxlNonceState, feats: TxFeatures) fails { Wrong } {
+    let role = frame.roles[i]
+    txl_sys_check_change(r, role, feats)?
+    let data = r.held[role.index].data.clone()
+    let needed = if nonce.set { TXL_NONCE_SIZE } else { 8u64 }
+    if data.len() < needed { fail DATA_TOO_SMALL }
+    data.put_u32_le(0, nonce.version)
+    data.put_u32_le(4, if nonce.set { 1u32 } else { 0u32 })
+    if nonce.set {
+        Vec.copy_from_slice(mut data, 8, nonce.authority.bytes, 0, 32)
+        Vec.copy_from_slice(mut data, 40, nonce.value.bytes, 0, 32)
+        data.put_u64_le(72, nonce.lps)
+    }
+    r.set_data(role.index, move data)
+}
+
+/// Core Agave v4.5.2 System Program processor with explicit optional `(env_nonce, env_lps)` override.
+/// Consumes `150` CUs (`DEFAULT_COMPUTE_UNITS`) at entry, matching Agave `system_processor::Entrypoint`.
+pub fn Run.system_strict_with_lps(
+    mut r: Run,
+    store: Store,
+    frame: Frame,
+    data: [u8],
+    feats: TxFeatures,
+    override_env: Option<(Key, u64)>,
+) fails { Wrong } {
+    if r.left < TXL_SYSTEM_CU_COST {
+        r.left = 0
+        fail NO_UNITS
+    }
+    r.left -= TXL_SYSTEM_CU_COST
+
+    let it = std.bytes.Reader.new(data)
+    let bad = INVALID_INSTRUCTION
+    let kind = it.u32_le() ?? fail bad
+
+    match kind {
+        // 0: CreateAccount
+        0 => {
+            let lamports = it.u64_le() ?? fail bad
+            let space = it.u64_le() ?? fail bad
+            let owner = key_at(it.take(32) ?? fail bad, 0)
+            txl_sys_need(frame, 2)?
+            txl_sys_create(mut r, frame, .None, lamports, space, owner, feats)?
+        },
+        // 1: Assign
+        1 => {
+            let owner = key_at(it.take(32) ?? fail bad, 0)
+            txl_sys_need(frame, 1)?
+            txl_sys_assign(mut r, frame, 0, .None, owner, feats)?
+        },
+        // 2: Transfer
+        2 => {
+            let lamports = it.u64_le() ?? fail bad
+            txl_sys_need(frame, 2)?
+            txl_sys_transfer(mut r, frame, 0, 1, lamports, feats)?
+        },
+        // 3: CreateAccountWithSeed
+        3 => {
+            let base = key_at(it.take(32) ?? fail bad, 0)
+            let seed = txl_sys_read_seed(mut it) ?? fail bad
+            let lamports = it.u64_le() ?? fail bad
+            let space = it.u64_le() ?? fail bad
+            let owner = key_at(it.take(32) ?? fail bad, 0)
+            txl_sys_need(frame, 2)?
+            txl_sys_check_seed(mut r, txl_sys_key_of(r, frame, 1), base, seed, owner)?
+            txl_sys_create(mut r, frame, .Some(base), lamports, space, owner, feats)?
+        },
+        // 4: AdvanceNonceAccount
+        4 => {
+            txl_sys_need(frame, 1)?
+            let (cnt, last_rbh) = txl_sys_check_rbh_sysvar(r, store, frame, 1)?
+            if cnt == 0 { fail TXL_SYS_NO_BLOCKHASHES }
+            let role = frame.roles[0]
+            let key = txl_sys_key_of(r, frame, 0)
+            if !txl_sys_role_writable(r, role) {
+                txl_sys_say_key(mut r, "Advance nonce account: Account ", key, " must be writeable")
+                fail INVALID_ARGUMENT
+            }
+            let nonce = txl_read_nonce_state(r.held[role.index].data) ?? fail INVALID_ACCOUNT
+            if !nonce.set {
+                txl_sys_say_key(mut r, "Advance nonce account: Account ", key, " state is invalid")
+                fail INVALID_ACCOUNT
+            }
+            if !txl_sys_signs(r, frame, nonce.authority) {
+                txl_sys_say_key(mut r, "Advance nonce account: Account ", nonce.authority, " must be a signer")
+                fail MISSING_SIGNATURE
+            }
+            let (env_nonce, env_lps) = match override_env {
+                .Some(pair) => pair,
+                .None => match last_rbh {
+                    .Some(entry) => (durable(entry.0), entry.1),
+                    .None => (r.nonce, SIGNATURE_FEE),
+                },
+            }
+            if nonce.value == env_nonce {
+                r.say(b"Advance nonce account: nonce can only advance once per slot")
+                fail TXL_SYS_NONCE_FRESH
+            }
+            txl_sys_write_nonce(
+                mut r,
+                frame,
+                0,
+                TxlNonceState { version: 1, set: true, authority: nonce.authority, value: env_nonce, lps: env_lps },
+                feats,
+            )?
+        },
+        // 5: WithdrawNonceAccount
+        5 => {
+            let lamports = it.u64_le() ?? fail bad
+            txl_sys_need(frame, 2)?
+            let (_, last_rbh) = txl_sys_check_rbh_sysvar(r, store, frame, 2)?
+            txl_sys_check_rent_sysvar(r, store, frame, 3)?
+            let role = frame.roles[0]
+            let key = txl_sys_key_of(r, frame, 0)
+            if !txl_sys_role_writable(r, role) {
+                txl_sys_say_key(mut r, "Withdraw nonce account: Account ", key, " must be writeable")
+                fail INVALID_ARGUMENT
+            }
+            let nonce = txl_read_nonce_state(r.held[role.index].data) ?? fail INVALID_ACCOUNT
+            let have = r.held[role.index].lamports
+            let env_nonce = match override_env {
+                .Some(pair) => pair.0,
+                .None => match last_rbh {
+                    .Some(entry) => durable(entry.0),
+                    .None => r.nonce,
+                },
+            }
+            if !nonce.set {
+                if lamports > have {
+                    if r.logging { r.say(std.bytes.of_str("Withdraw nonce account: insufficient lamports $have, need $lamports")) }
+                    fail INSUFFICIENT_FUNDS
+                }
+                if !txl_sys_signs(r, frame, key) {
+                    txl_sys_say_key(mut r, "Withdraw nonce account: Account ", key, " must sign")
+                    fail MISSING_SIGNATURE
+                }
+            } else if lamports == have {
+                if nonce.value == env_nonce {
+                    r.say(b"Withdraw nonce account: nonce can only advance once per slot")
+                    fail TXL_SYS_NONCE_FRESH
+                }
+                if !txl_sys_signs(r, frame, nonce.authority) {
+                    txl_sys_say_key(mut r, "Withdraw nonce account: Account ", nonce.authority, " must sign")
+                    fail MISSING_SIGNATURE
+                }
+                txl_sys_write_nonce(
+                    mut r,
+                    frame,
+                    0,
+                    TxlNonceState { version: 1, set: false, authority: SYSTEM, value: SYSTEM, lps: 0 },
+                    feats,
+                )?
+            } else {
+                let stays = store.rent(r.held[role.index].data.len())
+                if lamports > std.u64.MAX - stays || lamports + stays > have {
+                    if r.logging { r.say(std.bytes.of_str("Withdraw nonce account: insufficient lamports $have, need ${lamports.saturating_add(stays)}")) }
+                    fail INSUFFICIENT_FUNDS
+                }
+                if !txl_sys_signs(r, frame, nonce.authority) {
+                    txl_sys_say_key(mut r, "Withdraw nonce account: Account ", nonce.authority, " must sign")
+                    fail MISSING_SIGNATURE
+                }
+            }
+            txl_sys_set_lamports(mut r, role, have - lamports, feats)?
+            txl_sys_add_lamports(mut r, frame.roles[1], lamports, feats)?
+        },
+        // 6: InitializeNonceAccount
+        6 => {
+            let authority = key_at(it.take(32) ?? fail bad, 0)
+            txl_sys_need(frame, 1)?
+            let (cnt, last_rbh) = txl_sys_check_rbh_sysvar(r, store, frame, 1)?
+            if cnt == 0 { fail TXL_SYS_NO_BLOCKHASHES }
+            txl_sys_check_rent_sysvar(r, store, frame, 2)?
+            let role = frame.roles[0]
+            let key = txl_sys_key_of(r, frame, 0)
+            if !txl_sys_role_writable(r, role) {
+                txl_sys_say_key(mut r, "Initialize nonce account: Account ", key, " must be writeable")
+                fail INVALID_ARGUMENT
+            }
+            let nonce = txl_read_nonce_state(r.held[role.index].data) ?? fail INVALID_ACCOUNT
+            if nonce.set {
+                txl_sys_say_key(mut r, "Initialize nonce account: Account ", key, " state is invalid")
+                fail INVALID_ACCOUNT
+            }
+            let least = store.rent(r.held[role.index].data.len())
+            let have = r.held[role.index].lamports
+            if have < least {
+                if r.logging { r.say(std.bytes.of_str("Initialize nonce account: insufficient lamports $have, need $least")) }
+                fail INSUFFICIENT_FUNDS
+            }
+            let (env_nonce, env_lps) = match override_env {
+                .Some(pair) => pair,
+                .None => match last_rbh {
+                    .Some(entry) => (durable(entry.0), entry.1),
+                    .None => (r.nonce, SIGNATURE_FEE),
+                },
+            }
+            txl_sys_write_nonce(
+                mut r,
+                frame,
+                0,
+                TxlNonceState { version: 1, set: true, authority, value: env_nonce, lps: env_lps },
+                feats,
+            )?
+        },
+        // 7: AuthorizeNonceAccount
+        7 => {
+            let authority = key_at(it.take(32) ?? fail bad, 0)
+            txl_sys_need(frame, 1)?
+            let role = frame.roles[0]
+            let key = txl_sys_key_of(r, frame, 0)
+            if !txl_sys_role_writable(r, role) {
+                txl_sys_say_key(mut r, "Authorize nonce account: Account ", key, " must be writeable")
+                fail INVALID_ARGUMENT
+            }
+            let nonce = txl_read_nonce_state(r.held[role.index].data) ?? fail INVALID_ACCOUNT
+            if !nonce.set {
+                txl_sys_say_key(mut r, "Authorize nonce account: Account ", key, " state is invalid")
+                fail INVALID_ACCOUNT
+            }
+            if !txl_sys_signs(r, frame, nonce.authority) {
+                txl_sys_say_key(mut r, "Authorize nonce account: Account ", nonce.authority, " must sign")
+                fail MISSING_SIGNATURE
+            }
+            // Preserve existing nonce `version` and `lps`!
+            txl_sys_write_nonce(
+                mut r,
+                frame,
+                0,
+                TxlNonceState { version: nonce.version, set: true, authority, value: nonce.value, lps: nonce.lps },
+                feats,
+            )?
+        },
+        // 8: Allocate
+        8 => {
+            let space = it.u64_le() ?? fail bad
+            txl_sys_need(frame, 1)?
+            txl_sys_allocate(mut r, frame, 0, .None, space, feats)?
+        },
+        // 9: AllocateWithSeed
+        9 => {
+            let base = key_at(it.take(32) ?? fail bad, 0)
+            let seed = txl_sys_read_seed(mut it) ?? fail bad
+            let space = it.u64_le() ?? fail bad
+            let owner = key_at(it.take(32) ?? fail bad, 0)
+            txl_sys_need(frame, 1)?
+            txl_sys_check_seed(mut r, txl_sys_key_of(r, frame, 0), base, seed, owner)?
+            txl_sys_allocate(mut r, frame, 0, .Some(base), space, feats)?
+            txl_sys_assign(mut r, frame, 0, .Some(base), owner, feats)?
+        },
+        // 10: AssignWithSeed
+        10 => {
+            let base = key_at(it.take(32) ?? fail bad, 0)
+            let seed = txl_sys_read_seed(mut it) ?? fail bad
+            let owner = key_at(it.take(32) ?? fail bad, 0)
+            txl_sys_need(frame, 1)?
+            txl_sys_check_seed(mut r, txl_sys_key_of(r, frame, 0), base, seed, owner)?
+            txl_sys_assign(mut r, frame, 0, .Some(base), owner, feats)?
+        },
+        // 11: TransferWithSeed
+        11 => {
+            let lamports = it.u64_le() ?? fail bad
+            let seed = txl_sys_read_seed(mut it) ?? fail bad
+            let owner = key_at(it.take(32) ?? fail bad, 0)
+            txl_sys_need(frame, 3)?
+            if !txl_sys_signed(r, frame, 1) {
+                txl_sys_say_key(mut r, "Transfer: 'from' account ", txl_sys_key_of(r, frame, 1), " must sign")
+                fail MISSING_SIGNATURE
+            }
+            let from = txl_sys_key_of(r, frame, 0)
+            let made = txl_sys_seeded(txl_sys_key_of(r, frame, 1), seed, owner)?
+            if from != made {
+                if r.logging { r.say(std.bytes.of_str("Transfer: 'from' address ${from.text()} does not match derived address ${made.text()}")) }
+                fail TXL_SYS_SEED_MISMATCH
+            }
+            txl_sys_move_lamports(mut r, frame, 0, 2, lamports, feats)?
+        },
+        // 12: UpgradeNonceAccount
+        12 => {
+            txl_sys_need(frame, 1)?
+            let role = frame.roles[0]
+            if r.held[role.index].owner != SYSTEM { fail INVALID_OWNER }
+            if !txl_sys_role_writable(r, role) { fail INVALID_ARGUMENT }
+            let nonce = txl_read_nonce_state(r.held[role.index].data) ?? fail INVALID_ACCOUNT
+            if nonce.version != 0 || !nonce.set { fail INVALID_ARGUMENT }
+            // Preserve existing nonce `lps`!
+            txl_sys_write_nonce(
+                mut r,
+                frame,
+                0,
+                TxlNonceState { version: 1, set: true, authority: nonce.authority, value: durable(nonce.value), lps: nonce.lps },
+                feats,
+            )?
+        },
+        // 13: CreateAccountAllowPrefund (SIMD-0312)
+        13 => {
+            if !feats.create_account_allow_prefund { fail bad }
+            let lamports = it.u64_le() ?? fail bad
+            let space = it.u64_le() ?? fail bad
+            let owner = key_at(it.take(32) ?? fail bad, 0)
+            txl_sys_need(frame, if lamports > 0 { 2 } else { 1 })?
+            txl_sys_allocate(mut r, frame, 0, .None, space, feats)?
+            txl_sys_assign(mut r, frame, 0, .None, owner, feats)?
+            if lamports > 0 {
+                txl_sys_transfer(mut r, frame, 1, 0, lamports, feats)?
+            }
+        },
+        _ => { fail bad },
+    }
+}
+
+/// Feature-aware System Program entrypoint parity helper.
+/// Consumes `150` CUs (`DEFAULT_COMPUTE_UNITS`) at entry and reads environment `(blockhash, lps)` from
+/// `SysvarRecentBlockhashes` last entry (matching Agave `conformance/setup.rs::recent_blockhash`).
+pub fn Run.system_strict(mut r: Run, store: Store, frame: Frame, data: [u8], feats: TxFeatures) fails { Wrong } {
+    r.system_strict_with_lps(store, frame, data, feats, .None)?
+}
+
+// ============================================================================
+// Phase A..E Transaction Parsing, Validation, Loading & Execution Engine
+// ============================================================================
+
+@derive(Copy)
+priv struct TxlOrder {
+    program: u64
+    accounts: u64
+    count: u64
+    data: u64
+    length: u64
+}
+
+@derive(Copy)
+priv struct TxlAltLookup {
+    table: Key
+    writable_off: u64
+    writable_len: u64
+    readonly_off: u64
+    readonly_len: u64
+}
+
+priv struct TxlParsedTx {
+    /// 0 = Legacy, 1 = V0, 2 = V1 (SIMD-0385)
+    version: u8
+    signers: u64
+    wire_sigs: u64
+    sigs_offset: u64
+    msg_start: u64
+    msg_end: u64
+    own_keys: u64
+    keys: Vec<Key>
+    writable: Vec<bool>
+    requested_writable: Vec<bool>
+    orders: Vec<TxlOrder>
+    alts: Vec<TxlAltLookup>
+    hash: Key
+    v1_priority_fee: u64
+    v1_cu_limit: u64
+    v1_loaded_limit: u64
+    v1_heap_size: u64
+}
+
+priv struct TxlBudget {
+    cu_limit: u64
+    heap_size: u64
+    loaded_limit: u64
+    priority_fee: u64
+}
+
+@derive(Copy, Eq)
+priv enum TxlRentState {
+    Uninitialized
+    RentPaying { data_size: u64, lamports: u64 }
+    RentExempt
+}
+
+@derive(Copy)
+priv struct TxlPreAcctRent {
+    writable: bool
+    state: TxlRentState
+    balance: u64
+    data_size: u64
+    owner: Key
+}
+
+/// Canonical Solana `short_u16` varint decoder (rejects non-canonical trailing zeros).
+priv fn txl_read_short_u16(mut r: std.bytes.Reader) -> Option<u64> {
+    let b0 = r.u8()?.to_u64()
+    if b0 < 0x80 { return .Some(b0) }
+    let b1 = r.u8()?.to_u64()
+    if b1 == 0 { return .None }
+    if b1 < 0x80 { return .Some((b0 & 0x7f) | (b1 << 7)) }
+    let b2 = r.u8()?.to_u64()
+    if b2 == 0 || b2 > 3 { return .None }
+    .Some((b0 & 0x7f) | ((b1 & 0x7f) << 7) | (b2 << 14))
+}
+
+priv fn txl_read_keys(mut r: std.bytes.Reader, count: u64) -> Option<Vec<Key>> {
+    if count > r.remaining() / 32 { return .None }
+    let bytes = r.take(count * 32)?
+    let keys = Vec.with_capacity<Key>(count)
+    for i in 0..count { keys.push(key_at(bytes, i * 32)) }
+    .Some(move keys)
+}
+
+priv fn txl_good_heap(size: u64) -> bool {
+    size >= TXL_MIN_HEAP_BYTES && size <= TXL_MAX_HEAP_BYTES && size % 1024 == 0
+}
+
+/// Phase A.1: Parses Legacy, V0 (`0x80`), or SIMD-0385 V1 (`0x81`) wire transactions with exact error codes.
+priv fn txl_parse_tx(raw: [u8], cfg: TxExecConfig) -> Result<TxlParsedTx, u32> {
+    if raw.len() == 0 { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+    let r = std.bytes.Reader.new(raw)
+    let .Some(first) = r.u8() else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+
+    if first == 0x81u8 {
+        if !cfg.features.enable_tx_v1 { return .Err(TXL_TXERR_UNSUPPORTED_VERSION) }
+        if raw.len() > TXL_V1_MAX_BYTES { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        let .Some(sig_u8) = r.u8() else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        let .Some(rs_u8) = r.u8() else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        let .Some(ro_u8) = r.u8() else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        let signers = sig_u8.to_u64()
+        let read_signed = rs_u8.to_u64()
+        let read_other = ro_u8.to_u64()
+        if signers == 0 || signers > TXL_V1_MAX_SIGS || read_signed >= signers {
+            return .Err(TXL_TXERR_SANITIZE_FAILURE)
+        }
+        let .Some(mask) = r.u32_le() else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        if mask > 0x1fu32 || (mask & 1u32) != ((mask >> 1) & 1u32) {
+            return .Err(TXL_TXERR_SANITIZE_FAILURE)
+        }
+        let .Some(hash_bytes) = r.take(32) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        let hash = key_at(hash_bytes, 0)
+        let .Some(ix_u8) = r.u8() else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        let .Some(key_u8) = r.u8() else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        let ix_count = ix_u8.to_u64()
+        let key_count = key_u8.to_u64()
+        if key_count > TXL_V1_MAX_KEYS || signers + read_other > key_count {
+            return .Err(TXL_TXERR_SANITIZE_FAILURE)
+        }
+        let .Some(keys) = txl_read_keys(mut r, key_count) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+
+        let v1_priority_fee: u64 = 0
+        let v1_cu_limit: u64 = 0
+        let v1_loaded_limit: u64 = 0
+        let v1_heap_size: u64 = TXL_MIN_HEAP_BYTES
+        if (mask & 0x03u32) == 0x03u32 {
+            let .Some(pf) = r.u64_le() else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+            v1_priority_fee = pf
+        }
+        if (mask & 0x04u32) != 0u32 {
+            let .Some(cu) = r.u32_le() else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+            v1_cu_limit = cu.to_u64()
+        }
+        if (mask & 0x08u32) != 0u32 {
+            let .Some(ld) = r.u32_le() else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+            v1_loaded_limit = ld.to_u64()
+        }
+        if (mask & 0x10u32) != 0u32 {
+            let .Some(hp) = r.u32_le() else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+            v1_heap_size = hp.to_u64()
+            if !txl_good_heap(v1_heap_size) { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        }
+
+        let .Some(heads_slice) = r.take(ix_count * 4) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        let heads = heads_slice.to_vec()
+        let orders = Vec.with_capacity<TxlOrder>(ix_count)
+        for i in 0..ix_count {
+            let program = heads[i * 4].to_u64()
+            let accts = heads[i * 4 + 1].to_u64()
+            let dlen = std.bytes.load_u16_le(heads, i * 4 + 2).to_u64()
+            let at = r.pos()
+            let .Some(_) = r.skip(accts + dlen) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+            orders.push(TxlOrder { program, accounts: at, count: accts, data: at + accts, length: dlen })
+        }
+        let msg_end = r.pos()
+        let rem = r.remaining()
+        let wire_sigs: u64 = if rem == signers * 64 {
+            signers
+        } else if !cfg.verify_signatures && rem == 0 {
+            0u64
+        } else {
+            return .Err(TXL_TXERR_SANITIZE_FAILURE)
+        }
+        let writable = Vec.with_capacity<bool>(key_count)
+        for i in 0..key_count {
+            writable.push(if i < signers { i < signers - read_signed } else { i < key_count - read_other })
+        }
+        let requested_writable = writable.clone()
+        return .Ok(TxlParsedTx {
+            version: 2u8,
+            signers,
+            wire_sigs,
+            sigs_offset: msg_end,
+            msg_start: 0,
+            msg_end,
+            own_keys: key_count,
+            keys: move keys,
+            writable: move writable,
+            requested_writable: move requested_writable,
+            orders: move orders,
+            alts: [],
+            hash,
+            v1_priority_fee,
+            v1_cu_limit,
+            v1_loaded_limit,
+            v1_heap_size,
+        })
+    }
+
+    // Legacy or V0 transaction.
+    if raw.len() > TXL_LEGACY_MAX_BYTES { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+    if first > 0x7fu8 { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+    let wire_sigs = first.to_u64()
+    if wire_sigs == 0 && cfg.verify_signatures { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+    let sigs_offset = r.pos()
+    let .Some(_) = r.skip(wire_sigs * 64) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+
+    let msg_start = r.pos()
+    let .Some(lead) = r.u8() else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+    if lead > 0x80u8 { return .Err(TXL_TXERR_UNSUPPORTED_VERSION) }
+    let is_v0 = lead == 0x80u8
+    let signers = if is_v0 {
+        let .Some(s) = r.u8() else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        s.to_u64()
+    } else {
+        lead.to_u64()
+    }
+    let .Some(rs_u8) = r.u8() else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+    let .Some(ro_u8) = r.u8() else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+    let read_signed = rs_u8.to_u64()
+    let read_other = ro_u8.to_u64()
+    let .Some(count) = txl_read_short_u16(mut r) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+    if (wire_sigs > 0 && signers != wire_sigs) || signers == 0 || read_signed >= signers || signers + read_other > count {
+        return .Err(TXL_TXERR_SANITIZE_FAILURE)
+    }
+    let .Some(keys) = txl_read_keys(mut r, count) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+    let .Some(hash_bytes) = r.take(32) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+    let hash = key_at(hash_bytes, 0)
+
+    let .Some(ix_count) = txl_read_short_u16(mut r) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+    let orders = Vec.with_capacity<TxlOrder>(ix_count)
+    for _ in 0..ix_count {
+        let .Some(p_u8) = r.u8() else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        let .Some(accts) = txl_read_short_u16(mut r) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        let accts_at = r.pos()
+        let .Some(_) = r.skip(accts) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        let .Some(dlen) = txl_read_short_u16(mut r) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        let data_at = r.pos()
+        let .Some(_) = r.skip(dlen) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        orders.push(TxlOrder { program: p_u8.to_u64(), accounts: accts_at, count: accts, data: data_at, length: dlen })
+    }
+
+    let alts: Vec<TxlAltLookup> = []
+    if is_v0 {
+        let .Some(alt_count) = txl_read_short_u16(mut r) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+        for _ in 0..alt_count {
+            let .Some(tbl_bytes) = r.take(32) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+            let .Some(w_len) = txl_read_short_u16(mut r) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+            let w_off = r.pos()
+            let .Some(_) = r.skip(w_len) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+            let .Some(ro_len) = txl_read_short_u16(mut r) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+            let ro_off = r.pos()
+            let .Some(_) = r.skip(ro_len) else { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+            alts.push(TxlAltLookup {
+                table: key_at(tbl_bytes, 0),
+                writable_off: w_off,
+                writable_len: w_len,
+                readonly_off: ro_off,
+                readonly_len: ro_len,
+            })
+        }
+    }
+    if r.remaining() != 0 { return .Err(TXL_TXERR_SANITIZE_FAILURE) }
+
+    let writable = Vec.with_capacity<bool>(count)
+    for i in 0..count {
+        writable.push(if i < signers { i < signers - read_signed } else { i < count - read_other })
+    }
+    let requested_writable = writable.clone()
+    .Ok(TxlParsedTx {
+        version: if is_v0 { 1u8 } else { 0u8 },
+        signers,
+        wire_sigs,
+        sigs_offset,
+        msg_start,
+        msg_end: raw.len(),
+        own_keys: count,
+        keys: move keys,
+        writable: move writable,
+        requested_writable: move requested_writable,
+        orders: move orders,
+        alts: move alts,
+        hash,
+        v1_priority_fee: 0,
+        v1_cu_limit: 0,
+        v1_loaded_limit: 0,
+        v1_heap_size: TXL_MIN_HEAP_BYTES,
+    })
+}
+
+/// Strict ALT validation matching Agave `AddressLookupTable::lookup`:
+/// rejects `disc != 1` (including `Uninitialized = 0`) with `InvalidAddressLookupTableData` (26),
+/// enforces deactivation cooldown via `SysvarSlotHashes`, and enforces `last_extended_slot` visibility.
+priv fn txl_resolve_alts_store(store: Store, mut tx: TxlParsedTx, raw: [u8]) -> Result<(), u32> {
+    if tx.alts.len() == 0 { return .Ok(()) }
+    let w_keys: Vec<Key> = []
+    let r_keys: Vec<Key> = []
+    for one in tx.alts {
+        let stands = store.place(one.table)
+        if stands == NO_PLACE || store.kept[stands].account.lamports == 0 {
+            return .Err(TXL_TXERR_ALT_NOT_FOUND)
+        }
+        let table: view Account = store.kept[stands].account
+        if table.owner != LOOKUP_TABLE {
+            return .Err(TXL_TXERR_ALT_INVALID_OWNER)
+        }
+        if table.data.len() < TXL_ALT_META_SIZE || (table.data.len() - TXL_ALT_META_SIZE) % 32 != 0 {
+            return .Err(TXL_TXERR_ALT_INVALID_DATA)
+        }
+        let disc = std.bytes.load_u32_le(table.data, 0)
+        if disc != 1u32 || table.data[21] > 1u8 {
+            return .Err(TXL_TXERR_ALT_INVALID_DATA)
+        }
+        let deactivation_slot = std.bytes.load_u64_le(table.data, 4)
+        let is_active = deactivation_slot == std.u64.MAX
+            || deactivation_slot == store.slot
+            || match store.sysvar(SLOT_HASHES) {
+                .Some(sh_raw) => slot_hashes_contains_slot(sh_raw, deactivation_slot),
+                .None => false,
+            }
+        if !is_active {
+            return .Err(TXL_TXERR_ALT_NOT_FOUND)
+        }
+        let total_len = (table.data.len() - TXL_ALT_META_SIZE) / 32
+        let last_extended_slot = std.bytes.load_u64_le(table.data, 12)
+        let start_idx = table.data[20].to_u64()
+        let active_len = if store.slot > last_extended_slot {
+            total_len
+        } else {
+            if start_idx > total_len {
+                return .Err(TXL_TXERR_ALT_INVALID_DATA)
+            }
+            start_idx
+        }
+        for i in 0..one.writable_len {
+            let idx = raw[one.writable_off + i].to_u64()
+            if idx >= active_len { return .Err(TXL_TXERR_ALT_INVALID_INDEX) }
+            w_keys.push(key_at(table.data, TXL_ALT_META_SIZE + idx * 32))
+        }
+        for i in 0..one.readonly_len {
+            let idx = raw[one.readonly_off + i].to_u64()
+            if idx >= active_len { return .Err(TXL_TXERR_ALT_INVALID_INDEX) }
+            r_keys.push(key_at(table.data, TXL_ALT_META_SIZE + idx * 32))
+        }
+    }
+    for k in w_keys {
+        tx.keys.push(k)
+        tx.writable.push(true)
+        tx.requested_writable.push(true)
+    }
+    for k in r_keys {
+        tx.keys.push(k)
+        tx.writable.push(false)
+        tx.requested_writable.push(false)
+    }
+    .Ok(())
+}
+
+priv fn txl_is_builtin_3k(program: Key, feats: TxFeatures) -> bool {
+    if program == SYSTEM || program == COMPUTE_BUDGET || program == FIRST_LOADER || program == SECOND_LOADER
+        || program == THIRD_LOADER || program == FOURTH_LOADER || program == SECP256K1 || program == ED25519
+    {
+        return true
+    }
+    // SIMD-0387: Vote migrates out of 3k builtin list once `bls_pubkey_management_in_vote_account` is active.
+    if program == VOTE && !feats.bls_pubkey_management_in_vote_account {
+        return true
+    }
+    // Note: SECP256R1 and ZK_ELGAMAL are intentionally NOT in `BUILTIN_INSTRUCTION_COSTS` (200k default).
+    false
+}
+
+priv fn txl_priority_fee_ceil(cu_price: u64, cu_limit: u64) -> u64 {
+    let (share, rest): (u64, u64) = try {
+        std.u64.div_rem_wide(std.u64.mul_wide(cu_price, cu_limit), 1_000_000u64)?
+    } catch {
+        std.DivByZero { .. } => (std.u64.MAX, 0u64),
+        std.Overflow { .. } => (std.u64.MAX, 0u64),
+    }
+    if rest > 0 && share < std.u64.MAX { share + 1 } else { share }
+}
+
+priv struct TxlParsedBudget {
+    req_heap: Option<(u32, u64)>
+    req_cu: Option<u64>
+    req_price: Option<u64>
+    req_loaded: Option<u64>
+}
+
+/// Phase A.2 (before ALT resolution): parses & checks duplicate ComputeBudget instructions,
+/// matching Agave `RuntimeTransaction::<SanitizedTransactionView>::try_new` ->
+/// `VersionedTransactionConfiguration::try_from_view_parts`.
+priv fn txl_parse_compute_budget(tx: TxlParsedTx, raw: [u8]) -> Result<TxlParsedBudget, (u32, u32, u32)> {
+    let req_heap: Option<(u32, u64)> = .None
+    let req_cu: Option<u64> = .None
+    let req_price: Option<u64> = .None
+    let req_loaded: Option<u64> = .None
+
+    if tx.version == 2u8 {
+        return .Ok(TxlParsedBudget { req_heap, req_cu, req_price, req_loaded })
+    }
+
+    // Pass 1: parse & check duplicates (matches `ComputeBudgetInstructionDetails::try_from`).
+    // Agave `TxnEffects -> ProtoTxnResult` only populates `instruction_error_index` for
+    // `TransactionError::InstructionError`, leaving it `0` for `DuplicateInstruction`.
+    for i in 0..tx.orders.len() {
+        let order = tx.orders[i]
+        if tx.keys[order.program] != COMPUTE_BUDGET { continue }
+        let idx = i.to_u32()
+        let ix_data = raw[order.data..order.data + order.length]
+        if ix_data.len() == 0 {
+            return .Err((TXL_TXERR_INSTRUCTION_ERROR, TXL_IXERR_INVALID_INSTRUCTION_DATA, idx))
+        }
+        let tag = ix_data[0]
+        if tag == 1u8 {
+            if ix_data.len() < 5 {
+                return .Err((TXL_TXERR_INSTRUCTION_ERROR, TXL_IXERR_INVALID_INSTRUCTION_DATA, idx))
+            }
+            if req_heap is .Some { return .Err((TXL_TXERR_DUPLICATE_INSTRUCTION, 0u32, 0u32)) }
+            req_heap = .Some((idx, std.bytes.load_u32_le(ix_data, 1).to_u64()))
+        } else if tag == 2u8 {
+            if ix_data.len() < 5 {
+                return .Err((TXL_TXERR_INSTRUCTION_ERROR, TXL_IXERR_INVALID_INSTRUCTION_DATA, idx))
+            }
+            if req_cu is .Some { return .Err((TXL_TXERR_DUPLICATE_INSTRUCTION, 0u32, 0u32)) }
+            req_cu = .Some(std.bytes.load_u32_le(ix_data, 1).to_u64())
+        } else if tag == 3u8 {
+            if ix_data.len() < 9 {
+                return .Err((TXL_TXERR_INSTRUCTION_ERROR, TXL_IXERR_INVALID_INSTRUCTION_DATA, idx))
+            }
+            if req_price is .Some { return .Err((TXL_TXERR_DUPLICATE_INSTRUCTION, 0u32, 0u32)) }
+            req_price = .Some(std.bytes.load_u64_le(ix_data, 1))
+        } else if tag == 4u8 {
+            if ix_data.len() < 5 {
+                return .Err((TXL_TXERR_INSTRUCTION_ERROR, TXL_IXERR_INVALID_INSTRUCTION_DATA, idx))
+            }
+            if req_loaded is .Some { return .Err((TXL_TXERR_DUPLICATE_INSTRUCTION, 0u32, 0u32)) }
+            req_loaded = .Some(std.bytes.load_u32_le(ix_data, 1).to_u64())
+        } else {
+            // Includes tag 0 (`Unused`) and any unknown discriminant.
+            return .Err((TXL_TXERR_INSTRUCTION_ERROR, TXL_IXERR_INVALID_INSTRUCTION_DATA, idx))
+        }
+    }
+
+    .Ok(TxlParsedBudget { req_heap, req_cu, req_price, req_loaded })
+}
+
+/// Phase B.1 (after ALT resolution & lock checks): sanitizes parsed ComputeBudget limits & priority fee,
+/// matching Agave `Bank::check_compute_budget_and_limits` -> `sanitize_and_convert_to_compute_budget_limits`.
+priv fn txl_finalize_compute_budget(tx: TxlParsedTx, parsed: TxlParsedBudget, feats: TxFeatures) -> Result<TxlBudget, (u32, u32, u32)> {
+    if tx.version == 2u8 {
+        // V1 ignores ComputeBudget instructions for limits; defaults are cu_limit=0, loaded_limit=0, heap=32768.
+        return .Ok(TxlBudget {
+            cu_limit: std.num.min(tx.v1_cu_limit, TXL_MAX_CU_LIMIT),
+            heap_size: tx.v1_heap_size,
+            loaded_limit: std.num.min(tx.v1_loaded_limit, TXL_MAX_LOADED_BYTES),
+            priority_fee: tx.v1_priority_fee,
+        })
+    }
+
+    // Pass 2: sanitize heap -> cu_limit -> priority_fee -> loaded_limit.
+    let heap_size = match parsed.req_heap {
+        .Some((idx, h)) => {
+            if !txl_good_heap(h) {
+                return .Err((TXL_TXERR_INSTRUCTION_ERROR, TXL_IXERR_INVALID_INSTRUCTION_DATA, idx))
+            }
+            h
+        },
+        .None => TXL_MIN_HEAP_BYTES,
+    }
+
+    let cu_limit = match parsed.req_cu {
+        .Some(v) => std.num.min(v, TXL_MAX_CU_LIMIT),
+        .None => {
+            let sum: u64 = 0
+            for order in tx.orders {
+                let add = if txl_is_builtin_3k(tx.keys[order.program], feats) {
+                    TXL_DEFAULT_BUILTIN_CU
+                } else {
+                    TXL_DEFAULT_IX_CU
+                }
+                sum = sum.saturating_add(add)
+            }
+            std.num.min(sum, TXL_MAX_CU_LIMIT)
+        },
+    }
+
+    let cu_price = parsed.req_price ?? 0u64
+    let priority_fee = txl_priority_fee_ceil(cu_price, cu_limit)
+
+    let loaded_limit = match parsed.req_loaded {
+        .Some(v) => {
+            if v == 0 { return .Err((TXL_TXERR_INVALID_LOADED_DATA_LIMIT, 0u32, 0u32)) }
+            std.num.min(v, TXL_MAX_LOADED_BYTES)
+        },
+        .None => TXL_MAX_LOADED_BYTES,
+    }
+
+    .Ok(TxlBudget { cu_limit, heap_size, loaded_limit, priority_fee })
+}
+
+priv fn txl_count_fee_sigs(tx: TxlParsedTx, raw: [u8], feats: TxFeatures) -> u64 {
+    let total = tx.signers
+    for order in tx.orders {
+        let prog = tx.keys[order.program]
+        if order.length > 0 && (
+            prog == ED25519
+                || prog == SECP256K1
+                || (prog == SECP256R1 && feats.enable_secp256r1_precompile)
+        ) {
+            total = total.saturating_add(raw[order.data].to_u64())
+        }
+    }
+    total
+}
+
+priv fn txl_is_precompile(prog: Key, feats: TxFeatures) -> bool {
+    prog == ED25519 || prog == SECP256K1 || (prog == SECP256R1 && feats.enable_secp256r1_precompile)
+}
+
+priv fn txl_contains_key(keys: [Key], target: Key) -> bool {
+    for k in keys { if k == target { return true } }
+    false
+}
+
+priv fn txl_find_held(held: [Held], key: Key) -> u64 {
+    for i in 0..held.len() {
+        if held[i].key == key { return i }
+    }
+    NO_PLACE
+}
+
+// ============================================================================
+// Exact Agave v4.5.2 Rent State Transitions (Pre- and Post-SIMD-0392)
+// ============================================================================
+
+priv fn txl_account_rent_state(lamports: u64, data_size: u64, min_balance: u64) -> TxlRentState {
+    if lamports == 0 {
+        .Uninitialized
+    } else if lamports >= min_balance {
+        .RentExempt
+    } else {
+        .RentPaying { data_size, lamports }
+    }
+}
+
+priv fn txl_pre_exec_rent_state(lamports: u64, data_size: u64, min_balance: u64, disallow_rent_paying: bool) -> TxlRentState {
+    match txl_account_rent_state(lamports, data_size, min_balance) {
+        .RentPaying { .. } => if disallow_rent_paying { .RentExempt } else { .RentPaying { data_size, lamports } },
+        other => other,
+    }
+}
+
+priv fn txl_post_exec_rent_state(
+    lamports: u64,
+    data_size: u64,
+    min_balance: u64,
+    pre_state: TxlRentState,
+    pre_balance: u64,
+    relax: bool,
+) -> TxlRentState {
+    if !relax {
+        return txl_account_rent_state(lamports, data_size, min_balance)
+    }
+    if lamports == 0 { return .Uninitialized }
+    if lamports >= min_balance { return .RentExempt }
+    if pre_state == .RentExempt && lamports >= pre_balance { return .RentExempt }
+    .RentPaying { data_size, lamports }
+}
+
+priv fn txl_rent_transition_allowed(pre_state: TxlRentState, post_state: TxlRentState) -> bool {
+    match post_state {
+        .Uninitialized | .RentExempt => true,
+        .RentPaying { data_size: post_sz, lamports: post_lam } => match pre_state {
+            .Uninitialized | .RentExempt => false,
+            .RentPaying { data_size: pre_sz, lamports: pre_lam } => post_sz == pre_sz && post_lam <= pre_lam,
+        },
+    }
+}
+
+priv fn txl_construct_instructions_data(tx: TxlParsedTx, raw: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    if tx.orders.len() > 0xffffu64 { return .None }
+    out.push_u16_le(tx.orders.len().to_u16())
+    for _ in 0..tx.orders.len() { out.push_u16_le(0) }
+    for i in 0..tx.orders.len() {
+        let order = tx.orders[i]
+        if out.len() > 0xffffu64 { return .None }
+        out.put_u16_le(2 + 2 * i, out.len().to_u16())
+        if order.count > 0xffffu64 || order.length > 0xffffu64 { return .None }
+        out.push_u16_le(order.count.to_u16())
+        for k in 0..order.count {
+            let idx = raw[order.accounts + k].to_u64()
+            let meta: u8 = (if idx < tx.signers { 1u8 } else { 0u8 }) | (if tx.writable[idx] { 2u8 } else { 0u8 })
+            out.push(meta)
+            out.push_bytes(tx.keys[idx].bytes)
+        }
+        out.push_bytes(tx.keys[order.program].bytes)
+        out.push_u16_le(order.length.to_u16())
+        out.push_bytes(raw[order.data..order.data + order.length])
+    }
+    out.push_u16_le(0)
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn txl_sum_lamports_u128(held: [Held]) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for h in held {
+        let (next_lo, carry) = std.u64.carrying_add(lo, h.lamports, false)
+        lo = next_lo
+        if carry { hi += 1 }
+    }
+    (lo, hi)
+}
+
+/// Parses unsigned base-10 integer starting at `at` in `line`, returning `(value, next_pos)`.
+priv fn txl_parse_u64_at(line: [u8], at: u64) -> Option<(u64, u64)> {
+    let pos = at
+    if pos >= line.len() { return .None }
+    let val: u64 = 0
+    let digits: u64 = 0
+    while pos < line.len() {
+        let c = line[pos]
+        if c < '0' || c > '9' { break }
+        val = val.saturating_mul(10).saturating_add((c - '0').to_u64())
+        digits += 1
+        pos += 1
+    }
+    if digits == 0 { .None } else { .Some((val, pos)) }
+}
+
+priv fn txl_bytes_has_prefix(line: [u8], prefix: [u8]) -> bool {
+    line.len() >= prefix.len() && std.bytes.eq(line[0..prefix.len()], prefix)
+}
+
+priv fn txl_bytes_has_suffix(line: [u8], suffix: [u8]) -> bool {
+    line.len() >= suffix.len() && std.bytes.eq(line[line.len() - suffix.len()..], suffix)
+}
+
+priv fn txl_find_subslice(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() == 0 || needle.len() > hay.len() { return .None }
+    let last = hay.len() - needle.len()
+    for i in 0..last + 1 {
+        if std.bytes.eq(hay[i..i + needle.len()], needle) { return .Some(i) }
+    }
+    .None
+}
+
+/// Computes SIMD-0182 `depleted_units` (CUs drained on VM fault) from `Run.log` and final `left`.
+priv fn txl_depleted_units(log: [u8], left: u64) -> u64 {
+    if log.len() == 0 { return 0 }
+    let open: Vec<u64> = []
+    let start: u64 = 0
+    while start <= log.len() {
+        let end = start
+        while end < log.len() && log[end] != '\n' { end += 1 }
+        let line = log[start..end]
+        if txl_bytes_has_prefix(line, b"Program ") {
+            if txl_find_subslice(line, b" invoke [") is .Some(_) && txl_bytes_has_suffix(line, b"]") {
+                open.push(left)
+            } else if txl_find_subslice(line, b" consumed ") is .Some(cpos)
+                && txl_bytes_has_suffix(line, b" compute units")
+            {
+                if txl_parse_u64_at(line, cpos + 10) is .Some((used, after_used)) {
+                    if after_used + 4 <= line.len() && std.bytes.eq(line[after_used..after_used + 4], b" of ") {
+                        if txl_parse_u64_at(line, after_used + 4) is .Some((avail, _)) {
+                            if open.len() > 0 {
+                                open[open.len() - 1] = avail.saturating_sub(used)
+                            }
+                        }
+                    }
+                }
+            } else if txl_bytes_has_suffix(line, b" success") {
+                let _ = open.try_pop()
+            } else if txl_find_subslice(line, b" failed: ") is .Some(_) {
+                let .Some(pre_drain) = open.try_pop() else { return 0 }
+                return if pre_drain > left { pre_drain - left } else { 0 }
+            }
+        }
+        if end >= log.len() { break }
+        start = end + 1
+    }
+    0
+}
+
+priv fn txl_commit_account_list(mut b: Bank, list: [(Key, Account)]) {
+    let slot = b.store.slot
+    for pair in list {
+        let key = pair.0
+        let acc: view Account = pair.1
+        let prev_owner = b.store.owner(key)
+        let loader_touched = acc.owner.loads() || match prev_owner {
+            .Some(o) => o.loads(),
+            .None => false,
+        }
+        if acc.lamports == 0 {
+            if b.store.knows(key) {
+                b.store.put_empty_at(key, slot)
+            }
+        } else {
+            b.store.put_at(
+                key,
+                Account {
+                    owner: acc.owner,
+                    lamports: acc.lamports,
+                    data: acc.data.clone(),
+                    executable: acc.executable,
+                },
+                slot,
+            )
+        }
+        if loader_touched {
+            invalidate_loaded_code(mut b.store, key)
+        }
+    }
+}
+
+priv fn txl_finish_fees_only(
+    mut b: Bank,
+    cfg: TxExecConfig,
+    txn_error: u32,
+    tx_fee: u64,
+    prio_fee: u64,
+    loaded_size: u64,
+    sig_count: u64,
+    move rollback_accounts: Vec<(Key, Account)>,
+) -> TxExecOutput {
+    if cfg.commit_to_store {
+        txl_commit_account_list(mut b, rollback_accounts)
+        b.tracker.sig_count += sig_count
+        b.tracker.slot_base_fees = b.tracker.slot_base_fees.saturating_add(tx_fee)
+        b.tracker.slot_priority_fees = b.tracker.slot_priority_fees.saturating_add(prio_fee)
+        if b.store.track_lthash { b.sync_tracker_lthash() }
+    }
+    TxExecOutput {
+        executed: true,
+        txn_error,
+        instruction_error: 0,
+        instruction_error_index: 0,
+        custom_error: 0,
+        return_data: [],
+        executed_units: 0,
+        depleted_units: 0,
+        transaction_fee: tx_fee,
+        prioritization_fee: prio_fee,
+        loaded_accounts_data_size: loaded_size,
+        modified_accounts: [],
+        rollback_accounts: if cfg.record_outputs { move rollback_accounts } else { [] },
+        sig_count,
+    }
+}
+
+/// Pre-loads ELF programs into `store.programs` for any `.Unread` loader-owned account in `keys`
+/// so subsequent read-only parallel wave workers can read `store` immutably with zero ELF re-parsing.
+pub fn prewarm_tx_programs(mut store: Store, keys: [Key], remove_exec_checks: bool) {
+    for k in keys {
+        let place = store.place(k)
+        if place == NO_PLACE { continue }
+        if store.kept[place].code != .Unread { continue }
+        if store.kept[place].account.lamports == 0 { continue }
+        let owner = store.kept[place].account.owner
+        if owner.loads() && (store.kept[place].account.executable || remove_exec_checks) {
+            let _ = store.code(place)
+        }
+    }
+}
+
+/// Complete, strict, feature-aware Agave v4.5.2 transaction processing engine covering all 5 phases:
+/// - Phase A: Deserialization (Legacy / V0 / SIMD-0385 V1), sanitization, limits, ALT resolution, lock demotion.
+/// - Phase B: ComputeBudget parsing / V1 inline config, signature & priority fees, blockhash/durable-nonce check.
+/// - Phase C: Durable nonce & fee-payer validation (`RollbackAccounts` capture; Unprocessable on failure).
+/// - Phase D: Account loading, SIMD-0186 LTDS (including Loader v3 ProgramData floor), program validation (FeesOnly).
+/// - Phase E: Top-level execution (in-order precompiles + System + ComputeBudget + BPF), SIMD-0182 CU depletion,
+///   SIMD-0392 post-exec rent transition, lamport conservation, and optional `Store` / `BankHashTracker` commit.
+pub fn Bank.execute_tx_strict(mut b: Bank, raw: [u8], cfg: TxExecConfig) -> TxExecOutput {
+    // ------------------------------------------------------------------------
+    // Phase A: Parse, Sanitize, Limits, Signatures, ALTs, Keys, Locks, Demote
+    // ------------------------------------------------------------------------
+    let tx = match txl_parse_tx(raw, cfg) {
+        .Ok(parsed) => move parsed,
+        .Err(code) => return txl_unprocessed(code, 0, 0, 0),
+    }
+
+    // Static message sanitization (`agave-transaction-view/src/sanitize.rs`), BEFORE ComputeBudget Pass 1 & ALT resolution.
+    let total_declared_keys = tx.own_keys
+    for alt in tx.alts {
+        if alt.writable_len == 0 && alt.readonly_len == 0 {
+            return txl_unprocessed(TXL_TXERR_SANITIZE_FAILURE, 0, 0, 0)
+        }
+        total_declared_keys = total_declared_keys.saturating_add(alt.writable_len).saturating_add(alt.readonly_len)
+    }
+    if tx.version != 2u8 && total_declared_keys > 256u64 {
+        return txl_unprocessed(TXL_TXERR_SANITIZE_FAILURE, 0, 0, 0)
+    }
+    for order in tx.orders {
+        if order.program == 0 || order.program >= tx.own_keys {
+            return txl_unprocessed(TXL_TXERR_SANITIZE_FAILURE, 0, 0, 0)
+        }
+        for k in 0..order.count {
+            if raw[order.accounts + k].to_u64() >= total_declared_keys {
+                return txl_unprocessed(TXL_TXERR_SANITIZE_FAILURE, 0, 0, 0)
+            }
+        }
+    }
+
+    if cfg.features.static_instruction_limit && tx.orders.len() > TXL_MAX_INSTRUCTIONS {
+        return txl_unprocessed(TXL_TXERR_SANITIZE_FAILURE, 0, 0, 0)
+    }
+    if cfg.features.limit_instruction_accounts {
+        for order in tx.orders {
+            if order.count > TXL_MAX_IX_ACCOUNTS {
+                return txl_unprocessed(TXL_TXERR_SANITIZE_FAILURE, 0, 0, 0)
+            }
+        }
+    }
+
+    // Optional cryptographic transaction signature verification (when `verify_signatures == true`).
+    if cfg.verify_signatures {
+        if tx.wire_sigs != tx.signers {
+            return txl_unprocessed(TXL_TXERR_SANITIZE_FAILURE, 0, 0, 0)
+        }
+        let msg_bytes = raw[tx.msg_start..tx.msg_end]
+        for i in 0..tx.signers {
+            let sig_slice = raw[tx.sigs_offset + i * 64..tx.sigs_offset + (i + 1) * 64]
+            let sig_ok = try {
+                txl_ed25519_verify_dalek(
+                    tx.keys[i].bytes,
+                    msg_bytes,
+                    sig_slice,
+                    cfg.features.ed25519_precompile_verify_strict,
+                )?
+                true
+            } catch {
+                _ => false,
+            }
+            if !sig_ok {
+                return txl_unprocessed(TXL_TXERR_SIGNATURE_FAILURE, 0, 0, 0)
+            }
+        }
+    }
+
+    // ComputeBudget Pass 1 (`RuntimeTransaction::<SanitizedTransactionView>::try_new`) BEFORE ALT resolution!
+    let parsed_budget = match txl_parse_compute_budget(tx, raw) {
+        .Ok(pb) => pb,
+        .Err((te, ie, ii)) => return txl_unprocessed(te, ie, ii, 0),
+    }
+
+    // Resolve Address Lookup Tables (V0).
+    if txl_resolve_alts_store(b.store, mut tx, raw) is .Err(alt_err) {
+        return txl_unprocessed(alt_err, 0, 0, 0)
+    }
+
+    let total_keys = tx.keys.len()
+
+    // Unique account keys check across static + ALT keys.
+    for i in 1..total_keys {
+        for j in 0..i {
+            if tx.keys[i] == tx.keys[j] {
+                return txl_unprocessed(TXL_TXERR_ACCOUNT_LOADED_TWICE, 0, 0, 0)
+            }
+        }
+    }
+
+    // Account lock limit check (64 default; 96 for V1 with `increase_tx_v1_account_lock_limit`).
+    let max_locks = if tx.version == 2u8 && cfg.features.increase_tx_v1_account_lock_limit {
+        TXL_V1_INCREASED_LOCK_LIMIT
+    } else {
+        TXL_DEFAULT_LOCK_LIMIT
+    }
+    if total_keys > max_locks {
+        return txl_unprocessed(TXL_TXERR_TOO_MANY_ACCOUNT_LOCKS, 0, 0, 0)
+    }
+
+    // Write-lock demotion: reserved keys and invoked programs (unless `THIRD_LOADER` is present).
+    let has_third_loader = txl_contains_key(tx.keys, THIRD_LOADER)
+    for i in 0..total_keys {
+        if !tx.writable[i] { continue }
+        if tx.keys[i].reserved() {
+            tx.writable[i] = false
+            continue
+        }
+        if !has_third_loader {
+            for order in tx.orders {
+                if order.program == i {
+                    tx.writable[i] = false
+                    break
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase B: Compute Budget Limits, Fees, Pre-SVM Precompiles, Blockhash/Nonce Check
+    // ------------------------------------------------------------------------
+    let budget = match txl_finalize_compute_budget(tx, parsed_budget, cfg.features) {
+        .Ok(cb) => cb,
+        .Err((te, ie, ii)) => return txl_unprocessed(te, ie, ii, 0),
+    }
+
+    let fee_sigs = txl_count_fee_sigs(tx, raw, cfg.features)
+    let tx_fee = fee_sigs.saturating_mul(cfg.lamports_per_signature)
+    let prio_fee = budget.priority_fee
+    let total_fee = tx_fee.saturating_add(prio_fee)
+
+    // Pre-SIMD-0159 precompile verification (unprocessable if `move_precompile_verification_to_svm == false`).
+    let has_precompile = false
+    for order in tx.orders {
+        if txl_is_precompile(tx.keys[order.program], cfg.features) {
+            has_precompile = true
+            break
+        }
+    }
+    let all_ix_datas: Vec<Vec<u8>> = if has_precompile {
+        let v = Vec.with_capacity<Vec<u8>>(tx.orders.len())
+        for order in tx.orders {
+            v.push(raw[order.data..order.data + order.length].to_vec())
+        }
+        move v
+    } else {
+        []
+    }
+    if has_precompile && !cfg.features.move_precompile_verification_to_svm {
+        for i in 0..tx.orders.len() {
+            let prog = tx.keys[tx.orders[i].program]
+            if !txl_is_precompile(prog, cfg.features) { continue }
+            let pc_err: Option<Wrong> = try {
+                verify_precompile_strict(prog, all_ix_datas[i], all_ix_datas, cfg.features)?
+                .None
+            } catch {
+                w => .Some(w),
+            }
+            if pc_err is .Some(w) {
+                let (ie, ce) = wrong_to_protosol_code(w)
+                return txl_unprocessed(TXL_TXERR_INSTRUCTION_ERROR, ie, i.to_u32(), ce)
+            }
+        }
+    }
+
+    // Blockhash queue lifetime check (last 151 entries, scanned newest-first) OR durable nonce detection.
+    // Matches Agave `Bank::last_blockhash_and_lamports_per_signature`: durable nonce
+    // advancement writes the last blockhash_queue entry's `lamports_per_signature`.
+    let bhq_len = cfg.blockhash_queue.len()
+    let env_blockhash = if bhq_len > 0 { cfg.blockhash_queue[bhq_len - 1].0 } else { tx.hash }
+    let env_lps = if bhq_len > 0 { cfg.blockhash_queue[bhq_len - 1].1 } else { cfg.rbh_lamports_per_signature }
+    let next_durable_nonce = durable(env_blockhash)
+
+    let bhq_start = if bhq_len > TXL_MAX_BLOCKHASH_AGE { bhq_len - TXL_MAX_BLOCKHASH_AGE } else { 0u64 }
+    let bh_valid = false
+    let bh_i = bhq_len
+    while bh_i > bhq_start {
+        bh_i -= 1
+        if cfg.blockhash_queue[bh_i].0 == tx.hash {
+            bh_valid = true
+            break
+        }
+    }
+
+    let nonce_idx: u64 = NO_PLACE
+    if !bh_valid {
+        if tx.hash == next_durable_nonce {
+            return txl_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND, 0, 0, 0)
+        }
+        if tx.orders.len() == 0 {
+            return txl_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND, 0, 0, 0)
+        }
+        let first_ix = tx.orders[0]
+        if tx.keys[first_ix.program] != SYSTEM || first_ix.length < 4 || first_ix.count == 0 {
+            return txl_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND, 0, 0, 0)
+        }
+        if std.bytes.load_u32_le(raw, first_ix.data) != 4u32 {
+            return txl_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND, 0, 0, 0)
+        }
+        let cand_idx = raw[first_ix.accounts].to_u64()
+        if cfg.features.require_static_nonce_account && cand_idx >= tx.own_keys {
+            return txl_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND, 0, 0, 0)
+        }
+        if !tx.requested_writable[cand_idx] {
+            return txl_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND, 0, 0, 0)
+        }
+        nonce_idx = cand_idx
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase C: Nonce & Fee Payer Validation (Unprocessable on Failure)
+    // ------------------------------------------------------------------------
+    let advanced_nonce_acc: Option<Account> = .None
+    if nonce_idx != NO_PLACE {
+        // Must still be writable after write-lock demotion.
+        if !tx.writable[nonce_idx] {
+            return txl_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND, 0, 0, 0)
+        }
+        let nonce_key = tx.keys[nonce_idx]
+        let n_place = b.store.place(nonce_key)
+        if n_place == NO_PLACE || b.store.kept[n_place].account.lamports == 0 {
+            return txl_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND, 0, 0, 0)
+        }
+        if b.store.kept[n_place].account.owner != SYSTEM || b.store.kept[n_place].account.data.len() < TXL_NONCE_SIZE {
+            return txl_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND, 0, 0, 0)
+        }
+        let .Some(n_state) = txl_read_nonce_state(b.store.kept[n_place].account.data) else {
+            return txl_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND, 0, 0, 0)
+        }
+        if !n_state.set || n_state.value != tx.hash || n_state.value == next_durable_nonce {
+            return txl_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND, 0, 0, 0)
+        }
+        // Authority must be a signer of instruction 0.
+        let first_ix = tx.orders[0]
+        let auth_signed = false
+        for k in 0..first_ix.count {
+            let aidx = raw[first_ix.accounts + k].to_u64()
+            if aidx < tx.signers && tx.keys[aidx] == n_state.authority {
+                auth_signed = true
+                break
+            }
+        }
+        if !auth_signed {
+            return txl_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND, 0, 0, 0)
+        }
+        // Build advanced nonce account state for `RollbackAccounts`.
+        let adv_data = b.store.kept[n_place].account.data.clone()
+        adv_data.put_u32_le(0, 1u32)
+        adv_data.put_u32_le(4, 1u32)
+        Vec.copy_from_slice(mut adv_data, 8, n_state.authority.bytes, 0, 32)
+        Vec.copy_from_slice(mut adv_data, 40, next_durable_nonce.bytes, 0, 32)
+        adv_data.put_u64_le(72, env_lps)
+        advanced_nonce_acc = .Some(Account {
+            owner: b.store.kept[n_place].account.owner,
+            lamports: b.store.kept[n_place].account.lamports,
+            data: move adv_data,
+            executable: b.store.kept[n_place].account.executable,
+        })
+    }
+
+    // Fee payer validation (`keys[0]`) matching `fee_payer_load_filter` + `validate_fee_payer`.
+    let payer_key = tx.keys[0]
+    let p_place = b.store.place(payer_key)
+    if p_place == NO_PLACE {
+        return txl_unprocessed(TXL_TXERR_INVALID_ACCOUNT_FOR_FEE, 0, 0, 0)
+    }
+    let payer_pre_lam = b.store.kept[p_place].account.lamports
+    let payer_data_len = b.store.kept[p_place].account.data.len()
+    if payer_pre_lam == 0 || b.store.kept[p_place].account.owner != SYSTEM
+        || (payer_data_len != 0 && payer_data_len != TXL_NONCE_SIZE)
+    {
+        return txl_unprocessed(TXL_TXERR_INVALID_ACCOUNT_FOR_FEE, 0, 0, 0)
+    }
+
+    let rent_sysvar = cfg.cached_rent ?? b.store.rent_sysvar()
+    let payer_min_bal: u64 = 0
+    if payer_data_len == TXL_NONCE_SIZE {
+        let .Some(p_nonce) = txl_read_nonce_state(b.store.kept[p_place].account.data) else {
+            return txl_unprocessed(TXL_TXERR_INVALID_ACCOUNT_FOR_FEE, 0, 0, 0)
+        }
+        if !p_nonce.set {
+            return txl_unprocessed(TXL_TXERR_INVALID_ACCOUNT_FOR_FEE, 0, 0, 0)
+        }
+        payer_min_bal = rent_sysvar.minimum_balance(TXL_NONCE_SIZE)
+    }
+
+    if payer_pre_lam < payer_min_bal || payer_pre_lam - payer_min_bal < total_fee {
+        return txl_unprocessed(TXL_TXERR_INSUFFICIENT_FUNDS_FOR_FEE, 0, 0, 0)
+    }
+    let payer_post_lam = payer_pre_lam - total_fee
+    let payer_rent_min = rent_sysvar.minimum_balance(payer_data_len)
+    let payer_pre_rs = txl_pre_exec_rent_state(
+        payer_pre_lam,
+        payer_data_len,
+        payer_rent_min,
+        cfg.features.relax_post_exec_min_balance_check,
+    )
+    let payer_post_rs = txl_post_exec_rent_state(
+        payer_post_lam,
+        payer_data_len,
+        payer_rent_min,
+        payer_pre_rs,
+        payer_pre_lam,
+        cfg.features.relax_post_exec_min_balance_check,
+    )
+    if !txl_rent_transition_allowed(payer_pre_rs, payer_post_rs) {
+        return txl_unprocessed(TXL_TXERR_INSUFFICIENT_FUNDS_FOR_RENT, 0, 0, 0)
+    }
+
+    // Capture `RollbackAccounts` (`FeePayerOnly` / `SameNonceAndFeePayer` / `SeparateNonceAndFeePayer`).
+    let payer_exec_data = b.store.kept[p_place].account.data.clone()
+    let payer_exec_flag = b.store.kept[p_place].account.executable
+    let rollback_accounts: Vec<(Key, Account)> = []
+    match move advanced_nonce_acc {
+        .None => {
+            rollback_accounts.push((
+                payer_key,
+                Account { owner: SYSTEM, lamports: payer_post_lam, data: payer_exec_data.clone(), executable: payer_exec_flag },
+            ))
+        },
+        .Some(adv_nonce) => {
+            if nonce_idx == 0 {
+                rollback_accounts.push((
+                    payer_key,
+                    Account { owner: SYSTEM, lamports: payer_post_lam, data: move adv_nonce.data, executable: payer_exec_flag },
+                ))
+            } else {
+                rollback_accounts.push((
+                    payer_key,
+                    Account { owner: SYSTEM, lamports: payer_post_lam, data: payer_exec_data.clone(), executable: payer_exec_flag },
+                ))
+                rollback_accounts.push((tx.keys[nonce_idx], move adv_nonce))
+            }
+        },
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase D: Account Loading, SIMD-0186 LTDS & Invoked Program Validation (FeesOnly)
+    // ------------------------------------------------------------------------
+    let loaded_size: u64 = 0
+    let loaded_limit = budget.loaded_limit
+
+    // Step 1: Charge ALT base size (8248 bytes per ALT).
+    let alt_delta = tx.alts.len().saturating_mul(TXL_ALT_BASE_SIZE)
+    loaded_size = loaded_size.saturating_add(alt_delta)
+    if loaded_size > loaded_limit {
+        let clamped = if cfg.features.define_ltds_fee_only_semantics {
+            std.num.min(loaded_size, loaded_limit)
+        } else {
+            loaded_size
+        }
+        return txl_finish_fees_only(mut b, cfg, TXL_TXERR_MAX_LOADED_DATA_EXCEEDED, tx_fee, prio_fee, clamped, tx.signers, move rollback_accounts)
+    }
+
+    let held = Vec.with_capacity<Held>(total_keys)
+    let additional_loaded: Vec<Key> = []
+
+    // Step 2: Load accounts 0..total_keys in exact transaction order (fee payer first).
+    for i in 0..total_keys {
+        let k = tx.keys[i]
+        let delta: u64 = 0
+        let h = Held {
+            key: k,
+            place: NO_PLACE,
+            writable: tx.writable[i],
+            owner: SYSTEM,
+            lamports: 0,
+            data: [],
+            executable: false,
+            code: .Unread,
+            guess: false,
+            was_owner: SYSTEM,
+            was_lamports: 0,
+            was_length: 0,
+            was: .None,
+            version: 0,
+        }
+
+        if i == 0 {
+            h.place = p_place
+            h.owner = SYSTEM
+            h.lamports = payer_post_lam
+            h.executable = payer_exec_flag
+            h.data = payer_exec_data.clone()
+            // Fee payer was live when preloaded, so it always counts `64 + data.len()` even if post-fee lamports == 0.
+            delta = TXL_ACCOUNT_BASE_SIZE.saturating_add(h.data.len())
+        } else if k == INSTRUCTIONS {
+            let .Some(ix_sysvar_data) = txl_construct_instructions_data(tx, raw) else {
+                let clamped = std.num.min(loaded_size, loaded_limit)
+                return txl_finish_fees_only(mut b, cfg, TXL_TXERR_MAX_LOADED_DATA_EXCEEDED, tx_fee, prio_fee, clamped, tx.signers, move rollback_accounts)
+            }
+            h.place = NO_PLACE
+            h.owner = SYSVAR
+            h.lamports = 0
+            h.data = move ix_sysvar_data
+            delta = 0
+        } else {
+            let place = b.store.place(k)
+            if place != NO_PLACE && b.store.kept[place].account.lamports > 0 {
+                let owner = b.store.kept[place].account.owner
+                let exec_flag = b.store.kept[place].account.executable
+                let code: Code = if owner.loads() && (exec_flag || cfg.features.remove_accounts_executable_flag_checks) {
+                    let c = b.store.code(place)
+                    // Enforce strict 1-slot DelayVisibility even when `slot == 0 && deployment_slot == 0`.
+                    if owner == THIRD_LOADER && b.store.kept[place].account.data.len() >= 36
+                        && std.bytes.load_u32_le(b.store.kept[place].account.data, 0) == 2u32
+                    {
+                        let pd_k = key_at(b.store.kept[place].account.data, 4)
+                        let pd_p = b.store.place(pd_k)
+                        if pd_p == NO_PLACE || b.store.kept[pd_p].account.lamports == 0
+                            || (b.store.slot > 0 && loader_is_delayed(b.store.kept[pd_p].account.data, b.store.slot))
+                        {
+                            .Broken
+                        } else {
+                            c
+                        }
+                    } else {
+                        c
+                    }
+                } else {
+                    .Unread
+                }
+                h.place = place
+                h.owner = owner
+                h.lamports = b.store.kept[place].account.lamports
+                h.executable = exec_flag
+                h.code = code
+                h.data = b.store.kept[place].account.data.clone()
+                delta = TXL_ACCOUNT_BASE_SIZE.saturating_add(h.data.len())
+            } else {
+                // Non-existent / 0-lamport account: 0 LTDS bytes.
+                delta = 0
+            }
+        }
+
+        loaded_size = loaded_size.saturating_add(delta)
+        if loaded_size > loaded_limit {
+            let clamped = if cfg.features.define_ltds_fee_only_semantics {
+                std.num.min(loaded_size, loaded_limit)
+            } else {
+                loaded_size
+            }
+            return txl_finish_fees_only(mut b, cfg, TXL_TXERR_MAX_LOADED_DATA_EXCEEDED, tx_fee, prio_fee, clamped, tx.signers, move rollback_accounts)
+        }
+
+        // Loader v3 implicit ProgramData accounting (account_loader.rs:582-616).
+        if h.owner == THIRD_LOADER && h.data.len() >= 36 && std.bytes.load_u32_le(h.data, 0) == 2u32 {
+            let pd_key = key_at(h.data, 4)
+            if !txl_contains_key(tx.keys, pd_key) && !txl_contains_key(additional_loaded, pd_key) {
+                let pd_place = b.store.place(pd_key)
+                let pd_exists = pd_place != NO_PLACE && b.store.kept[pd_place].account.lamports > 0
+                let pd_delta: u64 = if cfg.features.loaderv3_programdata_size_floor {
+                    let pd_len = if pd_exists { b.store.kept[pd_place].account.data.len() } else { 0u64 }
+                    TXL_ACCOUNT_BASE_SIZE.saturating_add(std.num.max(pd_len, TXL_PROGRAMDATA_META_SIZE))
+                } else if pd_exists {
+                    TXL_ACCOUNT_BASE_SIZE.saturating_add(b.store.kept[pd_place].account.data.len())
+                } else {
+                    0u64
+                }
+                loaded_size = loaded_size.saturating_add(pd_delta)
+                if loaded_size > loaded_limit {
+                    let clamped = if cfg.features.define_ltds_fee_only_semantics {
+                        std.num.min(loaded_size, loaded_limit)
+                    } else {
+                        loaded_size
+                    }
+                    return txl_finish_fees_only(mut b, cfg, TXL_TXERR_MAX_LOADED_DATA_EXCEEDED, tx_fee, prio_fee, clamped, tx.signers, move rollback_accounts)
+                }
+                additional_loaded.push(pd_key)
+            }
+        }
+
+        h.was_owner = h.owner
+        h.was_lamports = h.lamports
+        h.was_length = h.data.len()
+        held.push(move h)
+    }
+
+    // Step 3: Validate invoked program accounts (FeesOnly on failure!).
+    for order in tx.orders {
+        if held[order.program].place == NO_PLACE || held[order.program].lamports == 0 {
+            return txl_finish_fees_only(mut b, cfg, TXL_TXERR_PROGRAM_ACCOUNT_NOT_FOUND, tx_fee, prio_fee, loaded_size, tx.signers, move rollback_accounts)
+        }
+        let valid_owner = held[order.program].owner == NATIVE_LOADER || held[order.program].owner.loads()
+        let exec_ok = cfg.features.remove_accounts_executable_flag_checks || held[order.program].executable
+        if !valid_owner || !exec_ok {
+            return txl_finish_fees_only(mut b, cfg, TXL_TXERR_INVALID_PROGRAM_FOR_EXECUTION, tx_fee, prio_fee, loaded_size, tx.signers, move rollback_accounts)
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase E: Execution, Top-Level Precompiles, Rent Check, Lamport Conservation
+    // ------------------------------------------------------------------------
+    let lamports_before = txl_sum_lamports_u128(held)
+    let pre_rent = Vec.with_capacity<TxlPreAcctRent>(total_keys)
+    let pre_exec = Vec.with_capacity<bool>(total_keys)
+    for i in 0..total_keys {
+        pre_exec.push(held[i].executable)
+        if held[i].writable {
+            let dlen = held[i].data.len()
+            let lam = held[i].lamports
+            let min_b = rent_sysvar.minimum_balance(dlen)
+            let rs = txl_pre_exec_rent_state(
+                lam,
+                dlen,
+                min_b,
+                cfg.features.relax_post_exec_min_balance_check,
+            )
+            pre_rent.push(TxlPreAcctRent {
+                writable: true,
+                state: rs,
+                balance: lam,
+                data_size: dlen,
+                owner: held[i].owner,
+            })
+        } else {
+            pre_rent.push(TxlPreAcctRent {
+                writable: false,
+                state: .Uninitialized,
+                balance: 0,
+                data_size: 0,
+                owner: SYSTEM,
+            })
+        }
+    }
+
+    let need_logging = cfg.record_outputs || !cfg.features.deplete_cu_meter_on_vm_failure
+    let r = Run {
+        held: move held,
+        left: budget.cu_limit,
+        heap: budget.heap_size,
+        stack: [],
+        trace: [],
+        surplus: (0, 0),
+        growth: 0,
+        answer: [],
+        answerer: SYSTEM,
+        watched: b.watched.clone(),
+        events: [],
+        nonce: next_durable_nonce,
+        doubt: false,
+        generous: false,
+        lack: .Nothing,
+        logging: need_logging,
+        log: [],
+        log_most: std.u64.MAX,
+        logged: 0,
+        full: false,
+        strict_features: .Some(cfg.features.raw_features.clone()),
+        strict_nonce_env: .Some((next_durable_nonce, env_lps)),
+    }
+
+    let book_idx = txl_find_held(r.held, INSTRUCTIONS)
+    let txn_error: u32 = TXL_TXERR_OK
+    let ix_error: u32 = 0u32
+    let ix_err_index: u32 = 0u32
+    let custom_err: u32 = 0u32
+    let precompile_error = false
+
+    for i in 0..tx.orders.len() {
+        let order = tx.orders[i]
+        let roles = Vec.with_capacity<Role>(order.count)
+        for k in 0..order.count {
+            let idx = raw[order.accounts + k].to_u64()
+            let first = k
+            for before in 0..k {
+                if roles[before].index == idx { first = before; break }
+            }
+            roles.push(Role { index: idx, signer: idx < tx.signers, writable: tx.writable[idx], first })
+        }
+        if book_idx != NO_PLACE {
+            let at = r.held[book_idx].data.len() - 2
+            r.held[book_idx].data.put_u16_le(at, i.to_u16())
+        }
+
+        let prog_id = tx.keys[order.program]
+        let ix_slice = raw[order.data..order.data + order.length]
+
+        let ended: Option<Wrong> = if has_precompile && txl_is_precompile(prog_id, cfg.features) {
+            if r.trace.len() >= 64 {
+                .Some(TRACE_TOO_LONG)
+            } else {
+                // Agave `InvokeContext::process_precompile` does NOT clear `return_data`.
+                r.trace.push(Traced { program: order.program, height: 0, caller: NO_PLACE, roles: move roles, data: ix_slice.to_vec() })
+                if cfg.features.move_precompile_verification_to_svm {
+                    try {
+                        verify_precompile_strict(prog_id, ix_slice, all_ix_datas, cfg.features)?
+                        .None
+                    } catch {
+                        w => {
+                            precompile_error = true
+                            .Some(w)
+                        },
+                    }
+                } else {
+                    .None
+                }
+            }
+        } else {
+            r.step(b.store, order.program, move roles, ix_slice.to_vec(), NO_PLACE)
+        }
+
+        if ended is .Some(w) {
+            let (ie, ce) = wrong_to_protosol_code(w)
+            txn_error = TXL_TXERR_INSTRUCTION_ERROR
+            ix_error = ie
+            ix_err_index = i.to_u32()
+            custom_err = ce
+            break
+        }
+    }
+
+    // SIMD-0182 depleted compute units tracking.
+    let depleted_units: u64 = if txn_error != TXL_TXERR_OK && need_logging {
+        txl_depleted_units(r.log, r.left)
+    } else {
+        0u64
+    }
+    if !cfg.features.deplete_cu_meter_on_vm_failure && depleted_units > 0 {
+        r.left = r.left.saturating_add(depleted_units)
+        depleted_units = 0u64
+    }
+    let executed_units = budget.cu_limit.saturating_sub(r.left)
+
+    // Post-execution rent transition check (pre- and post-SIMD-0392, skipping INCINERATOR).
+    if txn_error == TXL_TXERR_OK {
+        for i in 0..total_keys {
+            let pre = pre_rent[i]
+            if !pre.writable { continue }
+            if r.held[i].key == INCINERATOR { continue }
+            let post_len = r.held[i].data.len()
+            let min_b = rent_sysvar.minimum_balance(post_len)
+            let relax = cfg.features.relax_post_exec_min_balance_check
+                && pre.data_size >= post_len
+                && pre.state == .RentExempt
+                && pre.owner == r.held[i].owner
+            let post_rs = txl_post_exec_rent_state(r.held[i].lamports, post_len, min_b, pre.state, pre.balance, relax)
+            if !txl_rent_transition_allowed(pre.state, post_rs) {
+                txn_error = TXL_TXERR_INSUFFICIENT_FUNDS_FOR_RENT
+                break
+            }
+        }
+    }
+
+    // Lamport conservation check.
+    if txn_error == TXL_TXERR_OK {
+        let lamports_after = txl_sum_lamports_u128(r.held)
+        if lamports_after.0 != lamports_before.0 || lamports_after.1 != lamports_before.1 {
+            txn_error = TXL_TXERR_UNBALANCED_TRANSACTION
+        }
+    }
+
+    // Fast full-replay path: commit changed accounts directly with zero intermediate cloning.
+    if !cfg.record_outputs {
+        if cfg.commit_to_store {
+            let slot = b.store.slot
+            if txn_error == TXL_TXERR_OK {
+                for i in 0..total_keys {
+                    if !r.held[i].writable || r.held[i].key == INSTRUCTIONS { continue }
+                    let changed = (i == 0 && total_fee > 0)
+                        || r.held[i].lamports != r.held[i].was_lamports
+                        || r.held[i].owner != r.held[i].was_owner
+                        || r.held[i].version != 0
+                        || r.held[i].executable != pre_exec[i]
+                    if !changed { continue }
+                    let key = r.held[i].key
+                    let prev_owner = b.store.owner(key)
+                    let loader_touched = r.held[i].owner.loads() || match prev_owner {
+                        .Some(o) => o.loads(),
+                        .None => false,
+                    }
+                    if r.held[i].lamports == 0 {
+                        if b.store.knows(key) {
+                            b.store.put_empty_at(key, slot)
+                        }
+                    } else {
+                        let moved_data = std.mem.take(mut r.held[i].data)
+                        b.store.put_at(
+                            key,
+                            Account {
+                                owner: r.held[i].owner,
+                                lamports: r.held[i].lamports,
+                                data: move moved_data,
+                                executable: r.held[i].executable,
+                            },
+                            slot,
+                        )
+                    }
+                    if loader_touched {
+                        invalidate_loaded_code(mut b.store, key)
+                    }
+                }
+            } else {
+                txl_commit_account_list(mut b, rollback_accounts)
+            }
+            b.tracker.sig_count += tx.signers
+            b.tracker.slot_base_fees = b.tracker.slot_base_fees.saturating_add(tx_fee)
+            b.tracker.slot_priority_fees = b.tracker.slot_priority_fees.saturating_add(prio_fee)
+            if b.store.track_lthash { b.sync_tracker_lthash() }
+        }
+        return TxExecOutput {
+            executed: true,
+            txn_error,
+            instruction_error: ix_error,
+            instruction_error_index: ix_err_index,
+            custom_error: custom_err,
+            return_data: [],
+            executed_units,
+            depleted_units: 0,
+            transaction_fee: tx_fee,
+            prioritization_fee: prio_fee,
+            loaded_accounts_data_size: loaded_size,
+            modified_accounts: [],
+            rollback_accounts: [],
+            sig_count: tx.signers,
+            cu_avail: r.left,
+            precompile_error,
+        }
+    }
+
+    // Build post-execution writable accounts snapshot.
+    let modified_accounts: Vec<(Key, Account)> = []
+    for i in 0..total_keys {
+        if !r.held[i].writable || r.held[i].key == INSTRUCTIONS { continue }
+        modified_accounts.push((
+            r.held[i].key,
+            Account {
+                owner: r.held[i].owner,
+                lamports: r.held[i].lamports,
+                data: r.held[i].data.clone(),
+                executable: r.held[i].executable,
+            },
+        ))
+    }
+
+    let final_rollback: Vec<(Key, Account)> = if txn_error == TXL_TXERR_OK { [] } else { move rollback_accounts }
+
+    // Commit to `Bank.store` & update `BankHashTracker` if requested.
+    if cfg.commit_to_store {
+        if txn_error == TXL_TXERR_OK {
+            txl_commit_account_list(mut b, modified_accounts)
+        } else {
+            txl_commit_account_list(mut b, final_rollback)
+        }
+        b.tracker.sig_count += tx.signers
+        b.tracker.slot_base_fees = b.tracker.slot_base_fees.saturating_add(tx_fee)
+        b.tracker.slot_priority_fees = b.tracker.slot_priority_fees.saturating_add(prio_fee)
+        if b.store.track_lthash { b.sync_tracker_lthash() }
+    }
+
+    // Compute CostModel metrics for BlockCostTracker.
+    let ed_sigs: u64 = 0
+    let k1_sigs: u64 = 0
+    let r1_sigs: u64 = 0
+    let ix_data_bytes: u64 = 0
+    let allocated_bytes: u64 = 0
+    for i in 0..tx.orders.len() {
+        let order = tx.orders[i]
+        let prog = tx.keys[order.program]
+        let d = raw[order.data..order.data + order.length]
+        ix_data_bytes = ix_data_bytes.saturating_add(d.len())
+        if d.len() > 0 {
+            if prog == ED25519 { ed_sigs = ed_sigs.saturating_add(d[0].to_u64()) }
+            else if prog == SECP256K1 { k1_sigs = k1_sigs.saturating_add(d[0].to_u64()) }
+            else if prog == SECP256R1 && cfg.features.enable_secp256r1_precompile { r1_sigs = r1_sigs.saturating_add(d[0].to_u64()) }
+        }
+        if prog == SYSTEM && d.len() >= 12 {
+            let tag = std.bytes.load_u32_le(d, 0)
+            if (tag == 0u32 || tag == 13u32) && d.len() >= 20 {
+                allocated_bytes = allocated_bytes.saturating_add(std.bytes.load_u64_le(d, 12))
+            } else if tag == 8u32 && d.len() >= 12 {
+                allocated_bytes = allocated_bytes.saturating_add(std.bytes.load_u64_le(d, 4))
+            }
+        }
+    }
+    let write_keys: Vec<Key> = []
+    for i in 0..total_keys {
+        if tx.writable[i] { write_keys.push(tx.keys[i]) }
+    }
+
+    TxExecOutput {
+        executed: true,
+        txn_error,
+        instruction_error: ix_error,
+        instruction_error_index: ix_err_index,
+        custom_error: custom_err,
+        return_data: move r.answer,
+        executed_units,
+        depleted_units,
+        transaction_fee: tx_fee,
+        prioritization_fee: prio_fee,
+        loaded_accounts_data_size: loaded_size,
+        modified_accounts: move modified_accounts,
+        rollback_accounts: move final_rollback,
+        sig_count: tx.signers,
+        cu_avail: r.left,
+        ed25519_sigs: ed_sigs,
+        secp256k1_sigs: k1_sigs,
+        secp256r1_sigs: r1_sigs,
+        ix_data_bytes,
+        allocated_bytes,
+        write_keys: move write_keys,
+        precompile_error,
+    }
+}
+
+priv fn txl_delta_unprocessed(txn_error: u32) -> StrictTxDelta {
+    StrictTxDelta {
+        executed: false,
+        txn_error,
+        sig_count: 0,
+        transaction_fee: 0,
+        prioritization_fee: 0,
+        incinerator_modified: false,
+        writes: [],
+    }
+}
+
+priv fn txl_delta_fees_only(
+    txn_error: u32,
+    tx_fee: u64,
+    prio_fee: u64,
+    sig_count: u64,
+    move rollback_accounts: Vec<(Key, Account)>,
+) -> StrictTxDelta {
+    StrictTxDelta {
+        executed: true,
+        txn_error,
+        sig_count,
+        transaction_fee: tx_fee,
+        prioritization_fee: prio_fee,
+        incinerator_modified: false,
+        writes: move rollback_accounts,
+    }
+}
+
+priv fn txl_delta_fees_only_bres(
+    store: Store,
+    overrides: [(Key, Account)],
+    res_pre: view LresTxPre,
+    raw: [u8],
+    record_results: bool,
+    txn_error: u32,
+    tx_fee: u64,
+    prio_fee: u64,
+    sig_count: u64,
+    move rollback_accounts: Vec<(Key, Account)>,
+) -> StrictTxDelta {
+    if !record_results {
+        return txl_delta_fees_only(txn_error, tx_fee, prio_fee, sig_count, move rollback_accounts)
+    }
+    let empty_traced: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let bres_entry = lres_encode_strict_tx(
+        store,
+        overrides,
+        res_pre,
+        [],
+        rollback_accounts,
+        lres_tx_seal(raw),
+        lres_strict_error_to_refusal(txn_error, 0u32, .None),
+        0u64,
+        tx_fee.saturating_add(prio_fee),
+        empty_traced,
+        b"",
+        [],
+    )
+    StrictTxDelta {
+        executed: true,
+        txn_error,
+        sig_count,
+        transaction_fee: tx_fee,
+        prioritization_fee: prio_fee,
+        incinerator_modified: false,
+        writes: move rollback_accounts,
+        bres_entry: move bres_entry,
+    }
+}
+
+priv fn txl_find_override(overrides: [(Key, Account)], key: Key) -> u64 {
+    let i: u64 = 0
+    while i < overrides.len() {
+        if overrides[i].0 == key { return i }
+        i += 1
+    }
+    NO_PLACE
+}
+
+priv fn txl_build_rollback_writes(
+    payer_key: Key,
+    payer_post_lam: u64,
+    payer_exec_flag: bool,
+    move payer_rb_data: Vec<u8>,
+    nonce_idx: u64,
+    nonce_key: Key,
+    move advanced_nonce_acc: Option<Account>,
+) -> Vec<(Key, Account)> {
+    let rb: Vec<(Key, Account)> = Vec.with_capacity(2)
+    match move advanced_nonce_acc {
+        .None => {
+            rb.push((
+                payer_key,
+                Account { owner: SYSTEM, lamports: payer_post_lam, data: move payer_rb_data, executable: payer_exec_flag },
+            ))
+        },
+        .Some(adv_nonce) => {
+            if nonce_idx == 0 {
+                rb.push((
+                    payer_key,
+                    Account { owner: SYSTEM, lamports: payer_post_lam, data: move adv_nonce.data, executable: payer_exec_flag },
+                ))
+            } else {
+                rb.push((
+                    payer_key,
+                    Account { owner: SYSTEM, lamports: payer_post_lam, data: move payer_rb_data, executable: payer_exec_flag },
+                ))
+                rb.push((nonce_key, move adv_nonce))
+            }
+        },
+    }
+    rb
+}
+
+/// Executes one strict Agave v4.5.2 transaction against an immutable read-only `store` whose
+/// required programs have been pre-loaded via `prewarm_tx_programs`, layering predecessor-written
+/// account states from `overrides` on top of `store` with zero double-cloning.
+/// Safe to invoke concurrently across worker threads on conflict-free DAG transactions.
+pub fn execute_tx_strict_with_overrides(
+    store: Store,
+    raw: [u8],
+    cfg: TxExecConfig,
+    move overrides: Vec<(Key, Account)>,
+) -> StrictTxDelta {
+    // Phase A: Parse, Sanitize, Limits, Signatures, ALTs, Keys, Locks, Demote
+    let tx = match txl_parse_tx(raw, cfg) {
+        .Ok(parsed) => move parsed,
+        .Err(code) => return txl_delta_unprocessed(code),
+    }
+
+    let total_declared_keys = tx.own_keys
+    for alt in tx.alts {
+        if alt.writable_len == 0 && alt.readonly_len == 0 {
+            return txl_delta_unprocessed(TXL_TXERR_SANITIZE_FAILURE)
+        }
+        total_declared_keys = total_declared_keys.saturating_add(alt.writable_len).saturating_add(alt.readonly_len)
+    }
+    if tx.version != 2u8 && total_declared_keys > 256u64 {
+        return txl_delta_unprocessed(TXL_TXERR_SANITIZE_FAILURE)
+    }
+    for order in tx.orders {
+        if order.program == 0 || order.program >= tx.own_keys {
+            return txl_delta_unprocessed(TXL_TXERR_SANITIZE_FAILURE)
+        }
+        for k in 0..order.count {
+            if raw[order.accounts + k].to_u64() >= total_declared_keys {
+                return txl_delta_unprocessed(TXL_TXERR_SANITIZE_FAILURE)
+            }
+        }
+    }
+    if cfg.features.static_instruction_limit && tx.orders.len() > TXL_MAX_INSTRUCTIONS {
+        return txl_delta_unprocessed(TXL_TXERR_SANITIZE_FAILURE)
+    }
+    if cfg.features.limit_instruction_accounts {
+        for order in tx.orders {
+            if order.count > TXL_MAX_IX_ACCOUNTS {
+                return txl_delta_unprocessed(TXL_TXERR_SANITIZE_FAILURE)
+            }
+        }
+    }
+    if cfg.verify_signatures {
+        if tx.wire_sigs != tx.signers {
+            return txl_delta_unprocessed(TXL_TXERR_SANITIZE_FAILURE)
+        }
+        let msg_bytes = raw[tx.msg_start..tx.msg_end]
+        for i in 0..tx.signers {
+            let sig_slice = raw[tx.sigs_offset + i * 64..tx.sigs_offset + (i + 1) * 64]
+            let sig_ok = try {
+                txl_ed25519_verify_dalek(
+                    tx.keys[i].bytes,
+                    msg_bytes,
+                    sig_slice,
+                    cfg.features.ed25519_precompile_verify_strict,
+                )?
+                true
+            } catch {
+                _ => false,
+            }
+            if !sig_ok {
+                return txl_delta_unprocessed(TXL_TXERR_SIGNATURE_FAILURE)
+            }
+        }
+    }
+
+    let parsed_budget = match txl_parse_compute_budget(tx, raw) {
+        .Ok(pb) => pb,
+        .Err((te, _, _)) => return txl_delta_unprocessed(te),
+    }
+
+    if txl_resolve_alts_store(store, mut tx, raw) is .Err(alt_err) {
+        return txl_delta_unprocessed(alt_err)
+    }
+
+    let total_keys = tx.keys.len()
+    for i in 1..total_keys {
+        for j in 0..i {
+            if tx.keys[i] == tx.keys[j] {
+                return txl_delta_unprocessed(TXL_TXERR_ACCOUNT_LOADED_TWICE)
+            }
+        }
+    }
+
+    let max_locks = if tx.version == 2u8 && cfg.features.increase_tx_v1_account_lock_limit {
+        TXL_V1_INCREASED_LOCK_LIMIT
+    } else {
+        TXL_DEFAULT_LOCK_LIMIT
+    }
+    if total_keys > max_locks {
+        return txl_delta_unprocessed(TXL_TXERR_TOO_MANY_ACCOUNT_LOCKS)
+    }
+
+    let has_third_loader = txl_contains_key(tx.keys, THIRD_LOADER)
+    for i in 0..total_keys {
+        if !tx.writable[i] { continue }
+        if tx.keys[i].reserved() {
+            tx.writable[i] = false
+            continue
+        }
+        if !has_third_loader {
+            for order in tx.orders {
+                if order.program == i {
+                    tx.writable[i] = false
+                    break
+                }
+            }
+        }
+    }
+
+    // Phase B: Compute Budget Limits, Fees, Precompiles, Blockhash / Durable Nonce
+    let budget = match txl_finalize_compute_budget(tx, parsed_budget, cfg.features) {
+        .Ok(cb) => cb,
+        .Err((te, _, _)) => return txl_delta_unprocessed(te),
+    }
+    let fee_sigs = txl_count_fee_sigs(tx, raw, cfg.features)
+    let tx_fee = fee_sigs.saturating_mul(cfg.lamports_per_signature)
+    let prio_fee = budget.priority_fee
+    let total_fee = tx_fee.saturating_add(prio_fee)
+
+    let has_precompile = false
+    for order in tx.orders {
+        if txl_is_precompile(tx.keys[order.program], cfg.features) {
+            has_precompile = true
+            break
+        }
+    }
+    let all_ix_datas: Vec<Vec<u8>> = if has_precompile {
+        let v = Vec.with_capacity<Vec<u8>>(tx.orders.len())
+        for order in tx.orders {
+            v.push(raw[order.data..order.data + order.length].to_vec())
+        }
+        move v
+    } else {
+        []
+    }
+    if has_precompile && !cfg.features.move_precompile_verification_to_svm {
+        for i in 0..tx.orders.len() {
+            let prog = tx.keys[tx.orders[i].program]
+            if !txl_is_precompile(prog, cfg.features) { continue }
+            let pc_err: Option<Wrong> = try {
+                verify_precompile_strict(prog, all_ix_datas[i], all_ix_datas, cfg.features)?
+                .None
+            } catch {
+                w => .Some(w),
+            }
+            if pc_err is .Some(_) {
+                return txl_delta_unprocessed(TXL_TXERR_INSTRUCTION_ERROR)
+            }
+        }
+    }
+
+    let bhq_len = cfg.blockhash_queue.len()
+    let env_blockhash = if bhq_len > 0 { cfg.blockhash_queue[bhq_len - 1].0 } else { tx.hash }
+    let env_lps = if bhq_len > 0 { cfg.blockhash_queue[bhq_len - 1].1 } else { cfg.rbh_lamports_per_signature }
+    let next_durable_nonce = durable(env_blockhash)
+
+    let bhq_start = if bhq_len > TXL_MAX_BLOCKHASH_AGE { bhq_len - TXL_MAX_BLOCKHASH_AGE } else { 0u64 }
+    let bh_valid = false
+    let bh_i = bhq_len
+    while bh_i > bhq_start {
+        bh_i -= 1
+        if cfg.blockhash_queue[bh_i].0 == tx.hash {
+            bh_valid = true
+            break
+        }
+    }
+
+    let nonce_idx: u64 = NO_PLACE
+    if !bh_valid {
+        if tx.hash == next_durable_nonce || tx.orders.len() == 0 {
+            return txl_delta_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND)
+        }
+        let first_ix = tx.orders[0]
+        if tx.keys[first_ix.program] != SYSTEM || first_ix.length < 4 || first_ix.count == 0 {
+            return txl_delta_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND)
+        }
+        if std.bytes.load_u32_le(raw, first_ix.data) != 4u32 {
+            return txl_delta_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND)
+        }
+        let cand_idx = raw[first_ix.accounts].to_u64()
+        if cfg.features.require_static_nonce_account && cand_idx >= tx.own_keys {
+            return txl_delta_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND)
+        }
+        if !tx.requested_writable[cand_idx] {
+            return txl_delta_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND)
+        }
+        nonce_idx = cand_idx
+    }
+
+    // Phase C: Nonce & Fee Payer Validation (checking `overrides` before immutable `store`)
+    let advanced_nonce_acc: Option<Account> = .None
+    let nonce_key = SYSTEM
+    if nonce_idx != NO_PLACE {
+        if !tx.writable[nonce_idx] {
+            return txl_delta_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND)
+        }
+        nonce_key = tx.keys[nonce_idx]
+        let n_ov = txl_find_override(overrides, nonce_key)
+        let (n_live, n_owner, n_lam, n_exec, n_data_copy) = if n_ov != NO_PLACE {
+            let acc: view Account = overrides[n_ov].1
+            (acc.lamports > 0, acc.owner, acc.lamports, acc.executable, acc.data.clone())
+        } else {
+            let n_place = store.place(nonce_key)
+            if n_place != NO_PLACE && store.kept[n_place].account.lamports > 0 {
+                let acc: view Account = store.kept[n_place].account
+                (true, acc.owner, acc.lamports, acc.executable, acc.data.clone())
+            } else {
+                (false, SYSTEM, 0u64, false, Vec.with_capacity_u8(0))
+            }
+        }
+        if !n_live || n_owner != SYSTEM || n_data_copy.len() < TXL_NONCE_SIZE {
+            return txl_delta_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND)
+        }
+        let .Some(n_state) = txl_read_nonce_state(n_data_copy) else {
+            return txl_delta_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND)
+        }
+        if !n_state.set || n_state.value != tx.hash || n_state.value == next_durable_nonce {
+            return txl_delta_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND)
+        }
+        let first_ix = tx.orders[0]
+        let auth_signed = false
+        for k in 0..first_ix.count {
+            let aidx = raw[first_ix.accounts + k].to_u64()
+            if aidx < tx.signers && tx.keys[aidx] == n_state.authority {
+                auth_signed = true
+                break
+            }
+        }
+        if !auth_signed {
+            return txl_delta_unprocessed(TXL_TXERR_BLOCKHASH_NOT_FOUND)
+        }
+        n_data_copy.put_u32_le(0, 1u32)
+        n_data_copy.put_u32_le(4, 1u32)
+        Vec.copy_from_slice(mut n_data_copy, 8, n_state.authority.bytes, 0, 32)
+        Vec.copy_from_slice(mut n_data_copy, 40, next_durable_nonce.bytes, 0, 32)
+        n_data_copy.put_u64_le(72, env_lps)
+        advanced_nonce_acc = .Some(Account {
+            owner: n_owner,
+            lamports: n_lam,
+            data: move n_data_copy,
+            executable: n_exec,
+        })
+    }
+
+    let payer_key = tx.keys[0]
+    let p_ov = txl_find_override(overrides, payer_key)
+    let p_place: u64 = NO_PLACE
+    let payer_pre_lam: u64 = 0
+    let payer_owner: Key = SYSTEM
+    let payer_data_len: u64 = 0
+    let payer_exec_flag: bool = false
+    if p_ov != NO_PLACE {
+        let p_acc: view Account = overrides[p_ov].1
+        if p_acc.lamports == 0 {
+            return txl_delta_unprocessed(TXL_TXERR_INVALID_ACCOUNT_FOR_FEE)
+        }
+        p_place = 0u64
+        payer_pre_lam = p_acc.lamports
+        payer_owner = p_acc.owner
+        payer_data_len = p_acc.data.len()
+        payer_exec_flag = p_acc.executable
+    } else {
+        p_place = store.place(payer_key)
+        if p_place == NO_PLACE {
+            return txl_delta_unprocessed(TXL_TXERR_INVALID_ACCOUNT_FOR_FEE)
+        }
+        let p_acc: view Account = store.kept[p_place].account
+        payer_pre_lam = p_acc.lamports
+        payer_owner = p_acc.owner
+        payer_data_len = p_acc.data.len()
+        payer_exec_flag = p_acc.executable
+    }
+    if payer_pre_lam == 0 || payer_owner != SYSTEM
+        || (payer_data_len != 0 && payer_data_len != TXL_NONCE_SIZE)
+    {
+        return txl_delta_unprocessed(TXL_TXERR_INVALID_ACCOUNT_FOR_FEE)
+    }
+
+    let rent_sysvar = cfg.cached_rent ?? store.rent_sysvar()
+    let payer_min_bal: u64 = 0
+    let payer_exec_data: Vec<u8> = if payer_data_len == 0 {
+        []
+    } else if p_ov != NO_PLACE {
+        overrides[p_ov].1.data.clone()
+    } else {
+        store.kept[p_place].account.data.clone()
+    }
+    if payer_data_len == TXL_NONCE_SIZE {
+        let .Some(p_nonce) = txl_read_nonce_state(payer_exec_data) else {
+            return txl_delta_unprocessed(TXL_TXERR_INVALID_ACCOUNT_FOR_FEE)
+        }
+        if !p_nonce.set {
+            return txl_delta_unprocessed(TXL_TXERR_INVALID_ACCOUNT_FOR_FEE)
+        }
+        payer_min_bal = rent_sysvar.minimum_balance(TXL_NONCE_SIZE)
+    }
+    if payer_pre_lam < payer_min_bal || payer_pre_lam - payer_min_bal < total_fee {
+        return txl_delta_unprocessed(TXL_TXERR_INSUFFICIENT_FUNDS_FOR_FEE)
+    }
+    let payer_post_lam = payer_pre_lam - total_fee
+    let payer_rent_min = rent_sysvar.minimum_balance(payer_data_len)
+    let payer_pre_rs = txl_pre_exec_rent_state(
+        payer_pre_lam,
+        payer_data_len,
+        payer_rent_min,
+        cfg.features.relax_post_exec_min_balance_check,
+    )
+    let payer_post_rs = txl_post_exec_rent_state(
+        payer_post_lam,
+        payer_data_len,
+        payer_rent_min,
+        payer_pre_rs,
+        payer_pre_lam,
+        cfg.features.relax_post_exec_min_balance_check,
+    )
+    if !txl_rent_transition_allowed(payer_pre_rs, payer_post_rs) {
+        return txl_delta_unprocessed(TXL_TXERR_INSUFFICIENT_FUNDS_FOR_RENT)
+    }
+
+    // Keep rollback payer data only if non-empty (99.9% of mainnet fee payers have 0-byte data).
+    let payer_rb_data: Vec<u8> = if payer_data_len > 0 { payer_exec_data.clone() } else { [] }
+
+    let res_pre = if cfg.record_results {
+        lres_capture_tx_pre(store, overrides, tx.keys)
+    } else {
+        LresTxPre { keys: [], stood: [] }
+    }
+
+    // Phase D: Account Loading, SIMD-0186 LTDS & Invoked Program Validation (FeesOnly)
+    let loaded_size: u64 = tx.alts.len().saturating_mul(TXL_ALT_BASE_SIZE)
+    let loaded_limit = budget.loaded_limit
+    if loaded_size > loaded_limit {
+        let rb = txl_build_rollback_writes(payer_key, payer_post_lam, payer_exec_flag, move payer_rb_data, nonce_idx, nonce_key, move advanced_nonce_acc)
+        return txl_delta_fees_only_bres(store, overrides, res_pre, raw, cfg.record_results, TXL_TXERR_MAX_LOADED_DATA_EXCEEDED, tx_fee, prio_fee, tx.signers, move rb)
+    }
+
+    // Track which account indices are referenced by any instruction's `accounts` list so read-only
+    // invoked-only Loader v1/v2 program accounts skip cloning their 100 KB-1 MB ELF bytes.
+    let in_ix_accts = Vec.with_capacity<bool>(total_keys)
+    for _ in 0..total_keys { in_ix_accts.push(false) }
+    for order in tx.orders {
+        for k in 0..order.count {
+            in_ix_accts[raw[order.accounts + k].to_u64()] = true
+        }
+    }
+
+    let held = Vec.with_capacity<Held>(total_keys)
+    let additional_loaded: Vec<Key> = []
+
+    for i in 0..total_keys {
+        let k = tx.keys[i]
+        let delta: u64 = 0
+        let real_len: u64 = 0
+        let h = Held {
+            key: k,
+            place: NO_PLACE,
+            writable: tx.writable[i],
+            owner: SYSTEM,
+            lamports: 0,
+            data: [],
+            executable: false,
+            code: .Unread,
+            guess: false,
+            was_owner: SYSTEM,
+            was_lamports: 0,
+            was_length: 0,
+            was: .None,
+            version: 0,
+        }
+
+        if i == 0 {
+            h.place = p_place
+            h.owner = SYSTEM
+            h.lamports = payer_post_lam
+            h.executable = payer_exec_flag
+            h.data = std.mem.take(mut payer_exec_data)
+            real_len = h.data.len()
+            delta = TXL_ACCOUNT_BASE_SIZE.saturating_add(real_len)
+        } else if k == INSTRUCTIONS {
+            let .Some(ix_sysvar_data) = txl_construct_instructions_data(tx, raw) else {
+                let rb = txl_build_rollback_writes(payer_key, payer_post_lam, payer_exec_flag, move payer_rb_data, nonce_idx, nonce_key, move advanced_nonce_acc)
+                return txl_delta_fees_only_bres(store, overrides, res_pre, raw, cfg.record_results, TXL_TXERR_MAX_LOADED_DATA_EXCEEDED, tx_fee, prio_fee, tx.signers, move rb)
+            }
+            h.place = NO_PLACE
+            h.owner = SYSVAR
+            h.lamports = 0
+            h.data = move ix_sysvar_data
+            real_len = h.data.len()
+            delta = 0
+        } else {
+            let ov_i = txl_find_override(overrides, k)
+            if ov_i != NO_PLACE {
+                if overrides[ov_i].1.lamports > 0 {
+                    let owner = overrides[ov_i].1.owner
+                    let exec_flag = overrides[ov_i].1.executable
+                    let code: Code = if owner.loads() && (exec_flag || cfg.features.remove_accounts_executable_flag_checks) {
+                        let sp = store.place(k)
+                        if sp != NO_PLACE { store.kept[sp].code } else { .Unread }
+                    } else {
+                        .Unread
+                    }
+                    h.place = 0u64
+                    h.owner = owner
+                    h.lamports = overrides[ov_i].1.lamports
+                    h.executable = exec_flag
+                    h.code = code
+                    h.data = if cfg.record_results {
+                        overrides[ov_i].1.data.clone()
+                    } else {
+                        std.mem.take(mut overrides[ov_i].1.data)
+                    }
+                    real_len = h.data.len()
+                    delta = TXL_ACCOUNT_BASE_SIZE.saturating_add(real_len)
+                } else {
+                    delta = 0
+                }
+            } else {
+                let place = store.place(k)
+                if place != NO_PLACE && store.kept[place].account.lamports > 0 {
+                    let owner = store.kept[place].account.owner
+                    let exec_flag = store.kept[place].account.executable
+                    let code: Code = if owner.loads() && (exec_flag || cfg.features.remove_accounts_executable_flag_checks) {
+                        let c = store.kept[place].code
+                        if owner == THIRD_LOADER && store.kept[place].account.data.len() >= 36
+                            && std.bytes.load_u32_le(store.kept[place].account.data, 0) == 2u32
+                        {
+                            let pd_k = key_at(store.kept[place].account.data, 4)
+                            let pd_p = store.place(pd_k)
+                            if pd_p == NO_PLACE || store.kept[pd_p].account.lamports == 0
+                                || (store.slot > 0 && loader_is_delayed(store.kept[pd_p].account.data, store.slot))
+                            {
+                                .Broken
+                            } else {
+                                c
+                            }
+                        } else {
+                            c
+                        }
+                    } else {
+                        .Unread
+                    }
+                    h.place = place
+                    h.owner = owner
+                    h.lamports = store.kept[place].account.lamports
+                    h.executable = exec_flag
+                    h.code = code
+                    real_len = store.kept[place].account.data.len()
+                    let skip_clone = !tx.writable[i] && !in_ix_accts[i] && owner != THIRD_LOADER && owner != SYSTEM
+                    if !skip_clone {
+                        h.data = store.kept[place].account.data.clone()
+                    }
+                    delta = TXL_ACCOUNT_BASE_SIZE.saturating_add(real_len)
+                } else {
+                    delta = 0
+                }
+            }
+        }
+
+        loaded_size = loaded_size.saturating_add(delta)
+        if loaded_size > loaded_limit {
+            let rb = txl_build_rollback_writes(payer_key, payer_post_lam, payer_exec_flag, move payer_rb_data, nonce_idx, nonce_key, move advanced_nonce_acc)
+            return txl_delta_fees_only_bres(store, overrides, res_pre, raw, cfg.record_results, TXL_TXERR_MAX_LOADED_DATA_EXCEEDED, tx_fee, prio_fee, tx.signers, move rb)
+        }
+
+        if h.owner == THIRD_LOADER && h.data.len() >= 36 && std.bytes.load_u32_le(h.data, 0) == 2u32 {
+            let pd_key = key_at(h.data, 4)
+            if !txl_contains_key(tx.keys, pd_key) && !txl_contains_key(additional_loaded, pd_key) {
+                let pd_place = store.place(pd_key)
+                let pd_exists = pd_place != NO_PLACE && store.kept[pd_place].account.lamports > 0
+                let pd_delta: u64 = if cfg.features.loaderv3_programdata_size_floor {
+                    let pd_len = if pd_exists { store.kept[pd_place].account.data.len() } else { 0u64 }
+                    TXL_ACCOUNT_BASE_SIZE.saturating_add(std.num.max(pd_len, TXL_PROGRAMDATA_META_SIZE))
+                } else if pd_exists {
+                    TXL_ACCOUNT_BASE_SIZE.saturating_add(store.kept[pd_place].account.data.len())
+                } else {
+                    0u64
+                }
+                loaded_size = loaded_size.saturating_add(pd_delta)
+                if loaded_size > loaded_limit {
+                    let rb = txl_build_rollback_writes(payer_key, payer_post_lam, payer_exec_flag, move payer_rb_data, nonce_idx, nonce_key, move advanced_nonce_acc)
+                    return txl_delta_fees_only_bres(store, overrides, res_pre, raw, cfg.record_results, TXL_TXERR_MAX_LOADED_DATA_EXCEEDED, tx_fee, prio_fee, tx.signers, move rb)
+                }
+                additional_loaded.push(pd_key)
+            }
+        }
+
+        h.was_owner = h.owner
+        h.was_lamports = h.lamports
+        h.was_length = real_len
+        held.push(move h)
+    }
+
+    for order in tx.orders {
+        if held[order.program].place == NO_PLACE || held[order.program].lamports == 0 {
+            let rb = txl_build_rollback_writes(payer_key, payer_post_lam, payer_exec_flag, move payer_rb_data, nonce_idx, nonce_key, move advanced_nonce_acc)
+            return txl_delta_fees_only_bres(store, overrides, res_pre, raw, cfg.record_results, TXL_TXERR_PROGRAM_ACCOUNT_NOT_FOUND, tx_fee, prio_fee, tx.signers, move rb)
+        }
+        let valid_owner = held[order.program].owner == NATIVE_LOADER || held[order.program].owner.loads()
+        let exec_ok = cfg.features.remove_accounts_executable_flag_checks || held[order.program].executable
+        if !valid_owner || !exec_ok {
+            let rb = txl_build_rollback_writes(payer_key, payer_post_lam, payer_exec_flag, move payer_rb_data, nonce_idx, nonce_key, move advanced_nonce_acc)
+            return txl_delta_fees_only_bres(store, overrides, res_pre, raw, cfg.record_results, TXL_TXERR_INVALID_PROGRAM_FOR_EXECUTION, tx_fee, prio_fee, tx.signers, move rb)
+        }
+    }
+
+    // Phase E: Execution, Top-Level Precompiles, Rent Check, Lamport Conservation
+    let lamports_before = txl_sum_lamports_u128(held)
+    let pre_rent = Vec.with_capacity<TxlPreAcctRent>(total_keys)
+    let pre_exec = Vec.with_capacity<bool>(total_keys)
+    for i in 0..total_keys {
+        pre_exec.push(held[i].executable)
+        if held[i].writable {
+            let dlen = held[i].data.len()
+            let lam = held[i].lamports
+            let min_b = rent_sysvar.minimum_balance(dlen)
+            let rs = txl_pre_exec_rent_state(lam, dlen, min_b, cfg.features.relax_post_exec_min_balance_check)
+            pre_rent.push(TxlPreAcctRent { writable: true, state: rs, balance: lam, data_size: dlen, owner: held[i].owner })
+        } else {
+            pre_rent.push(TxlPreAcctRent { writable: false, state: .Uninitialized, balance: 0, data_size: 0, owner: SYSTEM })
+        }
+    }
+
+    let need_logging = !cfg.features.deplete_cu_meter_on_vm_failure || cfg.record_results
+    let r = Run {
+        held: move held,
+        left: budget.cu_limit,
+        heap: budget.heap_size,
+        stack: [],
+        trace: [],
+        surplus: (0, 0),
+        growth: 0,
+        answer: [],
+        answerer: SYSTEM,
+        watched: [],
+        events: [],
+        nonce: next_durable_nonce,
+        doubt: false,
+        generous: false,
+        lack: .Nothing,
+        logging: need_logging,
+        log: [],
+        log_most: if cfg.record_results { LOG_MOST } else { std.u64.MAX },
+        logged: 0,
+        full: false,
+        strict_features: .Some(cfg.features.raw_features.clone()),
+        strict_nonce_env: .Some((next_durable_nonce, env_lps)),
+    }
+
+    let book_idx = txl_find_held(r.held, INSTRUCTIONS)
+    let txn_error: u32 = TXL_TXERR_OK
+    let err_ix_index: u32 = 0u32
+    let err_wrong: Option<Wrong> = .None
+
+    for i in 0..tx.orders.len() {
+        let order = tx.orders[i]
+        let roles = Vec.with_capacity<Role>(order.count)
+        for k in 0..order.count {
+            let idx = raw[order.accounts + k].to_u64()
+            let first = k
+            for before in 0..k {
+                if roles[before].index == idx { first = before; break }
+            }
+            roles.push(Role { index: idx, signer: idx < tx.signers, writable: tx.writable[idx], first })
+        }
+        if book_idx != NO_PLACE {
+            let at = r.held[book_idx].data.len() - 2
+            r.held[book_idx].data.put_u16_le(at, i.to_u16())
+        }
+
+        let prog_id = tx.keys[order.program]
+        let ix_slice = raw[order.data..order.data + order.length]
+        let ended: Option<Wrong> = if has_precompile && txl_is_precompile(prog_id, cfg.features) {
+            if r.trace.len() >= 64 {
+                .Some(TRACE_TOO_LONG)
+            } else {
+                r.trace.push(Traced { program: order.program, height: 0, caller: NO_PLACE, roles: move roles, data: ix_slice.to_vec() })
+                if cfg.features.move_precompile_verification_to_svm {
+                    try {
+                        verify_precompile_strict(prog_id, ix_slice, all_ix_datas, cfg.features)?
+                        .None
+                    } catch {
+                        w => .Some(w),
+                    }
+                } else {
+                    .None
+                }
+            }
+        } else if !need_logging && prog_id == COMPUTE_BUDGET && r.held[order.program].owner == NATIVE_LOADER {
+            if r.trace.len() >= 64 {
+                .Some(TRACE_TOO_LONG)
+            } else {
+                r.trace.push(Traced { program: order.program, height: 0, caller: NO_PLACE, roles: move roles, data: ix_slice.to_vec() })
+                r.answer.clear()
+                r.answerer = COMPUTE_BUDGET
+                if r.left < TXL_COMPUTE_BUDGET_CU_COST {
+                    r.left = 0
+                    .Some(NO_UNITS)
+                } else {
+                    r.left -= TXL_COMPUTE_BUDGET_CU_COST
+                    .None
+                }
+            }
+        } else if !need_logging && prog_id == SYSTEM && r.held[order.program].owner == NATIVE_LOADER {
+            if r.trace.len() >= 64 {
+                .Some(TRACE_TOO_LONG)
+            } else {
+                let tplace = r.trace.len()
+                r.trace.push(Traced { program: order.program, height: 0, caller: NO_PLACE, roles: [], data: [] })
+                r.stack.push(order.program)
+                let frame = Frame { program: order.program, id: SYSTEM, roles: move roles, spots: [], old: false, place: tplace }
+                r.answer.clear()
+                r.answerer = SYSTEM
+                let sys_ended: Option<Wrong> = try {
+                    r.system_strict_with_lps(store, frame, ix_slice, cfg.features, r.strict_nonce_env)?
+                    .None
+                } catch {
+                    w => .Some(w),
+                }
+                let _ = r.stack.try_pop()
+                r.trace[tplace].data = ix_slice.to_vec()
+                r.trace[tplace].roles = std.mem.take(mut frame.roles)
+                if sys_ended is .None && (r.surplus.0 != 0 || r.surplus.1 != 0) {
+                    .Some(UNBALANCED)
+                } else {
+                    sys_ended
+                }
+            }
+        } else {
+            r.step(store, order.program, move roles, ix_slice.to_vec(), NO_PLACE)
+        }
+
+        if ended is .Some(w) {
+            txn_error = TXL_TXERR_INSTRUCTION_ERROR
+            err_ix_index = i.to_u32()
+            err_wrong = .Some(w)
+            break
+        }
+    }
+
+    if txn_error == TXL_TXERR_OK {
+        for i in 0..total_keys {
+            let pre = pre_rent[i]
+            if !pre.writable { continue }
+            if r.held[i].key == INCINERATOR { continue }
+            let post_len = r.held[i].data.len()
+            let min_b = rent_sysvar.minimum_balance(post_len)
+            let relax = cfg.features.relax_post_exec_min_balance_check
+                && pre.data_size >= post_len
+                && pre.state == .RentExempt
+                && pre.owner == r.held[i].owner
+            let post_rs = txl_post_exec_rent_state(r.held[i].lamports, post_len, min_b, pre.state, pre.balance, relax)
+            if !txl_rent_transition_allowed(pre.state, post_rs) {
+                txn_error = TXL_TXERR_INSUFFICIENT_FUNDS_FOR_RENT
+                err_ix_index = i.to_u32()
+                break
+            }
+        }
+    }
+
+    if txn_error == TXL_TXERR_OK {
+        let lamports_after = txl_sum_lamports_u128(r.held)
+        if lamports_after.0 != lamports_before.0 || lamports_after.1 != lamports_before.1 {
+            txn_error = TXL_TXERR_UNBALANCED_TRANSACTION
+        }
+    }
+
+    let bres_entry: Vec<u8> = if cfg.record_results && txn_error == TXL_TXERR_OK {
+        let executed_units = budget.cu_limit.saturating_sub(r.left)
+        let traced = r.traced()
+        lres_encode_strict_tx(
+            store,
+            overrides,
+            res_pre,
+            r.held,
+            [],
+            lres_tx_seal(raw),
+            .None,
+            executed_units,
+            total_fee,
+            traced,
+            r.log,
+            r.ends,
+        )
+    } else {
+        []
+    }
+
+    let incinerator_modified = false
+    let writes: Vec<(Key, Account)> = if txn_error == TXL_TXERR_OK {
+        let ws: Vec<(Key, Account)> = []
+        for i in 0..total_keys {
+            if !r.held[i].writable || r.held[i].key == INSTRUCTIONS { continue }
+            if r.held[i].key == INCINERATOR { incinerator_modified = true }
+            let changed = (i == 0 && total_fee > 0)
+                || r.held[i].lamports != r.held[i].was_lamports
+                || r.held[i].owner != r.held[i].was_owner
+                || r.held[i].version != 0
+                || r.held[i].executable != pre_exec[i]
+            if !changed { continue }
+            let moved_data = std.mem.take(mut r.held[i].data)
+            ws.push((
+                r.held[i].key,
+                Account {
+                    owner: r.held[i].owner,
+                    lamports: r.held[i].lamports,
+                    data: move moved_data,
+                    executable: r.held[i].executable,
+                },
+            ))
+        }
+        move ws
+    } else {
+        txl_build_rollback_writes(payer_key, payer_post_lam, payer_exec_flag, move payer_rb_data, nonce_idx, nonce_key, move advanced_nonce_acc)
+    }
+
+    if cfg.record_results && txn_error != TXL_TXERR_OK {
+        let executed_units = budget.cu_limit.saturating_sub(r.left)
+        let traced = r.traced()
+        bres_entry = lres_encode_strict_tx(
+            store,
+            overrides,
+            res_pre,
+            [],
+            writes,
+            lres_tx_seal(raw),
+            lres_strict_error_to_refusal(txn_error, err_ix_index, err_wrong),
+            executed_units,
+            total_fee,
+            traced,
+            r.log,
+            r.ends,
+        )
+    }
+
+    StrictTxDelta {
+        executed: true,
+        txn_error,
+        sig_count: tx.signers,
+        transaction_fee: tx_fee,
+        prioritization_fee: prio_fee,
+        incinerator_modified,
+        writes: move writes,
+        bres_entry: move bres_entry,
+    }
+}
+
+/// Executes one strict Agave v4.5.2 transaction against an immutable read-only `store` whose
+/// required programs have been pre-loaded via `prewarm_tx_programs`.
+/// Safe to invoke concurrently across worker threads on conflict-free Sealevel waves.
+pub fn execute_tx_strict_readonly(store: Store, raw: [u8], cfg: TxExecConfig) -> StrictTxDelta {
+    execute_tx_strict_with_overrides(store, raw, cfg, [])
+}

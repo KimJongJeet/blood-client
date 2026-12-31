@@ -1,0 +1,3970 @@
+/// Live full-replay engine beside the live chain.
+///
+/// Reuses `fr_seed_bank`, `fr_init_replay_state`, `fr_replay_one_block`, and `StrictWorkerPool`
+/// from `svm/full_replay.blood` & `svm/sealevel.blood` without changing or slowing `svm live`
+/// or `svm full-replay`:
+///   - Continuous ring reading + incremental snapshot layer discovery & startup catch-up
+///   - Strict 3-state account model (known-value, known-empty, never-asked), iterative
+///     ALT & Loader v3 ProgramData resolution, and background lookahead prefetching
+///   - Bounded memory (`<= 16 GB`, 10-minute / configurable idle eviction with
+///     `changedSlot <= last_door_exact_slot` and protected sysvar/vote/feature/stake retention)
+///   - Per-block & 100-block stdout logging + non-blocking dedicated local HTTP server
+///     on `127.0.0.1:PORT` (`GET /replay/state`, `POST /replay/accounts`, finished blocks only)
+///   - Fail-closed fault recovery, `DIR/differs-<slot>.txt` reporting, in-process
+///     auto-restart, and validator layer second proof (`layersChecked`)
+///   - Background `getProgramAccountsV2` Stake sweep & epoch-boundary readiness guard
+///
+/// 100% pure Blood 0.0.28. All private symbols are prefixed with `lre_` / `LRE_` / `Lre`.
+namespace svm
+
+// ---------------------------------------------------------------------------
+// Constants & Configuration
+// ---------------------------------------------------------------------------
+
+pub const LRE_DEFAULT_EVICT_IDLE_SECS: u64 = 600
+pub const LRE_DEFAULT_MAX_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024
+pub const LRE_DEFAULT_DOOR_TIMEOUT_MS: u64 = 10_000
+pub const LRE_DEFAULT_WORKERS: u64 = 16
+pub const LRE_DOOR_CONCURRENCY: u64 = 4
+pub const LRE_HTTP_MAX_ACCOUNTS: u64 = 1_000
+
+priv const LRE_SYSVAR_FEES: Key = key("SysvarFees111111111111111111111111111111111")
+priv const LRE_SYSVAR_REWARDS: Key = key("SysvarRewards111111111111111111111111111111")
+
+priv const LRE_QUEUE_MAX_WAIT_BLOCKS: u64 = 4_096
+priv const LRE_PASSED_HISTORY_MAX: u64 = 2_048
+priv const LRE_PREFETCH_BATCH_BLOCKS: u64 = 16
+priv const LRE_STAKE_PAGE_LIMIT: u64 = 10_000
+priv const LRE_STAKE_FETCH_IDLE_CHUNK: u64 = 4_000
+priv const LRE_STAKE_FETCH_BUSY_CHUNK: u64 = 1_000
+priv const LRE_EVICT_EVERY_BLOCKS: u64 = 10
+priv const LRE_EVICT_EVERY_NS: u64 = 1_000_000_000
+priv const LRE_EVICT_SCAN_BUDGET: u64 = 131_072
+priv const LRE_EVICT_MAX_PER_TICK: u64 = 24_576
+priv const LRE_LAYER_CHECK_EVERY_BLOCKS: u64 = 20
+priv const LRE_LAYER_CHECK_EVERY_NS: u64 = 5_000_000_000
+priv const LRE_DIFF_WAIT_MAX_NS: u64 = 120_000_000_000
+
+priv const LRE_HTTP_HEADER_MAX: u64 = 16_384
+priv const LRE_HTTP_BODY_MAX: u64 = 131_072
+priv const LRE_HTTP_CONNS_MAX: u64 = 256
+priv const LRE_HTTP_LISTENER_TOKEN: u64 = 1
+priv const LRE_HTTP_FIRST_CONN_TOKEN: u64 = 16
+priv const LRE_HTTP_POLL_NS: u64 = 2_000_000
+priv const LRE_HTTP_IDLE_NS: u64 = 60_000_000_000
+
+/// Runtime configuration for `svm full-replay-live DIR RING DOOR PORT`.
+pub struct LiveReplayConfig {
+    dir: str
+    ring_path: str
+    door_url: str
+    port: u16
+    evict_idle_secs: u64 = LRE_DEFAULT_EVICT_IDLE_SECS
+    max_memory_bytes: u64 = LRE_DEFAULT_MAX_MEMORY_BYTES
+    door_timeout_ms: u64 = LRE_DEFAULT_DOOR_TIMEOUT_MS
+    workers: u64 = LRE_DEFAULT_WORKERS
+    /// Optional stop limit after `max_blocks` ok blocks in a row (`0` = run indefinitely).
+    max_blocks: u64 = 0
+    /// Whether to run the background Stake sweep once caught up.
+    enable_stake_sweep: bool = true
+    /// Optional cap on total restart attempts for bounded tests (`0` = unlimited).
+    max_restarts: u64 = 0
+    /// Test-only hook: omits one address from every door reply, so that the tests of the unknown-account guard
+    /// can leave a single account out of the door's answers end-to-end.
+    omit_door_key: Option<Key> = .None
+    /// Resilient door retry policy during live run (default: 1s retry, up to 85% queue fill).
+    door_retry_policy: DoorRetryPolicy = DoorRetryPolicy {}
+    /// Maximum ms to wait for a newer snapshot layer if a few startup answers come from the future.
+    future_layer_wait_ms: u64 = 75_000
+    /// Maximum wire payload bytes retained in the `BACC` block ring (default 2 GiB).
+    bacc_max_bytes: u64 = BACC_MAX_BYTES
+    /// Cooldown between full-store memory-pressure eviction scans (default 60s).
+    pressure_evict_cooldown_ns: u64 = LRE_PRESSURE_EVICT_COOLDOWN_NS
+}
+
+/// Last bank-hash or validator-layer difference observed during live replay.
+pub struct LiveDiffInfo {
+    slot: u64
+    ours: [u8; 32]
+    chain: [u8; 32]
+    accounts: Vec<str>
+}
+
+/// Last automatic restart reason observed during live replay.
+pub struct LiveRestartInfo {
+    slot: u64
+    why: str
+}
+
+/// Snapshot of live replay status rendered by `GET /replay/state` and the 100-block summary line.
+pub struct LiveStateSnapshot {
+    slot: u64
+    bank_hash: [u8; 32]
+    in_a_row: u64
+    since: u64
+    start_slot: u64
+    starts: u64
+    behind_blocks: u64
+    /// Mean block replay time in tenths of a millisecond (e.g. `742` -> `74.2`).
+    mean_ms_x10: u64
+    most_ms: u64
+    accounts: u64
+    memory_bytes: u64
+    layers_checked: u64
+    stake_accounts_ready: bool
+    stake_accounts_loaded: u64
+    door_questions: u64
+    last_difference: Option<LiveDiffInfo>
+    last_restart: Option<LiveRestartInfo>
+}
+
+/// One discovered incremental snapshot layer file in `DIR`.
+pub struct LreLayerFile {
+    base_slot: u64
+    slot: u64
+    path: str
+    is_zst: bool
+}
+
+/// One committed account entry held inside the HTTP server's read-only mirror.
+pub struct LreMirrorEntry {
+    changed_slot: Option<u64>
+    account: Option<Account>
+}
+
+/// What the layer that a run began with says about the accounts that are not alive in it.
+pub struct LreLayerStart {
+    base_slot: u64
+    slot: u64
+    /// Closed in the layer, and no block has named them yet.
+    closed: std.SecureMap<Key, bool>
+}
+
+/// Recorded consensus hashes for one passed block (used for the second proof against the validators' snapshot layers).
+pub struct LrePassedBlock {
+    slot: u64
+    bank_hash: [u8; 32]
+    lthash: LtHash
+    /// Two sums that no bank hash covers. The rewards of the next epoch are made of them. 0 stands for not known.
+    capitalization: u64 = 0
+    block_height: u64 = 0
+}
+
+@derive(std.Json)
+priv struct LreProgAcctItemJson {
+    pubkey: str
+}
+
+@derive(std.Json)
+priv struct LreProgAcctValJson {
+    accounts: Vec<LreProgAcctItemJson> = []
+    paginationKey: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct LreProgAcctResJson {
+    value: Option<LreProgAcctValJson> = .None
+    accounts: Option<Vec<LreProgAcctItemJson>> = .None
+    paginationKey: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct LreProgAcctReplyJson {
+    result: Option<LreProgAcctResJson> = .None
+}
+
+priv fn lre_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0x6c, 0x72, 0x65, 0x5f, 0x6c, 0x69, 0x76, 0x65, 0x5f, 0x72, 0x65, 0x70, 0x6c, 0x61, 0x79, 0x02])
+}
+
+priv fn lre_trim_slash(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let end = raw.len()
+    while end > 1 && (raw[end - 1] == '/' || raw[end - 1] == '\\') {
+        end -= 1
+    }
+    std.text.from_utf8_lossy(raw.view_of()[0..end])
+}
+
+priv fn lre_door_error_text(err: DoorError) -> str {
+    match err {
+        .Timeout { why } => "door timeout: $why",
+        .Http { status, why } => "door HTTP $status: $why",
+        .InvalidReply { why } => "door invalid reply: $why",
+        .NonLocalUrl { url } => "non-local door URL refused: $url",
+    }
+}
+
+priv fn lre_stdout_line(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))
+}
+
+priv fn lre_parse_ascii_u64(bytes: [u8]) -> Option<u64> {
+    if bytes.is_empty() { return .None }
+    let acc: u64 = 0
+    for b in bytes {
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+priv fn lre_is_base58_char(b: u8) -> bool {
+    if b >= '1' && b <= '9' { return true }
+    if b >= 'A' && b <= 'H' { return true }
+    if b >= 'J' && b <= 'N' { return true }
+    if b >= 'P' && b <= 'Z' { return true }
+    if b >= 'a' && b <= 'k' { return true }
+    if b >= 'm' && b <= 'z' { return true }
+    false
+}
+
+priv fn lre_parse_strict_key(bytes: [u8]) -> Option<Key> {
+    if bytes.len() < 32 || bytes.len() > 44 { return .None }
+    for b in bytes {
+        if !lre_is_base58_char(b) { return .None }
+    }
+    let text = Vec.into_str(bytes.to_vec()) ?? ""
+    if text.len() != bytes.len() { return .None }
+    let k = key(text)
+    if k.text() == text { .Some(k) } else { .None }
+}
+
+priv fn lre_clone_account(acc: view Account) -> Account {
+    Account {
+        owner: acc.owner,
+        lamports: acc.lamports,
+        data: acc.data.clone(),
+        executable: acc.executable,
+    }
+}
+
+priv fn lre_clone_diff(d: view LiveDiffInfo) -> LiveDiffInfo {
+    let accts: Vec<str> = Vec.with_capacity(d.accounts.len())
+    for a in d.accounts { accts.push(a.clone()) }
+    LiveDiffInfo { slot: d.slot, ours: d.ours, chain: d.chain, accounts: move accts }
+}
+
+priv fn lre_clone_restart(r: view LiveRestartInfo) -> LiveRestartInfo {
+    LiveRestartInfo { slot: r.slot, why: r.why.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Incremental Snapshot Layer Discovery
+// ---------------------------------------------------------------------------
+
+/// Parses `incremental-snapshot-<base>-<slot>-<hash>.tar.zst` (or `.tar`), returning
+/// `.Some((base_slot, layer_slot))`. Rejects temp files (e.g. `.tmp`), partial names, and invalid slots.
+pub fn parse_incremental_layer_filename(name: str) -> Option<(u64, u64)> {
+    let raw = std.bytes.of_str(name)
+    let prefix = b"incremental-snapshot-"
+    if raw.len() <= prefix.len() || !std.bytes.eq(raw.view_of()[0..prefix.len()], prefix) {
+        return .None
+    }
+    let body_end: u64 = 0
+    if raw.len() > prefix.len() + 8 && std.bytes.eq(raw.view_of()[raw.len() - 8..raw.len()], b".tar.zst") {
+        body_end = raw.len() - 8
+    } else if raw.len() > prefix.len() + 4 && std.bytes.eq(raw.view_of()[raw.len() - 4..raw.len()], b".tar") {
+        body_end = raw.len() - 4
+    } else {
+        return .None
+    }
+    let body = raw.view_of()[prefix.len()..body_end]
+    let d1 = std.bytes.find_byte(body, 0, body.len(), '-')
+    if d1 == 0 || d1 >= body.len() { return .None }
+    let d2 = std.bytes.find_byte(body, d1 + 1, body.len(), '-')
+    if d2 <= d1 + 1 || d2 >= body.len() { return .None }
+    let hash_part = body[d2 + 1..body.len()]
+    if hash_part.is_empty() { return .None }
+    for b in hash_part {
+        if !lre_is_base58_char(b) { return .None }
+    }
+    let base_slot = lre_parse_ascii_u64(body[0..d1])?
+    let layer_slot = lre_parse_ascii_u64(body[d1 + 1..d2])?
+    if layer_slot == 0 || layer_slot < base_slot { return .None }
+    .Some((base_slot, layer_slot))
+}
+
+/// Scans `dir` for complete incremental snapshot layers, deduplicating by slot (preferring `.tar`
+/// if both `.tar` and `.tar.zst` exist for the same slot) and sorting ascending by `slot`.
+pub fn scan_incremental_layers(dir: str) -> Vec<LreLayerFile> needs { std.sys.Fs } {
+    let clean = lre_trim_slash(dir)
+    let entries = match (try std.sys.Fs.list(clean)) {
+        .Ok(list) => move list,
+        .Err(_) => return [],
+    }
+    let found: Vec<LreLayerFile> = []
+    for ent in entries {
+        let .Some((base_slot, slot)) = parse_incremental_layer_filename(ent.name) else { continue }
+        let is_zst = ent.name.ends_with(".tar.zst")
+        let full_path = "$clean/${ent.name}"
+        let replaced = false
+        let i: u64 = 0
+        while i < found.len() {
+            if found[i].slot == slot {
+                if found[i].is_zst && !is_zst {
+                    found[i] = LreLayerFile { base_slot, slot, path: full_path.clone(), is_zst }
+                }
+                replaced = true
+                break
+            }
+            i += 1
+        }
+        if !replaced {
+            found.push(LreLayerFile { base_slot, slot, path: move full_path, is_zst })
+        }
+    }
+    found.sort_by({ a, b =>
+        if a.slot < b.slot { .Less }
+        else if a.slot > b.slot { .Greater }
+        else { .Equal }
+    })
+    found
+}
+
+/// Loads an incremental snapshot layer from disk (`.tar.zst` or `.tar`).
+pub fn load_layer_archive(layer: view LreLayerFile) -> Result<SnapshotArchive, str> needs { std.sys.Fs } {
+    if layer.is_zst {
+        match read_snapshot_tar_zst(layer.path) {
+            .Ok(arc) => .Ok(move arc),
+            .Err(err) => .Err("load layer ${layer.path}: $err"),
+        }
+    } else {
+        match read_snapshot_tar(layer.path) {
+            .Ok(arc) => .Ok(move arc),
+            .Err(err) => .Err("load layer ${layer.path}: $err"),
+        }
+    }
+}
+
+/// Finds the newest layer `S` in `layers` such that `queue` contains a direct child block with
+/// `parent == S` (normally `S + 1`, or the first non-skipped slot after `S`) and every subsequent
+/// block in `queue` connects contiguously without any discontinuity after `S`.
+pub fn find_ready_layer(layers: [LreLayerFile], queue: [CaseBlock], bad_slot_cutoff: u64) -> Option<u64> {
+    if layers.is_empty() || queue.is_empty() { return .None }
+    let li = layers.len()
+    while li > 0 {
+        li -= 1
+        let s = layers[li].slot
+        if bad_slot_cutoff > s { continue }
+        let start_idx = std.u64.MAX
+        let qi: u64 = 0
+        while qi < queue.len() {
+            if queue[qi].slot > s && queue[qi].parent == s {
+                start_idx = qi
+                break
+            }
+            qi += 1
+        }
+        if start_idx == std.u64.MAX { continue }
+        let contiguous = true
+        let j = start_idx + 1
+        while j < queue.len() {
+            if queue[j].parent != queue[j - 1].slot {
+                contiguous = false
+                break
+            }
+            j += 1
+        }
+        if contiguous {
+            return .Some(li)
+        }
+    }
+    .None
+}
+
+priv fn lre_queue_insert(mut queue: Vec<CaseBlock>, move blk: CaseBlock) {
+    let slot = blk.slot
+    if !queue.is_empty() {
+        let last_slot = queue[queue.len() - 1].slot
+        if slot == last_slot { return }
+        if slot > last_slot {
+            queue.push(move blk)
+            return
+        }
+    }
+    let i: u64 = 0
+    while i < queue.len() {
+        if queue[i].slot == slot { return }
+        if queue[i].slot > slot { break }
+        i += 1
+    }
+    let next: Vec<CaseBlock> = Vec.with_capacity(queue.len() + 1)
+    let k: u64 = 0
+    let pending: Option<CaseBlock> = .Some(move blk)
+    for item in move std.mem.take(mut queue) {
+        if k == i {
+            if pending.take() is .Some(b) {
+                next.push(move b)
+            }
+        }
+        next.push(move item)
+        k += 1
+    }
+    if pending.take() is .Some(b) { next.push(move b) }
+    queue = move next
+}
+
+priv fn lre_queue_drop_upto(mut queue: Vec<CaseBlock>, max_drop_slot: u64) {
+    let keep_from: u64 = 0
+    while keep_from < queue.len() && queue[keep_from].slot <= max_drop_slot {
+        keep_from += 1
+    }
+    if keep_from == 0 { return }
+    let kept: Vec<CaseBlock> = Vec.with_capacity(queue.len() - keep_from)
+    let i: u64 = 0
+    for item in move std.mem.take(mut queue) {
+        if i >= keep_from { kept.push(move item) }
+        i += 1
+    }
+    queue = move kept
+}
+
+priv fn lre_queue_pop_front(mut queue: Vec<CaseBlock>) -> Option<CaseBlock> {
+    if queue.is_empty() { return .None }
+    let first: Option<CaseBlock> = .None
+    let rest: Vec<CaseBlock> = Vec.with_capacity(queue.len() - 1)
+    let i: u64 = 0
+    for item in move std.mem.take(mut queue) {
+        if i == 0 {
+            first = .Some(move item)
+        } else {
+            rest.push(move item)
+        }
+        i += 1
+    }
+    queue = move rest
+    first
+}
+
+priv fn lre_queue_trim_max(mut queue: Vec<CaseBlock>, max_keep: u64) {
+    if queue.len() <= max_keep { return }
+    let drop = queue.len() - max_keep
+    let kept: Vec<CaseBlock> = Vec.with_capacity(max_keep)
+    let i: u64 = 0
+    for item in move std.mem.take(mut queue) {
+        if i >= drop { kept.push(move item) }
+        i += 1
+    }
+    queue = move kept
+}
+
+// ---------------------------------------------------------------------------
+// 2. Strict 3-State Account Model, Runtime Keys & Lookahead Prefetch
+// ---------------------------------------------------------------------------
+
+/// Core runtime accounts touched automatically by Agave 4.5.2 block execution (protected from eviction).
+pub fn lre_runtime_keys() -> Vec<Key> {
+    [
+        REWARDS,
+        CLOCK,
+        RENT,
+        SCHEDULE,
+        RESTART,
+        SLOT_HASHES,
+        STAKE_HISTORY,
+        BLOCKHASHES,
+        SLOT_HISTORY,
+        LRE_SYSVAR_FEES,
+        LRE_SYSVAR_REWARDS,
+        INCINERATOR,
+        NANOSECOND_CLOCK_ACCOUNT,
+        VOTE_REWARD_ACCOUNT_ADDR,
+        REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT,
+        GENESIS_CERTIFICATE_ACCOUNT,
+    ]
+}
+
+priv fn lre_push_key_if_unknown(
+    store: Store,
+    k: Key,
+    mut seen: std.SecureMap<Key, bool>,
+    mut out: Vec<Key>,
+) {
+    if k == INSTRUCTIONS || k == SYSTEM { return }
+    if store.knows(k) || seen.contains(k) { return }
+    seen.insert(k, true)
+    out.push(k)
+}
+
+priv fn lre_check_loader_v3_home_unknown(
+    store: Store,
+    k: Key,
+    mut seen: std.SecureMap<Key, bool>,
+    mut unknown_out: Vec<Key>,
+    mut touched_out: Vec<Key>,
+) {
+    let place = store.place(k)
+    if place == NO_PLACE { return }
+    let acc: view Account = store.kept[place].account
+    if acc.lamports > 0 && acc.owner == THIRD_LOADER && acc.data.len() >= 36 && std.bytes.load_u32_le(acc.data, 0) == 2u32 {
+        let home = key_at(acc.data, 4)
+        if home != INSTRUCTIONS {
+            touched_out.push(home)
+            if !store.knows(home) && !seen.contains(home) {
+                seen.insert(home, true)
+                unknown_out.push(home)
+            }
+        }
+    }
+}
+
+/// Populates `protected_set` with all runtime sysvars/PDAs, manifest vote/node/collector keys,
+/// and any currently loaded vote/feature/stake accounts.
+pub fn lre_init_protected_set(
+    store: Store,
+    rstate: view FrReplayState,
+    feature_keys: [Key],
+    sip: std.crypto.SipKey,
+) -> std.SecureMap<Key, bool> {
+    let prot: std.SecureMap<Key, bool> = std.SecureMap.with_key_and_capacity(sip, 4_096)
+    for k in lre_runtime_keys() {
+        prot.insert(k, true)
+    }
+    for fk in feature_keys {
+        prot.insert(fk, true)
+    }
+    for es in rstate.epoch_stakes {
+        for v in es.votes {
+            prot.insert(v.vote_pubkey, true)
+            if v.node_pubkey != SYSTEM { prot.insert(v.node_pubkey, true) }
+            if v.block_revenue_collector != SYSTEM { prot.insert(v.block_revenue_collector, true) }
+            if v.inflation_rewards_collector != SYSTEM { prot.insert(v.inflation_rewards_collector, true) }
+        }
+    }
+    for i in 0..store.kept.len() {
+        let k = store.kept[i].key
+        if store.place(k) != i { continue }
+        let owner = store.kept[i].account.owner
+        if owner == VOTE || owner == FEATURE_PROGRAM_ID || owner == STAKE_PROGRAM_ID || owner == SYSVAR || owner == NATIVE_LOADER {
+            prot.insert(k, true)
+        }
+    }
+    prot
+}
+
+/// Collects all startup runtime, manifest epoch-stakes (votes, node identities, collectors),
+/// and feature keys that are not yet known in `store`.
+pub fn lre_collect_startup_unknown_keys(
+    store: Store,
+    rstate: view FrReplayState,
+    feature_keys: [Key],
+    mut seen: std.SecureMap<Key, bool>,
+    mut out: Vec<Key>,
+) {
+    for k in lre_runtime_keys() {
+        lre_push_key_if_unknown(store, k, mut seen, mut out)
+    }
+    for fk in feature_keys {
+        lre_push_key_if_unknown(store, fk, mut seen, mut out)
+    }
+    for es in rstate.epoch_stakes {
+        for v in es.votes {
+            lre_push_key_if_unknown(store, v.vote_pubkey, mut seen, mut out)
+            lre_push_key_if_unknown(store, v.node_pubkey, mut seen, mut out)
+            lre_push_key_if_unknown(store, v.block_revenue_collector, mut seen, mut out)
+            lre_push_key_if_unknown(store, v.inflation_rewards_collector, mut seen, mut out)
+        }
+    }
+}
+
+/// Every account that an epoch change looks at because another one names it, and that nobody has asked for yet: the vote
+/// accounts behind the delegations, and the nodes and collectors of all vote accounts. No block names them, so without this
+/// they would count as accounts that do not exist.
+pub fn lre_epoch_change_unknown_keys(mut pool: StrictWorkerPool, mut store: Store) -> Vec<Key> {
+    let accounts = EpochWork.over_accounts(.Unknown, store)
+    epoch_keys(pool.epoch_pass(mut store, mut accounts))
+}
+
+/// Extracts every key touched by `blk` (leader/vote/collector, static tx keys, ALT tables,
+/// currently-resolvable ALT entries, and Loader v3 `ProgramData` home accounts), recording
+/// unknown keys in `unknown_out` and all touched keys in `touched_out`.
+pub fn lre_extract_block_keys(
+    store: Store,
+    blk: view CaseBlock,
+    rstate: view FrReplayState,
+    mut seen: std.SecureMap<Key, bool>,
+    mut unknown_out: Vec<Key>,
+    mut touched_out: Vec<Key>,
+) -> Result<(), str> {
+    let parsed = match parse_block_parts(blk.parts) {
+        .Ok(p) => move p,
+        .Err(err) => return .Err("parse block ${blk.slot} parts failed: $err"),
+    }
+
+    for rk in [CLOCK, RENT, SCHEDULE, SLOT_HASHES, BLOCKHASHES, SLOT_HISTORY, NANOSECOND_CLOCK_ACCOUNT, INCINERATOR, VOTE_REWARD_ACCOUNT_ADDR] {
+        touched_out.push(rk)
+        if !store.knows(rk) && !seen.contains(rk) {
+            seen.insert(rk, true)
+            unknown_out.push(rk)
+        }
+    }
+
+    let schedule = store.epoch_schedule()
+    let epoch = schedule.get_epoch(blk.slot)
+    if blk.leader != SYSTEM {
+        let (lv, cid, _) = fr_resolve_leader_meta(
+            blk.slot,
+            blk.leader,
+            epoch,
+            schedule,
+            rstate.epoch_stakes,
+            rstate.cached_sched_epoch,
+            rstate.cached_sched,
+        )
+        for lk in [blk.leader, lv, cid] {
+            if lk == SYSTEM { continue }
+            touched_out.push(lk)
+            if !store.knows(lk) && !seen.contains(lk) {
+                seen.insert(lk, true)
+                unknown_out.push(lk)
+            }
+        }
+    }
+
+    for raw in parsed.txs {
+        let .Some(t) = read_transaction(raw) else { continue }
+        for k in t.keys {
+            if k == INSTRUCTIONS { continue }
+            touched_out.push(k)
+            if !store.knows(k) {
+                if !seen.contains(k) {
+                    seen.insert(k, true)
+                    unknown_out.push(k)
+                }
+            } else {
+                lre_check_loader_v3_home_unknown(store, k, mut seen, mut unknown_out, mut touched_out)
+            }
+        }
+        for lend in t.lendings {
+            touched_out.push(lend.table)
+            if !store.knows(lend.table) {
+                if !seen.contains(lend.table) {
+                    seen.insert(lend.table, true)
+                    unknown_out.push(lend.table)
+                }
+                continue
+            }
+            let stands = store.place(lend.table)
+            if stands == NO_PLACE { continue }
+            let table: view Account = store.kept[stands].account
+            if table.lamports == 0 || table.owner != LOOKUP_TABLE || table.data.len() < 56 { continue }
+            let total_entries = (table.data.len() - 56) / 32
+            let i: u64 = 0
+            while i < lend.writables + lend.readables {
+                let off = if i < lend.writables { lend.writable + i } else { lend.readable + i - lend.writables }
+                if off < raw.len() {
+                    let idx = raw[off].to_u64()
+                    if idx < total_entries {
+                        let ak = key_at(table.data, 56 + idx * 32)
+                        if ak != INSTRUCTIONS {
+                            touched_out.push(ak)
+                            if !store.knows(ak) {
+                                if !seen.contains(ak) {
+                                    seen.insert(ak, true)
+                                    unknown_out.push(ak)
+                                }
+                            } else {
+                                lre_check_loader_v3_home_unknown(store, ak, mut seen, mut unknown_out, mut touched_out)
+                            }
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Validates EVERY record in `records` against `finished_slot` before mutating `store`, then inserts
+/// every unknown key into `store` with **`track_lthash = false`** so `store.lthash` NEVER drifts.
+/// Already-known keys in `store` are never overwritten (protecting newer in-memory block writes).
+/// Whether the layer that we began with proves that an account was closed by then, whatever the door says of it: the door can
+/// still be at a layer before ours. `rec` is an account that we do not know, so it is not alive in our layer, and no block since
+/// then has named it.
+/// - Our layer lists it as closed.
+/// - The door is behind our layer and says that the account changed after the base. If it were still alive it would be in our
+///   layer. An account that was opened and closed behind the base may leave no trace there at all.
+pub fn lre_closed_by_layer(mut layer_start: LreLayerStart, rec: view DoorAccountRecord) -> bool {
+    if layer_start.closed.contains(rec.key) {
+        let _ = layer_start.closed.remove(rec.key)
+        return true
+    }
+    let changed = rec.changed_slot ?? 0u64
+    rec.known && rec.exact && rec.exact_slot < layer_start.slot && changed > layer_start.base_slot && changed <= rec.exact_slot
+}
+
+pub fn lre_insert_validated_door_records(
+    mut store: Store,
+    records: [DoorAccountRecord],
+    finished_slot: u64,
+    now_ns: u64,
+    mut last_used_ns: std.SecureMap<Key, u64>,
+    mut last_changed_slot: std.SecureMap<Key, u64>,
+    mut pending_http: Vec<(Key, Option<u64>, Option<Account>)>,
+    mark_protected: bool,
+    mut protected_set: std.SecureMap<Key, bool>,
+    mut layer_start: LreLayerStart,
+    omit_door_key: Option<Key> = .None,
+) -> Result<u64, str> {
+    let validated: Vec<(Key, Option<u64>, Option<Account>)> = Vec.with_capacity(records.len())
+    for rec in records {
+        if omit_door_key == .Some(rec.key) { continue }
+        if store.knows(rec.key) { continue }
+        if lre_closed_by_layer(mut layer_start, rec) {
+            validated.push((rec.key, .Some(layer_start.slot), .None))
+            continue
+        }
+        let acc_opt = door_validate_record(rec, finished_slot)?
+        validated.push((rec.key, rec.changed_slot, move acc_opt))
+    }
+
+    let was_track = store.track_lthash
+    store.track_lthash = false
+    let inserted: u64 = 0
+    for item in move validated {
+        let (k, cs_opt, acc_opt) = move item
+        if mark_protected { protected_set.insert(k, true) }
+        if store.knows(k) { continue }
+        let cs = cs_opt ?? 0u64
+        match move acc_opt {
+            .Some(acc) => {
+                if acc.lamports > 0 {
+                    if acc.owner == VOTE || acc.owner == FEATURE_PROGRAM_ID || acc.owner == STAKE_PROGRAM_ID || acc.owner == SYSVAR {
+                        protected_set.insert(k, true)
+                    }
+                    let mirror_copy = lre_clone_account(acc)
+                    store.put_at(k, move acc, cs)
+                    pending_http.push((k, cs_opt, .Some(move mirror_copy)))
+                } else {
+                    store.put_empty_at(k, cs)
+                    pending_http.push((k, cs_opt, .None))
+                }
+            },
+            .None => {
+                store.put_empty_at(k, cs)
+                pending_http.push((k, cs_opt, .None))
+            },
+        }
+        last_used_ns.insert(k, now_ns)
+        last_changed_slot.insert(k, cs)
+        inserted += 1
+    }
+    store.track_lthash = was_track
+    .Ok(inserted)
+}
+
+/// Speculative lookahead prefetch variant of `lre_insert_validated_door_records`:
+/// strictly validates every record against `finished_slot` (`known && exact && changedSlot <= finished_slot`),
+/// inserting ONLY valid records (`track_lthash = false`) and silently skipping any future/unknown
+/// record so speculative lookahead never aborts a live run (step 8 enforces strict validation when
+/// each block actually executes at its own `finished_slot`).
+priv fn lre_insert_prefetch_records(
+    mut store: Store,
+    records: [DoorAccountRecord],
+    finished_slot: u64,
+    now_ns: u64,
+    mut last_used_ns: std.SecureMap<Key, u64>,
+    mut last_changed_slot: std.SecureMap<Key, u64>,
+    mut pending_http: Vec<(Key, Option<u64>, Option<Account>)>,
+    mut protected_set: std.SecureMap<Key, bool>,
+    mut layer_start: LreLayerStart,
+    omit_door_key: Option<Key> = .None,
+) -> u64 {
+    let validated: Vec<(Key, Option<u64>, Option<Account>)> = Vec.with_capacity(records.len())
+    for rec in records {
+        if omit_door_key == .Some(rec.key) { continue }
+        if store.knows(rec.key) { continue }
+        if lre_closed_by_layer(mut layer_start, rec) {
+            validated.push((rec.key, .Some(layer_start.slot), .None))
+            continue
+        }
+        if door_validate_record(rec, finished_slot) is .Ok(acc_opt) {
+            validated.push((rec.key, rec.changed_slot, move acc_opt))
+        }
+    }
+    if validated.is_empty() { return 0 }
+    let was_track = store.track_lthash
+    store.track_lthash = false
+    let inserted: u64 = 0
+    for item in move validated {
+        let (k, cs_opt, acc_opt) = move item
+        if store.knows(k) { continue }
+        let cs = cs_opt ?? 0u64
+        match move acc_opt {
+            .Some(acc) => {
+                if acc.lamports > 0 {
+                    if acc.owner == VOTE || acc.owner == FEATURE_PROGRAM_ID || acc.owner == STAKE_PROGRAM_ID || acc.owner == SYSVAR {
+                        protected_set.insert(k, true)
+                    }
+                    let mirror_copy = lre_clone_account(acc)
+                    store.put_at(k, move acc, cs)
+                    pending_http.push((k, cs_opt, .Some(move mirror_copy)))
+                } else {
+                    store.put_empty_at(k, cs)
+                    pending_http.push((k, cs_opt, .None))
+                }
+            },
+            .None => {
+                store.put_empty_at(k, cs)
+                pending_http.push((k, cs_opt, .None))
+            },
+        }
+        last_used_ns.insert(k, now_ns)
+        last_changed_slot.insert(k, cs)
+        inserted += 1
+    }
+    store.track_lthash = was_track
+    inserted
+}
+
+/// Best-effort startup discovery of Feature Gate program accounts via `POST DOOR/state/rpc`
+/// (`getProgramAccountsV2` with `dataSlice: {offset:0, length:0}`). Returns empty if unsupported.
+priv fn lre_fetch_feature_keys_best_effort(
+    door_url: str,
+    timeout_ms: u64,
+) -> Vec<Key> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if !clerk_is_local_url(door_url) { return [] }
+    let ep = if door_url.ends_with("/") { "${door_url}state/rpc" } else { "$door_url/state/rpc" }
+    let out: Vec<Key> = []
+    let cursor: Option<str> = .None
+    provide { tls.Disabled, http.ClientFetch(clerk_reach(door_url)) } {
+        let pages: u64 = 0
+        while pages < 16 {
+            let req_body = std.bytes.Bytes.with_capacity(256)
+            req_body.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getProgramAccountsV2\",\"params\":[\"")
+            req_body.push_str(FEATURE_PROGRAM_ID.text())
+            req_body.push_str("\",{\"encoding\":\"base64\",\"withContext\":true,\"limit\":10000,\"dataSlice\":{\"offset\":0,\"length\":0}")
+            if cursor is .Some(ref_pk) {
+                req_body.push_str(",\"paginationKey\":")
+                lre_push_json_str(mut req_body, ref_pk)
+            }
+            req_body.push_str("}]}")
+            let req = http.ClientRequest.post(ep)
+                .with_json_body(std.bytes.Bytes.into_str(move req_body) ?? "")
+                .with_timeout(http.ClientTimeout { total_ms: timeout_ms })
+                .with_max_response_bytes(16 * 1024 * 1024)
+            let reply = match (try http.Client.execute(req)) {
+                .Ok(r) => move r,
+                .Err(_) => break,
+            }
+            if reply.status != 200u16 { break }
+            let parsed: Result<LreProgAcctReplyJson, std.json.Bad> = try {
+                std.json.decode_bytes<LreProgAcctReplyJson>(reply.body)?
+            }
+            let .Ok(said) = move parsed else { break }
+            let .Some(res) = move said.result else { break }
+            let (items, raw_next): (Vec<LreProgAcctItemJson>, Option<str>) = match move res.value {
+                .Some(val) => (move val.accounts, move val.paginationKey),
+                .None => match move res.accounts {
+                    .Some(accs) => (move accs, move res.paginationKey),
+                    .None => break,
+                },
+            }
+            for item in move items {
+                if lre_parse_strict_key(std.bytes.of_str(item.pubkey)) is .Some(k) {
+                    out.push(k)
+                }
+            }
+            match move raw_next {
+                .Some(nc) => if nc.is_empty() { break } else { cursor = .Some(move nc) },
+                .None => break,
+            }
+            pages += 1
+        }
+    }
+    out
+}
+
+priv fn lre_fetch_keys_sync(
+    door_url: str,
+    timeout_ms: u64,
+    keys: [Key],
+    mut store: Store,
+    finished_slot: u64,
+    now_ns: u64,
+    mut last_door_exact_slot: u64,
+    mut door_questions: u64,
+    mut last_used_ns: std.SecureMap<Key, u64>,
+    mut last_changed_slot: std.SecureMap<Key, u64>,
+    mut pending_http: Vec<(Key, Option<u64>, Option<Account>)>,
+    mark_protected: bool,
+    mut protected_set: std.SecureMap<Key, bool>,
+    mut layer_start: LreLayerStart,
+    omit_door_key: Option<Key> = .None,
+) -> Result<u64, str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Threads } {
+    if keys.is_empty() { return .Ok(0) }
+    let batches = (keys.len() + DOOR_BATCH_MAX - 1) / DOOR_BATCH_MAX
+    door_questions += batches
+    let reply = match door_fetch_accounts_chunked(door_url, keys, timeout_ms, LRE_DOOR_CONCURRENCY) {
+        .Ok(r) => move r,
+        .Err(err) => return .Err(lre_door_error_text(err)),
+    }
+    last_door_exact_slot = std.num.max(last_door_exact_slot, reply.exact_slot)
+    lre_insert_validated_door_records(
+        mut store,
+        reply.records,
+        finished_slot,
+        now_ns,
+        mut last_used_ns,
+        mut last_changed_slot,
+        mut pending_http,
+        mark_protected,
+        mut protected_set,
+        mut layer_start,
+        omit_door_key,
+    )
+}
+
+/// Iteratively resolves and fetches all unknown keys for `blocks` (and optional startup keys),
+/// looping up to 4 rounds so newly arrived ALT accounts and Loader v3 executable programs resolve
+/// their table entries and `ProgramData` home accounts before execution begins.
+priv fn lre_ensure_blocks_keys_loaded(
+    door_url: str,
+    timeout_ms: u64,
+    blocks: [CaseBlock],
+    include_startup: bool,
+    feature_keys: [Key],
+    mut store: Store,
+    rstate: view FrReplayState,
+    finished_slot: u64,
+    now_ns: u64,
+    mut last_door_exact_slot: u64,
+    mut door_questions: u64,
+    mut last_used_ns: std.SecureMap<Key, u64>,
+    mut last_changed_slot: std.SecureMap<Key, u64>,
+    mut pending_http: Vec<(Key, Option<u64>, Option<Account>)>,
+    mut protected_set: std.SecureMap<Key, bool>,
+    mut layer_start: LreLayerStart,
+    sip: std.crypto.SipKey,
+    mut touched_out: Vec<Key>,
+    omit_door_key: Option<Key> = .None,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Threads } {
+    let round: u64 = 0
+    while round < 4 {
+        let seen: std.SecureMap<Key, bool> = std.SecureMap.with_key_and_capacity(sip, 256)
+        if omit_door_key is .Some(ok) { seen.insert(ok, true) }
+        let missing: Vec<Key> = []
+        if include_startup && round == 0 {
+            lre_collect_startup_unknown_keys(store, rstate, feature_keys, mut seen, mut missing)
+        }
+        for blk in blocks {
+            lre_extract_block_keys(store, blk, rstate, mut seen, mut missing, mut touched_out)?
+        }
+        if missing.is_empty() { break }
+        let _ = lre_fetch_keys_sync(
+            door_url,
+            timeout_ms,
+            missing,
+            mut store,
+            finished_slot,
+            now_ns,
+            mut last_door_exact_slot,
+            mut door_questions,
+            mut last_used_ns,
+            mut last_changed_slot,
+            mut pending_http,
+            false,
+            mut protected_set,
+            mut layer_start,
+            omit_door_key,
+        )?
+        round += 1
+    }
+    .Ok(())
+}
+
+/// Same as `lre_ensure_blocks_keys_loaded`, for a single block by `view` (zero `parts.clone()`).
+priv fn lre_ensure_one_block_keys_loaded(
+    door_url: str,
+    timeout_ms: u64,
+    blk: view CaseBlock,
+    mut store: Store,
+    rstate: view FrReplayState,
+    finished_slot: u64,
+    now_ns: u64,
+    mut last_door_exact_slot: u64,
+    mut door_questions: u64,
+    mut last_used_ns: std.SecureMap<Key, u64>,
+    mut last_changed_slot: std.SecureMap<Key, u64>,
+    mut pending_http: Vec<(Key, Option<u64>, Option<Account>)>,
+    mut protected_set: std.SecureMap<Key, bool>,
+    mut layer_start: LreLayerStart,
+    sip: std.crypto.SipKey,
+    mut touched_out: Vec<Key>,
+    omit_door_key: Option<Key> = .None,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Threads } {
+    let round: u64 = 0
+    while round < 4 {
+        let seen: std.SecureMap<Key, bool> = std.SecureMap.with_key_and_capacity(sip, 256)
+        if omit_door_key is .Some(ok) { seen.insert(ok, true) }
+        let missing: Vec<Key> = []
+        lre_extract_block_keys(store, blk, rstate, mut seen, mut missing, mut touched_out)?
+        if missing.is_empty() { break }
+        let _ = lre_fetch_keys_sync(
+            door_url,
+            timeout_ms,
+            missing,
+            mut store,
+            finished_slot,
+            now_ns,
+            mut last_door_exact_slot,
+            mut door_questions,
+            mut last_used_ns,
+            mut last_changed_slot,
+            mut pending_http,
+            false,
+            mut protected_set,
+            mut layer_start,
+            omit_door_key,
+        )?
+        round += 1
+    }
+    .Ok(())
+}
+
+/// Resilient live-run door fetch wrapper: drains `ring` into `queue` while
+/// retrying transient door timeouts/5xx outages every `policy.retry_interval_ms`, aborting only if
+/// the ring faults, the queue becomes almost full, or a fetched record fails strict validation
+/// (`known && exact && changedSlot <= finished_slot`).
+priv fn lre_fetch_keys_resilient_sync(
+    door_url: str,
+    timeout_ms: u64,
+    keys: [Key],
+    ring: view LiveRingTap,
+    mut queue: Vec<CaseBlock>,
+    mut bad_slot_cutoff: u64,
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    policy: DoorRetryPolicy,
+    mut store: Store,
+    finished_slot: u64,
+    now_ns: u64,
+    mut last_door_exact_slot: u64,
+    mut door_questions: u64,
+    mut last_used_ns: std.SecureMap<Key, u64>,
+    mut last_changed_slot: std.SecureMap<Key, u64>,
+    mut pending_http: Vec<(Key, Option<u64>, Option<Account>)>,
+    mark_protected: bool,
+    mut protected_set: std.SecureMap<Key, bool>,
+    mut layer_start: LreLayerStart,
+    omit_door_key: Option<Key>,
+    sig: view Option<std.sys.SignalWatcher>,
+) -> Result<u64, str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Threads, std.sys.Stdio, std.sys.Signals } {
+    if keys.is_empty() { return .Ok(0) }
+    let batches = (keys.len() + DOOR_BATCH_MAX - 1) / DOOR_BATCH_MAX
+    match lst_fetch_keys_resilient_with_sig(
+        door_url,
+        timeout_ms,
+        keys,
+        ring,
+        mut queue,
+        finished_slot,
+        mut bad_slot_cutoff,
+        stop_flag,
+        policy,
+        sig,
+    ) {
+        .Ok { reply, retries, paused_ms } => {
+            door_questions += batches.saturating_mul(retries + 1)
+            if retries > 0 {
+                lre_stdout_line("door recovered at slot $finished_slot after $retries retries (${paused_ms} ms pause, queue=${queue.len()})")
+            }
+            last_door_exact_slot = std.num.max(last_door_exact_slot, reply.exact_slot)
+            lre_insert_validated_door_records(
+                mut store,
+                reply.records,
+                finished_slot,
+                std.sys.Clock.now(),
+                mut last_used_ns,
+                mut last_changed_slot,
+                mut pending_http,
+                mark_protected,
+                mut protected_set,
+                mut layer_start,
+                omit_door_key,
+            )
+        },
+        .RingFault { why } => .Err(why),
+        .QueueAlmostFull { why } => .Err(why),
+        .HardError { why } => .Err(why),
+        .Stopped => .Err("stopped"),
+    }
+}
+
+/// Same as `lre_ensure_one_block_keys_loaded`, using resilient door retries during Phase D so a
+/// 20–60s door restart costs zero blocks while preserving `changedSlot <= finished_slot`.
+priv fn lre_ensure_one_block_keys_resilient(
+    door_url: str,
+    timeout_ms: u64,
+    blk: view CaseBlock,
+    ring: view LiveRingTap,
+    mut queue: Vec<CaseBlock>,
+    mut bad_slot_cutoff: u64,
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    policy: DoorRetryPolicy,
+    mut store: Store,
+    rstate: view FrReplayState,
+    finished_slot: u64,
+    now_ns: u64,
+    mut last_door_exact_slot: u64,
+    mut door_questions: u64,
+    mut last_used_ns: std.SecureMap<Key, u64>,
+    mut last_changed_slot: std.SecureMap<Key, u64>,
+    mut pending_http: Vec<(Key, Option<u64>, Option<Account>)>,
+    mut protected_set: std.SecureMap<Key, bool>,
+    mut layer_start: LreLayerStart,
+    sip: std.crypto.SipKey,
+    mut touched_out: Vec<Key>,
+    omit_door_key: Option<Key>,
+    sig: view Option<std.sys.SignalWatcher>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Threads, std.sys.Stdio, std.sys.Signals } {
+    let round: u64 = 0
+    while round < 4 {
+        let seen: std.SecureMap<Key, bool> = std.SecureMap.with_key_and_capacity(sip, 256)
+        if omit_door_key is .Some(ok) { seen.insert(ok, true) }
+        let missing: Vec<Key> = []
+        lre_extract_block_keys(store, blk, rstate, mut seen, mut missing, mut touched_out)?
+        if missing.is_empty() { break }
+        let _ = lre_fetch_keys_resilient_sync(
+            door_url,
+            timeout_ms,
+            missing,
+            ring,
+            mut queue,
+            mut bad_slot_cutoff,
+            stop_flag,
+            policy,
+            mut store,
+            finished_slot,
+            now_ns,
+            mut last_door_exact_slot,
+            mut door_questions,
+            mut last_used_ns,
+            mut last_changed_slot,
+            mut pending_http,
+            false,
+            mut protected_set,
+            mut layer_start,
+            omit_door_key,
+            sig,
+        )?
+        round += 1
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 2b. Background Lookahead Prefetcher Thread
+// ---------------------------------------------------------------------------
+
+priv enum LrePrefetchCmd {
+    Fetch { gen: u64, keys: Vec<Key> }
+    Stop
+}
+
+priv struct LrePrefetchReply {
+    gen: u64
+    batches: u64
+    result: Result<DoorBatchReply, DoorError>
+}
+
+priv linear struct LrePrefetchEnv {
+    door_url: str
+    timeout_ms: u64
+    cmd_rx: std.sync.Channel<LrePrefetchCmd>
+    rep_tx: std.sync.Sink<LrePrefetchReply>
+}
+
+priv linear struct LrePrefetcher {
+    cmd_tx: std.sync.Sink<LrePrefetchCmd>
+    rep_rx: std.sync.Channel<LrePrefetchReply>
+    thread: std.sys.Thread<()>
+}
+
+priv fn lre_prefetch_worker(move env: LrePrefetchEnv) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Threads } {
+    let LrePrefetchEnv { door_url, timeout_ms, cmd_rx, rep_tx } = move env
+    while true {
+        match (try cmd_rx.recv()) {
+            .Ok(cmd) => match move cmd {
+                .Stop => break,
+                .Fetch { gen, keys } => {
+                    if keys.is_empty() { continue }
+                    let batches = (keys.len() + DOOR_BATCH_MAX - 1) / DOOR_BATCH_MAX
+                    let res = door_fetch_accounts_chunked(door_url, keys, timeout_ms, LRE_DOOR_CONCURRENCY)
+                    let _ = rep_tx.send(LrePrefetchReply { gen, batches, result: move res })
+                },
+            },
+            .Err(_) => break,
+        }
+    }
+    std.sync.Channel.release(move cmd_rx)
+    std.sync.Sink.release(move rep_tx)
+}
+
+priv fn LrePrefetcher.start(door_url: str, timeout_ms: u64) -> Result<LrePrefetcher, str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Threads } {
+    let cmd_ch = std.sync.Channel.new<LrePrefetchCmd>(32)
+    let cmd_tx = cmd_ch.sink()
+    let rep_ch = std.sync.Channel.unbounded<LrePrefetchReply>()
+    let rep_tx = rep_ch.sink()
+    let env = LrePrefetchEnv {
+        door_url: door_url.clone(),
+        timeout_ms,
+        cmd_rx: move cmd_ch,
+        rep_tx: move rep_tx,
+    }
+    match std.sys.Thread.spawn(move env, std.sys.Thread.Options {}, { move e => lre_prefetch_worker(move e) }) {
+        .Ok(thread) => .Ok(LrePrefetcher { cmd_tx: move cmd_tx, rep_rx: move rep_ch, thread: move thread }),
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let LrePrefetchEnv { door_url: _, timeout_ms: _, cmd_rx, rep_tx: bad_tx } = move arg
+            std.sync.Channel.release(move cmd_rx)
+            std.sync.Sink.release(move bad_tx)
+            std.sync.Sink.release(move cmd_tx)
+            std.sync.Channel.release(move rep_ch)
+            .Err("spawn prefetcher failed: ${error.kind}")
+        },
+    }
+}
+
+priv fn LrePrefetcher.submit(p: LrePrefetcher, gen: u64, move keys: Vec<Key>) -> bool {
+    p.cmd_tx.try_send(.Fetch { gen, keys: move keys }) is .Ok(_)
+}
+
+priv fn LrePrefetcher.try_recv(p: LrePrefetcher) -> Option<LrePrefetchReply> {
+    match p.rep_rx.try_recv() {
+        .Ok(rep) => .Some(move rep),
+        .Err(_) => .None,
+    }
+}
+
+priv fn LrePrefetcher.stop(move p: LrePrefetcher) {
+    let LrePrefetcher { cmd_tx, rep_rx, thread } = move p
+    let _ = cmd_tx.try_send(.Stop)
+    std.sync.Sink.close(cmd_tx)
+    std.sync.Sink.release(move cmd_tx)
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move rep_rx)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Bounded Memory & Idle Eviction
+// ---------------------------------------------------------------------------
+
+/// Returns whether `key` is protected and must NEVER be evicted
+/// (sysvars, runtime PDAs, native programs, vote accounts, feature accounts, stake accounts).
+pub fn lre_is_protected_account(
+    key: Key,
+    acc: view Account,
+    protected_set: view std.SecureMap<Key, bool>,
+) -> bool {
+    if protected_set.contains(key) { return true }
+    let o = acc.owner
+    o == VOTE || o == FEATURE_PROGRAM_ID || o == STAKE_PROGRAM_ID || o == SYSVAR || o == NATIVE_LOADER
+}
+
+/// Reads live resident process memory (RSS) in bytes from `/proc/self/statm`, falling back to
+/// tracked `Store` bytes when `/proc/self/statm` is unavailable.
+pub fn lre_read_memory_bytes(store: Store) -> u64 needs { std.sys.Fs } {
+    if (try std.sys.Fs.read("/proc/self/statm")) is .Ok(raw) {
+        let i: u64 = 0
+        while i < raw.len() && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' { i += 1 }
+        while i < raw.len() && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+        let start = i
+        while i < raw.len() && raw[i] >= '0' && raw[i] <= '9' { i += 1 }
+        if i > start {
+            if lre_parse_ascii_u64(raw.view_of()[start..i]) is .Some(pages) {
+                if pages > 0 { return pages.saturating_mul(4096) }
+            }
+        }
+    }
+    store.weight.saturating_add(store.len().saturating_mul(256))
+}
+
+@derive(Copy)
+priv struct LreEvictCand {
+    key: Key
+    used_ns: u64
+    bytes_est: u64
+}
+
+/// Evicts non-protected accounts (including loaded programs and `ProgramData`) that:
+///   1. Have been idle for at least `evict_idle_secs` seconds AND have `last_changed_slot <= last_door_exact_slot`, OR
+///   2. Exceed the `max_memory_bytes` hard ceiling (evicting oldest eligible accounts with `changed <= last_door_exact_slot`).
+///
+/// Always disables `store.track_lthash` during removal so `store.lthash` stays strictly invariant.
+/// Returns the list of evicted keys so the HTTP mirror drops them too (returning them to "never asked").
+pub fn lre_evict_accounts(
+    mut store: Store,
+    now_ns: u64,
+    evict_idle_secs: u64,
+    max_memory_bytes: u64,
+    current_memory_bytes: u64,
+    last_door_exact_slot: u64,
+    protected_set: view std.SecureMap<Key, bool>,
+    mut last_used_ns: std.SecureMap<Key, u64>,
+    mut last_changed_slot: std.SecureMap<Key, u64>,
+) -> Vec<Key> {
+    let idle_ns = evict_idle_secs.saturating_mul(1_000_000_000)
+
+    let to_evict: Vec<Key> = []
+    let freed_est: u64 = 0
+    let pressure_cands: Vec<LreEvictCand> = []
+    let need_pressure_scan = max_memory_bytes > 0 && current_memory_bytes > max_memory_bytes
+
+    for i in 0..store.kept.len() {
+        let k = store.kept[i].key
+        if store.place(k) != i { continue }
+        let acc: view Account = store.kept[i].account
+        if lre_is_protected_account(k, acc, protected_set) { continue }
+        let chg = last_changed_slot.get_cloned(k) ?? store.kept[i].changed
+        if chg > last_door_exact_slot { continue }
+        let used = last_used_ns.get_cloned(k) ?? 0u64
+        let est = acc.data.len().saturating_add(256)
+        if now_ns.saturating_sub(used) >= idle_ns {
+            to_evict.push(k)
+            freed_est = freed_est.saturating_add(est)
+        } else if need_pressure_scan {
+            pressure_cands.push(LreEvictCand { key: k, used_ns: used, bytes_est: est })
+        }
+    }
+
+    if need_pressure_scan && current_memory_bytes.saturating_sub(freed_est) > max_memory_bytes && !pressure_cands.is_empty() {
+        let target_mem = max_memory_bytes / 100 * 85
+        pressure_cands.sort_by({ a, b =>
+            if a.used_ns < b.used_ns { .Less }
+            else if a.used_ns > b.used_ns { .Greater }
+            else { .Equal }
+        })
+        for cand in pressure_cands {
+            if current_memory_bytes.saturating_sub(freed_est) <= target_mem { break }
+            to_evict.push(cand.key)
+            freed_est = freed_est.saturating_add(cand.bytes_est)
+        }
+    }
+
+    if to_evict.is_empty() { return [] }
+
+    let was_track = store.track_lthash
+    store.track_lthash = false
+    for k in to_evict {
+        store.remove(k)
+        let _ = last_used_ns.remove(k)
+        let _ = last_changed_slot.remove(k)
+    }
+    store.track_lthash = was_track
+    to_evict
+}
+
+/// Bounded-latency incremental eviction scanning at most `max_scan` entries of `store.kept`
+/// from rotating `cursor` and evicting at most `max_evict` idle accounts per tick (falls back
+/// to full pressure eviction only when `current_memory_bytes > max_memory_bytes`).
+priv fn lre_evict_accounts_incremental(
+    mut store: Store,
+    now_ns: u64,
+    evict_idle_secs: u64,
+    max_memory_bytes: u64,
+    current_memory_bytes: u64,
+    last_door_exact_slot: u64,
+    protected_set: view std.SecureMap<Key, bool>,
+    mut last_used_ns: std.SecureMap<Key, u64>,
+    mut last_changed_slot: std.SecureMap<Key, u64>,
+    mut cursor: u64,
+    max_scan: u64,
+    max_evict: u64,
+) -> Vec<Key> {
+    if max_memory_bytes > 0 && current_memory_bytes > max_memory_bytes {
+        return lre_evict_accounts(
+            mut store,
+            now_ns,
+            evict_idle_secs,
+            max_memory_bytes,
+            current_memory_bytes,
+            last_door_exact_slot,
+            protected_set,
+            mut last_used_ns,
+            mut last_changed_slot,
+        )
+    }
+    let total = store.kept.len()
+    if total == 0 { return [] }
+    let idle_ns = evict_idle_secs.saturating_mul(1_000_000_000)
+    let to_evict: Vec<Key> = []
+    let scanned: u64 = 0
+    let budget = std.num.min(total, max_scan)
+    let pos = if cursor < total { cursor } else { 0u64 }
+    while scanned < budget && to_evict.len() < max_evict {
+        let k = store.kept[pos].key
+        if store.place(k) == pos {
+            let acc: view Account = store.kept[pos].account
+            if !lre_is_protected_account(k, acc, protected_set) {
+                let chg = last_changed_slot.get_cloned(k) ?? store.kept[pos].changed
+                if chg <= last_door_exact_slot {
+                    let used = last_used_ns.get_cloned(k) ?? 0u64
+                    if now_ns.saturating_sub(used) >= idle_ns {
+                        to_evict.push(k)
+                    }
+                }
+            }
+        }
+        pos += 1
+        if pos >= total { pos = 0 }
+        scanned += 1
+    }
+    cursor = pos
+    if to_evict.is_empty() { return [] }
+    let was_track = store.track_lthash
+    store.track_lthash = false
+    for k in to_evict {
+        store.remove(k)
+        let _ = last_used_ns.remove(k)
+        let _ = last_changed_slot.remove(k)
+    }
+    store.track_lthash = was_track
+    to_evict
+}
+
+// ---------------------------------------------------------------------------
+// 4. JSON Formatting, Logging & Non-Blocking Local HTTP Server
+// ---------------------------------------------------------------------------
+
+priv fn lre_push_json_str(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    for b in std.bytes.of_str(text) {
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2, .Lower)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Formats the JSON of `GET /replay/state`.
+pub fn format_live_state_json(s: view LiveStateSnapshot) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"slot\":")
+    out.push_u64(s.slot)
+    out.push_str(",\"bankHash\":")
+    lre_push_json_str(mut out, (Key { bytes: s.bank_hash }).text())
+    out.push_str(",\"inARow\":")
+    out.push_u64(s.in_a_row)
+    out.push_str(",\"since\":")
+    out.push_u64(s.since)
+    out.push_str(",\"startSlot\":")
+    out.push_u64(s.start_slot)
+    out.push_str(",\"starts\":")
+    out.push_u64(s.starts)
+    out.push_str(",\"behindBlocks\":")
+    out.push_u64(s.behind_blocks)
+    out.push_str(",\"meanMs\":")
+    out.push_u64(s.mean_ms_x10 / 10)
+    out.push_byte('.')
+    out.push_u64(s.mean_ms_x10 % 10)
+    out.push_str(",\"mostMs\":")
+    out.push_u64(s.most_ms)
+    out.push_str(",\"accounts\":")
+    out.push_u64(s.accounts)
+    out.push_str(",\"memoryBytes\":")
+    out.push_u64(s.memory_bytes)
+    out.push_str(",\"layersChecked\":")
+    out.push_u64(s.layers_checked)
+    out.push_str(",\"stakeAccountsReady\":")
+    out.push_str(if s.stake_accounts_ready { "true" } else { "false" })
+    out.push_str(",\"stakeAccountsLoaded\":")
+    out.push_u64(s.stake_accounts_loaded)
+    out.push_str(",\"lastDifference\":")
+    match s.last_difference {
+        .None => out.push_str("null"),
+        .Some(d) => {
+            out.push_str("{\"slot\":")
+            out.push_u64(d.slot)
+            out.push_str(",\"ours\":")
+            lre_push_json_str(mut out, (Key { bytes: d.ours }).text())
+            out.push_str(",\"chain\":")
+            lre_push_json_str(mut out, (Key { bytes: d.chain }).text())
+            out.push_str(",\"accounts\":[")
+            let i: u64 = 0
+            while i < d.accounts.len() {
+                if i > 0 { out.push_byte(',') }
+                lre_push_json_str(mut out, d.accounts[i])
+                i += 1
+            }
+            out.push_str("]}")
+        },
+    }
+    out.push_str(",\"lastRestart\":")
+    match s.last_restart {
+        .None => out.push_str("null"),
+        .Some(r) => {
+            out.push_str("{\"slot\":")
+            out.push_u64(r.slot)
+            out.push_str(",\"why\":")
+            lre_push_json_str(mut out, r.why)
+            out.push_byte('}')
+        },
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}
+
+/// Formats the summary line that is printed after every 100 blocks.
+pub fn format_100_block_summary(s: view LiveStateSnapshot) -> str {
+    let mem_mb = s.memory_bytes / (1024 * 1024)
+    "summary inARow=${s.in_a_row}  meanMs=${s.mean_ms_x10 / 10}.${s.mean_ms_x10 % 10}  mostMs=${s.most_ms}  behindBlocks=${s.behind_blocks}  accounts=${s.accounts}  memoryBytes=${s.memory_bytes} (${mem_mb} MB)  doorQuestions=${s.door_questions}"
+}
+
+/// Parses newline-delimited base58 addresses (up to 1,000) for `POST /replay/accounts`.
+pub fn parse_accounts_request_body(body: [u8]) -> Result<Vec<Key>, str> {
+    let keys: Vec<Key> = []
+    let pos: u64 = 0
+    while pos < body.len() {
+        let end = std.bytes.find_byte(body, pos, body.len(), '\n')
+        let lo = pos
+        let hi = end
+        while lo < hi && (body[lo] == ' ' || body[lo] == '\t' || body[lo] == '\r') { lo += 1 }
+        while hi > lo && (body[hi - 1] == ' ' || body[hi - 1] == '\t' || body[hi - 1] == '\r') { hi -= 1 }
+        if hi > lo {
+            if keys.len() >= LRE_HTTP_MAX_ACCOUNTS {
+                return .Err("too many addresses (max 1000)")
+            }
+            let .Some(k) = lre_parse_strict_key(body[lo..hi]) else {
+                return .Err("invalid base58 address")
+            }
+            keys.push(k)
+        }
+        pos = if end < body.len() { end + 1 } else { body.len() }
+    }
+    .Ok(move keys)
+}
+
+/// Formats the `POST /replay/accounts` JSON response in exact `POST DOOR/state/accounts` shape
+/// as of committed finished slot `slot`.
+pub fn format_live_accounts_json(
+    slot: u64,
+    keys: [Key],
+    mirror: view std.SecureMap<Key, LreMirrorEntry>,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64 + keys.len() * 192)
+    out.push_str("{\"slot\":")
+    out.push_u64(slot)
+    out.push_str(",\"exactSlot\":")
+    out.push_u64(slot)
+    out.push_str(",\"accounts\":[")
+    let i: u64 = 0
+    while i < keys.len() {
+        if i > 0 { out.push_byte(',') }
+        let k = keys[i]
+        match mirror.get_view(k) {
+            .Some(ent) => {
+                out.push_str("{\"slot\":")
+                out.push_u64(slot)
+                out.push_str(",\"known\":true,\"sure\":true,\"stale\":false,\"exact\":true,\"partial\":false,\"changedSlot\":")
+                match ent.changed_slot {
+                    .Some(cs) => out.push_u64(cs),
+                    .None => out.push_str("null"),
+                }
+                out.push_str(",\"account\":")
+                match ent.account {
+                    .Some(acc) => {
+                        if acc.lamports > 0 {
+                            out.push_str("{\"lamports\":")
+                            out.push_u64(acc.lamports)
+                            out.push_str(",\"owner\":")
+                            lre_push_json_str(mut out, acc.owner.text())
+                            out.push_str(",\"executable\":")
+                            out.push_str(if acc.executable { "true" } else { "false" })
+                            out.push_str(",\"space\":")
+                            out.push_u64(acc.data.len())
+                            out.push_str(",\"dataBase64\":")
+                            lre_push_json_str(mut out, std.enc.base64_str(acc.data, .Standard))
+                            out.push_byte('}')
+                        } else {
+                            out.push_str("null")
+                        }
+                    },
+                    .None => out.push_str("null"),
+                }
+                out.push_byte('}')
+            },
+            .None => {
+                out.push_str("{\"slot\":")
+                out.push_u64(slot)
+                out.push_str(",\"known\":false,\"sure\":false,\"stale\":false,\"exact\":false,\"partial\":false,\"changedSlot\":null,\"account\":null}")
+            },
+        }
+        i += 1
+    }
+    out.push_str("]}")
+    out.into_vec()
+}
+
+priv enum LreHttpMsg {
+    Reset {
+        slot: u64
+        accounts: Vec<(Key, Option<u64>, Option<Account>)>
+        state_json: str
+    }
+    CommitBlock {
+        slot: u64
+        parent: u64
+        updates: Vec<(Key, Option<u64>, Option<Account>)>
+        evicted: Vec<Key>
+        bacc_payload: Vec<u8>
+        bres_payload: Vec<u8>
+        state_json: str
+    }
+    UpdateStateOnly {
+        state_json: str
+    }
+    RewardsSync {
+        tables: Vec<EpochRewardTable>
+    }
+    RewardsBegin {
+        epoch: u64
+        effective_slot: u64
+        complete_from_start: bool
+    }
+    RewardsBatch {
+        epoch: u64
+        rows: Vec<EpochRewardRow>
+    }
+    RewardsComplete {
+        epoch: u64
+    }
+    Stop
+}
+
+priv struct LreHttpConn {
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    sent: u64
+    since_ns: u64
+    keep_alive: bool
+    want_write: bool
+    wait_bacc_slot: Option<u64>
+    wait_bacc_deadline_ns: u64
+    wait_bacc_ka: bool
+}
+
+priv enum LreHttpAction {
+    Respond { body: std.bytes.Bytes, keep_alive: bool }
+    WaitBacc { after_slot: u64, wait_ms: u64, keep_alive: bool }
+}
+
+priv linear struct LreHttpEnv {
+    listener: std.os.Fd
+    msg_rx: std.sync.Channel<LreHttpMsg>
+    results_asked_ns: std.sync.Shared<std.sync.Atomic<u64>>
+    bacc_max_bytes: u64
+    initial_rewards: Vec<EpochRewardTable>
+    initial_state_json: str
+}
+
+/// Handle to the dedicated non-blocking loopback HTTP server serving `GET /replay/state`,
+/// `POST /replay/accounts`, `GET /replay/blocks/<slot>`, `GET /market/results/<slot>`,
+/// and `POST /market/rpc/accounts` strictly on `127.0.0.1:PORT`.
+pub linear struct LreHttpServer {
+    bound_port: u16
+    msg_tx: std.sync.Sink<LreHttpMsg>
+    results_asked_ns: std.sync.Shared<std.sync.Atomic<u64>>
+    thread: std.sys.Thread<()>
+}
+
+priv fn lre_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn lre_eq_ascii_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if lre_ascii_lower(a[i]) != lre_ascii_lower(b[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn lre_find_header(head: [u8], name: [u8]) -> Option<(u64, u64)> {
+    let pos = std.bytes.find(head, 0, head.len(), b"\r\n")
+    if pos >= head.len() { return .None }
+    pos += 2
+    while pos < head.len() {
+        let eol = std.bytes.find(head, pos, head.len(), b"\r\n")
+        let colon = std.bytes.find_byte(head, pos, eol, ':')
+        if colon < eol && lre_eq_ascii_ci(head[pos..colon], name) {
+            let v0 = colon + 1
+            while v0 < eol && (head[v0] == ' ' || head[v0] == '\t') { v0 += 1 }
+            let v1 = eol
+            while v1 > v0 && (head[v1 - 1] == ' ' || head[v1 - 1] == '\t') { v1 -= 1 }
+            return .Some((v0, v1))
+        }
+        if eol >= head.len() { break }
+        pos = eol + 2
+    }
+    .None
+}
+
+priv fn lre_http_response(status: str, body: [u8], keep_alive: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(200 + body.len())
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\n")
+    if keep_alive {
+        out.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=60, max=100000\r\n\r\n")
+    } else {
+        out.push_str("Connection: close\r\n\r\n")
+    }
+    out.push_bytes(body)
+    out
+}
+
+priv fn lre_http_request_ready_len(buf: [u8]) -> Option<u64> {
+    let hdr_end = std.bytes.find(buf, 0, buf.len(), b"\r\n\r\n")
+    if hdr_end >= buf.len() { return .None }
+    let body_start = hdr_end + 4
+    let head = buf[0..hdr_end]
+    let content_len: u64 = match lre_find_header(head, b"content-length") {
+        .Some((a, b)) => lre_parse_ascii_u64(head[a..b]) ?? std.u64.MAX,
+        .None => 0u64,
+    }
+    if content_len > LRE_HTTP_BODY_MAX { return .Some(std.u64.MAX) }
+    let total = body_start + content_len
+    if buf.len() >= total { .Some(total) } else { .None }
+}
+
+priv fn lre_http_wants_keep_alive(head: [u8]) -> bool {
+    let first_eol = std.bytes.find(head, 0, head.len(), b"\r\n")
+    let line0 = head[0..first_eol]
+    let is_11 = std.bytes.find(line0, 0, line0.len(), b"HTTP/1.1") < line0.len()
+    if !is_11 { return false }
+    if lre_find_header(head, b"connection") is .Some((a, b)) {
+        let val = head[a..b]
+        if lre_eq_ascii_ci(val, b"close") { return false }
+    }
+    true
+}
+
+priv struct LreHttpMirrorState {
+    slot: u64
+    mirror: std.SecureMap<Key, LreMirrorEntry>
+    bacc_ring: LreBlockRing
+    results_ring: LreResultsRing
+    rewards_store: LreEpochRewardsStore
+    state_json: str
+}
+
+priv fn lre_http_drain_msgs(
+    msg_rx: std.sync.Channel<LreHttpMsg>,
+    mut st: LreHttpMirrorState,
+    sip: std.crypto.SipKey,
+) -> bool {
+    let stop = false
+    while true {
+        let got = msg_rx.try_recv()
+        if got is .Err(.Empty) { break }
+        if got is .Err(.Closed) { stop = true; break }
+        let .Ok(msg) = move got else { break }
+        match move msg {
+            .Stop => { stop = true; break },
+            .UpdateStateOnly { state_json: sj } => {
+                st.state_json = sj.clone()
+            },
+            .RewardsSync { tables } => {
+                for tbl in move tables {
+                    st.rewards_store.upsert_table(move tbl)
+                }
+            },
+            .RewardsBegin { epoch, effective_slot, complete_from_start } => {
+                st.rewards_store.begin_epoch(epoch, effective_slot, complete_from_start)
+            },
+            .RewardsBatch { epoch, rows } => {
+                st.rewards_store.record_batch(epoch, rows)
+            },
+            .RewardsComplete { epoch } => {
+                let _ = st.rewards_store.mark_complete_in_memory(epoch)
+            },
+            .Reset { slot, accounts, state_json: sj } => {
+                st.mirror = std.SecureMap.with_key_and_capacity(sip, accounts.len() + 1_024)
+                for item in move accounts {
+                    let (k, cs, acc) = move item
+                    st.mirror.insert(k, LreMirrorEntry { changed_slot: cs, account: move acc })
+                }
+                st.bacc_ring.reset(slot)
+                st.results_ring.clear()
+                st.slot = slot
+                st.state_json = sj.clone()
+            },
+            .CommitBlock { slot, parent, updates, evicted, bacc_payload, bres_payload, state_json: sj } => {
+                for k in evicted {
+                    let _ = st.mirror.remove(k)
+                }
+                for item in move updates {
+                    let (k, cs, acc) = move item
+                    st.mirror.insert(k, LreMirrorEntry { changed_slot: cs, account: move acc })
+                }
+                if !bacc_payload.is_empty() {
+                    st.bacc_ring.push(slot, parent, move bacc_payload)
+                }
+                if !bres_payload.is_empty() {
+                    st.results_ring.push(slot, move bres_payload)
+                }
+                st.slot = slot
+                st.state_json = sj.clone()
+            },
+        }
+    }
+    stop
+}
+
+priv fn lre_http_handle_request(
+    req: [u8],
+    mut mstate: LreHttpMirrorState,
+    now_ns: u64,
+    results_asked_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> LreHttpAction {
+    let hdr_end = std.bytes.find(req, 0, req.len(), b"\r\n\r\n")
+    if hdr_end >= req.len() {
+        return .Respond { body: lre_http_response("400 Bad Request", b"{\"error\":\"malformed request\"}", false), keep_alive: false }
+    }
+    let head = req[0..hdr_end]
+    let body = req[hdr_end + 4..req.len()]
+    let ka = lre_http_wants_keep_alive(head)
+    let first_eol = std.bytes.find(head, 0, head.len(), b"\r\n")
+    let line0 = head[0..first_eol]
+    let sp1 = std.bytes.find_byte(line0, 0, line0.len(), ' ')
+    if sp1 >= line0.len() {
+        return .Respond { body: lre_http_response("400 Bad Request", b"{\"error\":\"bad request line\"}", false), keep_alive: false }
+    }
+    let sp2 = std.bytes.find_byte(line0, sp1 + 1, line0.len(), ' ')
+    if sp2 >= line0.len() {
+        return .Respond { body: lre_http_response("400 Bad Request", b"{\"error\":\"bad request line\"}", false), keep_alive: false }
+    }
+    let method = line0[0..sp1]
+    let raw_target = line0[sp1 + 1..sp2]
+    let qm = std.bytes.find_byte(raw_target, 0, raw_target.len(), '?')
+    let path = raw_target[0..qm]
+
+    if std.bytes.eq(method, b"GET") && std.bytes.eq(path, b"/replay/state") {
+        return .Respond { body: lre_http_response("200 OK", std.bytes.of_str(mstate.state_json), ka), keep_alive: ka }
+    }
+    if path.len() >= BACC_PATH_PREFIX.len() && std.bytes.eq(path[0..BACC_PATH_PREFIX.len()], BACC_PATH_PREFIX) {
+        if !std.bytes.eq(method, b"GET") {
+            return .Respond { body: lre_http_response("405 Method Not Allowed", b"{\"error\":\"method not allowed\"}", false), keep_alive: false }
+        }
+        let .Some((after_slot, wait_ms)) = parse_replay_blocks_target(raw_target) else {
+            return .Respond { body: lre_http_response("400 Bad Request", b"{\"error\":\"invalid /replay/blocks target\"}", false), keep_alive: false }
+        }
+        match mstate.bacc_ring.build_http_response(after_slot, ka) {
+            .Some(resp) => return .Respond { body: move resp, keep_alive: ka },
+            .None => {
+                if wait_ms > 0 {
+                    return .WaitBacc { after_slot, wait_ms, keep_alive: ka }
+                }
+                return .Respond { body: bacc_http_not_found_response(ka), keep_alive: ka }
+            },
+        }
+    }
+    if path.len() >= RESULTS_PATH.len() && std.bytes.eq(path[0..RESULTS_PATH.len()], RESULTS_PATH) {
+        if !std.bytes.eq(method, b"GET") {
+            return .Respond { body: lre_http_response("405 Method Not Allowed", b"{\"error\":\"method not allowed\"}", false), keep_alive: false }
+        }
+        let .Some(after_slot) = lres_parse_results_slot(raw_target) else {
+            return .Respond { body: lre_http_response("400 Bad Request", b"{\"error\":\"invalid /market/results target\"}", false), keep_alive: false }
+        }
+        mstate.results_ring.touch(now_ns)
+        std.sync.Shared.with(results_asked_ns, { a => a.store(now_ns, std.sync.Ordering.Release) })
+        match mstate.results_ring.page_after(after_slot, mstate.slot) {
+            .Some(page) => return .Respond { body: bacc_http_ok_response(page, ka), keep_alive: ka },
+            .None => return .Respond { body: lre_http_response("404 Not Found", b"{\"error\":\"no results behind slot yet\"}", ka), keep_alive: ka },
+        }
+    }
+    if std.bytes.eq(path, b"/market/rpc/accounts") {
+        if !std.bytes.eq(method, b"POST") {
+            return .Respond { body: lre_http_response("405 Method Not Allowed", b"{\"error\":\"method not allowed\"}", false), keep_alive: false }
+        }
+        let resp_body = lres_page_rpc_accounts_verified(mstate.slot, body, mstate.mirror)
+        return .Respond { body: lre_http_response("200 OK", resp_body, ka), keep_alive: ka }
+    }
+    if path.len() >= 16 && std.bytes.eq(path[0..16], b"/replay/rewards/") {
+        if !std.bytes.eq(method, b"POST") {
+            return .Respond { body: lre_http_response("405 Method Not Allowed", b"{\"error\":\"method not allowed\"}", false), keep_alive: false }
+        }
+        let .Some(rew_ep) = parse_replay_rewards_path(raw_target) else {
+            return .Respond { body: lre_http_response("400 Bad Request", b"{\"error\":\"invalid /replay/rewards epoch\"}", false), keep_alive: false }
+        }
+        match parse_replay_rewards_body(body) {
+            .Ok(keys) => {
+                let resp_body = format_replay_rewards_json(mstate.rewards_store, rew_ep, keys)
+                return .Respond { body: lre_http_response("200 OK", resp_body, ka), keep_alive: ka }
+            },
+            .Err(why) => {
+                let err_buf = std.bytes.Bytes.with_capacity(64)
+                err_buf.push_str("{\"error\":")
+                lre_push_json_str(mut err_buf, why)
+                err_buf.push_byte('}')
+                return .Respond { body: lre_http_response("400 Bad Request", err_buf.view_of(), false), keep_alive: false }
+            },
+        }
+    }
+    if std.bytes.eq(method, b"POST") && std.bytes.eq(path, b"/replay/accounts") {
+        match parse_accounts_request_body(body) {
+            .Ok(keys) => {
+                let resp_body = format_live_accounts_json(mstate.slot, keys, mstate.mirror)
+                return .Respond { body: lre_http_response("200 OK", resp_body, ka), keep_alive: ka }
+            },
+            .Err(why) => {
+                let err_buf = std.bytes.Bytes.with_capacity(64)
+                err_buf.push_str("{\"error\":")
+                lre_push_json_str(mut err_buf, why)
+                err_buf.push_byte('}')
+                return .Respond { body: lre_http_response("400 Bad Request", err_buf.view_of(), false), keep_alive: false }
+            },
+        }
+    }
+    if std.bytes.eq(path, b"/replay/state") || std.bytes.eq(path, b"/replay/accounts") {
+        return .Respond { body: lre_http_response("405 Method Not Allowed", b"{\"error\":\"method not allowed\"}", false), keep_alive: false }
+    }
+    .Respond { body: lre_http_response("404 Not Found", b"{\"error\":\"not found\"}", ka), keep_alive: ka }
+}
+
+priv fn lre_http_close_raw(fd: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+
+priv fn lre_http_flush_conn(
+    fd: i32,
+    mut conn: LreHttpConn,
+    mut poller: std.sys.Poller,
+    now_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if conn.outbox.is_empty() { return true }
+    let f = std.os.from_raw(fd)
+    let write_done = try {
+        while conn.sent < conn.outbox.len() {
+            let n = std.sys.Net.send_from(f, conn.outbox, conn.sent)?
+            if n == 0 { fail std.sys.io(.Invalid, "zero write") }
+            conn.sent += n
+        }
+        1u8
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == .WouldBlock { 0u8 } else { 2u8 },
+    }
+    let _ = std.os.into_raw(move f)
+
+    if write_done == 2u8 {
+        return false
+    }
+    if write_done == 1u8 {
+        if !conn.keep_alive {
+            return false
+        }
+        conn.outbox.clear()
+        conn.sent = 0
+        conn.keep_alive = false
+        conn.since_ns = now_ns
+        if conn.want_write {
+            let ok = try {
+                std.sys.Poll.modify(
+                    mut poller,
+                    fd,
+                    std.sys.Token { raw: fd.to_u64() + LRE_HTTP_FIRST_CONN_TOKEN },
+                    std.sys.Interest.of(.Readable),
+                )?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !ok { return false }
+            conn.want_write = false
+        }
+        return true
+    }
+    if !conn.want_write {
+        let ok = try {
+            std.sys.Poll.modify(
+                mut poller,
+                fd,
+                std.sys.Token { raw: fd.to_u64() + LRE_HTTP_FIRST_CONN_TOKEN },
+                std.sys.Interest.of(.Writable),
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { return false }
+        conn.want_write = true
+    }
+    true
+}
+
+priv fn lre_http_server_loop(move env: LreHttpEnv) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let LreHttpEnv { listener, msg_rx, results_asked_ns, bacc_max_bytes, initial_rewards, initial_state_json } = move env
+    defer { std.sys.Net.close_quiet(move listener) }
+    defer { std.sync.Channel.release(move msg_rx) }
+    defer { std.sync.Shared.release_atomic(move results_asked_ns) }
+
+    let poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => move p,
+        .Err(_) => return,
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let _ = try std.sys.Poll.register_fd(
+        mut poller,
+        listener.borrow(),
+        std.sys.Token { raw: LRE_HTTP_LISTENER_TOKEN },
+        std.sys.Interest.of(.Readable),
+    )
+
+    let sip = lre_sip_key()
+    let init_rew_store = LreEpochRewardsStore.new()
+    for tbl in move initial_rewards {
+        init_rew_store.upsert_table(move tbl)
+    }
+    let mstate = LreHttpMirrorState {
+        slot: 0,
+        mirror: std.SecureMap.with_key(sip),
+        bacc_ring: LreBlockRing.new(BACC_MAX_BLOCKS, bacc_max_bytes),
+        results_ring: LreResultsRing.new(),
+        rewards_store: move init_rew_store,
+        state_json: move initial_state_json,
+    }
+    let conns: Map<i32, LreHttpConn> = Map.new()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    let has_bacc_waiters = false
+
+    while true {
+        if lre_http_drain_msgs(msg_rx, mut mstate, sip) {
+            break
+        }
+        events.clear()
+        let poll_ns = if has_bacc_waiters { 1_000_000u64 } else { LRE_HTTP_POLL_NS }
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(poll_ns))
+        let now_ns = std.sys.Clock.now()
+
+        if lre_http_drain_msgs(msg_rx, mut mstate, sip) {
+            break
+        }
+
+        for ev in events {
+            if ev.token.raw == LRE_HTTP_LISTENER_TOKEN {
+                while true {
+                    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    let .Some(client) = move accepted else { break }
+                    let cfd = std.os.into_raw(move client)
+                    let ok = conns.len() < LRE_HTTP_CONNS_MAX && try {
+                        std.sys.Poll.register(
+                            mut poller,
+                            cfd,
+                            std.sys.Token { raw: cfd.to_u64() + LRE_HTTP_FIRST_CONN_TOKEN },
+                            std.sys.Interest.of(.Readable),
+                        )?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if ok {
+                        conns.insert(cfd, LreHttpConn {
+                            inbox: std.bytes.Bytes.new(),
+                            outbox: std.bytes.Bytes.new(),
+                            sent: 0,
+                            since_ns: now_ns,
+                            keep_alive: false,
+                            want_write: false,
+                            wait_bacc_slot: .None,
+                            wait_bacc_deadline_ns: 0,
+                            wait_bacc_ka: false,
+                        })
+                    } else {
+                        lre_http_close_raw(cfd)
+                    }
+                }
+                continue
+            }
+
+            if ev.token.raw < LRE_HTTP_FIRST_CONN_TOKEN { continue }
+            let fd = (ev.token.raw - LRE_HTTP_FIRST_CONN_TOKEN).to_i32()
+            let .Some(conn) = conns.remove(fd) else { continue }
+            let alive = true
+
+            if conn.outbox.is_empty() && conn.wait_bacc_slot is .None {
+                let f = std.os.from_raw(fd)
+                let read_ok = try {
+                    let rounds: u64 = 0
+                    while rounds < 16 {
+                        if conn.inbox.len() >= LRE_HTTP_HEADER_MAX + LRE_HTTP_BODY_MAX { break }
+                        let got = std.sys.Net.recv_upto(f, mut conn.inbox, 16_384)?
+                        if got == 0 { fail std.sys.io(.Invalid, "eof") }
+                        conn.since_ns = now_ns
+                        if lre_http_request_ready_len(conn.inbox.view_of()) is .Some(_) { break }
+                        rounds += 1
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { kind, .. } => kind == .WouldBlock,
+                }
+                let _ = std.os.into_raw(move f)
+
+                match lre_http_request_ready_len(conn.inbox.view_of()) {
+                    .Some(sz) => {
+                        if sz == std.u64.MAX {
+                            conn.outbox = lre_http_response("413 Content Too Large", b"{\"error\":\"body too large\"}", false)
+                            conn.keep_alive = false
+                            conn.inbox.clear()
+                        } else {
+                            let _ = lre_http_drain_msgs(msg_rx, mut mstate, sip)
+                            match lre_http_handle_request(conn.inbox.view_range(0, sz), mut mstate, now_ns, results_asked_ns) {
+                                .Respond { body: resp, keep_alive: ka } => {
+                                    conn.outbox = move resp
+                                    conn.sent = 0
+                                    conn.keep_alive = ka
+                                },
+                                .WaitBacc { after_slot, wait_ms, keep_alive: ka } => {
+                                    conn.wait_bacc_slot = .Some(after_slot)
+                                    conn.wait_bacc_deadline_ns = now_ns.saturating_add(wait_ms.saturating_mul(1_000_000u64))
+                                    conn.wait_bacc_ka = ka
+                                    conn.since_ns = now_ns
+                                },
+                            }
+                            conn.inbox.consume(sz)
+                        }
+                    },
+                    .None => {
+                        if !read_ok || conn.inbox.len() >= LRE_HTTP_HEADER_MAX + LRE_HTTP_BODY_MAX {
+                            alive = false
+                        }
+                    },
+                }
+            }
+
+            if alive && !conn.outbox.is_empty() {
+                alive = lre_http_flush_conn(fd, mut conn, mut poller, now_ns)
+            }
+
+            if alive {
+                conns.insert(fd, move conn)
+            } else {
+                let _ = try std.sys.Poll.deregister(mut poller, fd)
+                lre_http_close_raw(fd)
+            }
+        }
+
+        // Wake parked `GET /replay/blocks/<slot>?wait=<ms>` connections as soon as a block arrives
+        // or their bounded `wait` deadline expires.
+        let parked_fds: Vec<i32> = []
+        for fd in conns.keys() {
+            if conns.get_view(fd) is .Some(c) {
+                if c.wait_bacc_slot is .Some(_) {
+                    parked_fds.push(fd)
+                }
+            }
+        }
+        has_bacc_waiters = false
+        for fd in parked_fds {
+            let .Some(conn) = conns.remove(fd) else { continue }
+            let alive = true
+            if conn.wait_bacc_slot is .Some(after_slot) {
+                let wka = conn.wait_bacc_ka
+                match mstate.bacc_ring.build_http_response(after_slot, wka) {
+                    .Some(resp) => {
+                        conn.wait_bacc_slot = .None
+                        conn.wait_bacc_deadline_ns = 0
+                        conn.wait_bacc_ka = false
+                        conn.outbox = move resp
+                        conn.sent = 0
+                        conn.keep_alive = wka
+                        conn.since_ns = now_ns
+                        alive = lre_http_flush_conn(fd, mut conn, mut poller, now_ns)
+                    },
+                    .None => {
+                        if now_ns >= conn.wait_bacc_deadline_ns {
+                            conn.wait_bacc_slot = .None
+                            conn.wait_bacc_deadline_ns = 0
+                            conn.wait_bacc_ka = false
+                            conn.outbox = bacc_http_not_found_response(wka)
+                            conn.sent = 0
+                            conn.keep_alive = wka
+                            conn.since_ns = now_ns
+                            alive = lre_http_flush_conn(fd, mut conn, mut poller, now_ns)
+                        } else {
+                            has_bacc_waiters = true
+                        }
+                    },
+                }
+            }
+            if alive {
+                conns.insert(fd, move conn)
+            } else {
+                let _ = try std.sys.Poll.deregister(mut poller, fd)
+                lre_http_close_raw(fd)
+            }
+        }
+
+        let expired: Vec<i32> = []
+        for fd in conns.keys() {
+            if conns.get_view(fd) is .Some(c) {
+                if c.wait_bacc_slot is .None && now_ns.saturating_sub(c.since_ns) > LRE_HTTP_IDLE_NS {
+                    expired.push(fd)
+                }
+            }
+        }
+        for fd in expired {
+            let _ = conns.remove(fd)
+            let _ = try std.sys.Poll.deregister(mut poller, fd)
+            lre_http_close_raw(fd)
+        }
+    }
+
+    for fd in conns.keys() {
+        let _ = try std.sys.Poll.deregister(mut poller, fd)
+        lre_http_close_raw(fd)
+    }
+}
+
+/// Starts the dedicated loopback HTTP server on `127.0.0.1:port` (`port == 0` picks an ephemeral port).
+pub fn LreHttpServer.start(
+    port: u16,
+    initial_state_json: str,
+    bacc_max_bytes: u64 = BACC_MAX_BYTES,
+) -> Result<LreHttpServer, str> needs { std.sys.Net, std.sys.Poll, std.sys.Threads, std.sys.Clock } {
+    LreHttpServer.start_with_rewards(port, initial_state_json, bacc_max_bytes, [])
+}
+
+/// Same as `LreHttpServer.start`, pre-seeding persisted epoch reward tables BEFORE accepting connections.
+pub fn LreHttpServer.start_with_rewards(
+    port: u16,
+    initial_state_json: str,
+    bacc_max_bytes: u64,
+    move initial_rewards: Vec<EpochRewardTable>,
+) -> Result<LreHttpServer, str> needs { std.sys.Net, std.sys.Poll, std.sys.Threads, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = match (try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 128 })) {
+        .Ok(fd) => move fd,
+        .Err(err) => return .Err("listen 127.0.0.1:$port failed: ${err.kind}"),
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(err) {
+        std.sys.Net.close_quiet(move listener)
+        return .Err("set_nonblocking failed: ${err.kind}")
+    }
+    let bound_port = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err("local_port failed: ${err.kind}")
+        },
+    }
+    let ch = std.sync.Channel.unbounded<LreHttpMsg>()
+    let tx = ch.sink()
+    let results_asked_ns = std.sync.Shared.new_atomic(0u64)
+    let env = LreHttpEnv {
+        listener: move listener,
+        msg_rx: move ch,
+        results_asked_ns: std.sync.Shared.share(results_asked_ns),
+        bacc_max_bytes,
+        initial_rewards: move initial_rewards,
+        initial_state_json: initial_state_json.clone(),
+    }
+    match std.sys.Thread.spawn(move env, std.sys.Thread.Options {}, { move e => lre_http_server_loop(move e) }) {
+        .Ok(thread) => .Ok(LreHttpServer {
+            bound_port,
+            msg_tx: move tx,
+            results_asked_ns: move results_asked_ns,
+            thread: move thread,
+        }),
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let LreHttpEnv { listener: bad_l, msg_rx, results_asked_ns: bad_asked, bacc_max_bytes: _, initial_rewards: _, initial_state_json: _ } = move arg
+            std.sys.Net.close_quiet(move bad_l)
+            std.sync.Channel.release(move msg_rx)
+            std.sync.Shared.release_atomic(move bad_asked)
+            std.sync.Shared.release_atomic(move results_asked_ns)
+            std.sync.Sink.release(move tx)
+            .Err("spawn HTTP server thread failed: ${error.kind}")
+        },
+    }
+}
+
+pub fn LreHttpServer.port(s: LreHttpServer) -> u16 { s.bound_port }
+
+/// Returns true iff someone queried `GET /market/results/<slot>` within the last 10 minutes.
+pub fn LreHttpServer.results_active(s: LreHttpServer, now_ns: u64) -> bool {
+    let last = std.sync.Shared.with(s.results_asked_ns, { a => a.load(std.sync.Ordering.Acquire) })
+    last > 0 && now_ns < last.saturating_add(LRES_ACTIVE_WINDOW_NS)
+}
+
+pub fn LreHttpServer.publish_reset(
+    s: LreHttpServer,
+    slot: u64,
+    move accounts: Vec<(Key, Option<u64>, Option<Account>)>,
+    state_json: str,
+) {
+    let _ = s.msg_tx.send(.Reset { slot, accounts: move accounts, state_json: state_json.clone() })
+}
+
+pub fn LreHttpServer.publish_commit(
+    s: LreHttpServer,
+    slot: u64,
+    move updates: Vec<(Key, Option<u64>, Option<Account>)>,
+    move evicted: Vec<Key>,
+    state_json: str,
+) {
+    let _ = s.msg_tx.send(.CommitBlock {
+        slot,
+        parent: 0,
+        updates: move updates,
+        evicted: move evicted,
+        bacc_payload: [],
+        bres_payload: [],
+        state_json: state_json.clone(),
+    })
+}
+
+pub fn LreHttpServer.publish_commit_block(
+    s: LreHttpServer,
+    slot: u64,
+    parent: u64,
+    move updates: Vec<(Key, Option<u64>, Option<Account>)>,
+    move evicted: Vec<Key>,
+    move bacc_payload: Vec<u8>,
+    move bres_payload: Vec<u8>,
+    state_json: str,
+) {
+    let _ = s.msg_tx.send(.CommitBlock {
+        slot,
+        parent,
+        updates: move updates,
+        evicted: move evicted,
+        bacc_payload: move bacc_payload,
+        bres_payload: move bres_payload,
+        state_json: state_json.clone(),
+    })
+}
+
+pub fn LreHttpServer.publish_state(s: LreHttpServer, state_json: str) {
+    let _ = s.msg_tx.send(.UpdateStateOnly { state_json: state_json.clone() })
+}
+
+pub fn LreHttpServer.publish_rewards_sync(s: LreHttpServer, move tables: Vec<EpochRewardTable>) {
+    let _ = s.msg_tx.send(.RewardsSync { tables: move tables })
+}
+
+pub fn LreHttpServer.publish_rewards_begin(
+    s: LreHttpServer,
+    epoch: u64,
+    effective_slot: u64,
+    complete_from_start: bool,
+) {
+    let _ = s.msg_tx.send(.RewardsBegin { epoch, effective_slot, complete_from_start })
+}
+
+pub fn LreHttpServer.publish_rewards_batch(s: LreHttpServer, epoch: u64, move rows: Vec<EpochRewardRow>) {
+    let _ = s.msg_tx.send(.RewardsBatch { epoch, rows: move rows })
+}
+
+pub fn LreHttpServer.publish_rewards_complete(s: LreHttpServer, epoch: u64) {
+    let _ = s.msg_tx.send(.RewardsComplete { epoch })
+}
+
+pub fn LreHttpServer.stop(move s: LreHttpServer) {
+    let LreHttpServer { bound_port: _, msg_tx, results_asked_ns, thread } = move s
+    let _ = msg_tx.send(.Stop)
+    std.sync.Sink.close(msg_tx)
+    std.sync.Sink.release(move msg_tx)
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release_atomic(move results_asked_ns)
+}
+
+// ---------------------------------------------------------------------------
+// 5. `DIR/differs-<slot>.txt` Writer & Second Proof (`layersChecked`)
+// ---------------------------------------------------------------------------
+
+priv fn lre_format_account_value(opt: view Option<Account>) -> str {
+    match opt {
+        .None => "absent (lamports=0)",
+        .Some(a) => {
+            if a.lamports == 0 {
+                "absent (lamports=0)"
+            } else {
+                let b64 = std.enc.base64_str(a.data, .Standard)
+                "lamports=${a.lamports} owner=${a.owner.text()} executable=${a.executable} space=${a.data.len()} dataBase64=$b64"
+            }
+        },
+    }
+}
+
+/// Compares every account in `expected_accounts` (from layer `T`) against `store`, writes every
+/// differing account with BOTH values (ours vs chain) to `DIR/differs-<diff_slot>.txt`, and
+/// returns the list of differing pubkey strings.
+pub fn write_differs_report(
+    dir: str,
+    diff_slot: u64,
+    answer_slot: u64,
+    ours: [u8; 32],
+    chain: [u8; 32],
+    store: Store,
+    expected_accounts: [(Key, Account)],
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let diffs = diff_store_against_accounts(store, expected_accounts)
+    let sip = lre_sip_key()
+    let exp_map: std.SecureMap<Key, u64> = std.SecureMap.with_key_and_capacity(sip, expected_accounts.len() + 16)
+    let ei: u64 = 0
+    while ei < expected_accounts.len() {
+        exp_map.insert(expected_accounts[ei].0, ei)
+        ei += 1
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512 + diffs.len() * 256)
+    out.push_str("slot: $diff_slot\n")
+    out.push_str("answer_slot: $answer_slot\n")
+    out.push_str("ours: ${(Key { bytes: ours }).text()}\n")
+    out.push_str("chain: ${(Key { bytes: chain }).text()}\n")
+    out.push_str("differences: ${diffs.len()}\n")
+
+    let keys_out: Vec<str> = Vec.with_capacity(std.num.min(diffs.len(), 64))
+    for d in diffs {
+        let pk_str = d.key.text()
+        if keys_out.len() < 64 { keys_out.push(pk_str.clone()) }
+        out.push_str("\naccount: $pk_str\n")
+        out.push_str("  kind: ${d.kind}\n")
+        out.push_str("  detail: ${d.detail}\n")
+        let ours_acc = store.account(d.key)
+        out.push_str("  ours:  ${lre_format_account_value(ours_acc)}\n")
+        let chain_acc: Option<Account> = match exp_map.get_cloned(d.key) {
+            .Some(idx) => .Some(lre_clone_account(expected_accounts[idx].1)),
+            .None => .None,
+        }
+        out.push_str("  chain: ${lre_format_account_value(chain_acc)}\n")
+    }
+
+    let clean = lre_trim_slash(dir)
+    let path = "$clean/differs-$diff_slot.txt"
+    match (try std.sys.Fs.write(path, out.into_vec())) {
+        .Ok(_) => .Ok(move keys_out),
+        .Err(err) => .Err("write $path failed: ${err.kind}"),
+    }
+}
+
+/// Checks whether a newly arrived layer `L` at a slot `T <= finished_slot` we have already replayed
+/// matches BOTH our recorded `bank_hash` and `AccountsLtHash` at slot `T`.
+pub fn verify_passed_layer_against_history(
+    layer: view LreLayerFile,
+    history: [LrePassedBlock],
+) -> Result<Option<(u64, [u8; 32], [u8; 32], SnapshotArchive)>, str> needs { std.sys.Fs, std.sys.Stdio } {
+    let found_idx = std.u64.MAX
+    let i: u64 = 0
+    while i < history.len() {
+        if history[i].slot == layer.slot {
+            found_idx = i
+            break
+        }
+        i += 1
+    }
+    if found_idx == std.u64.MAX { return .Ok(.None) }
+    let arc = load_layer_archive(layer)?
+    let hist: view LrePassedBlock = history[found_idx]
+    let bh_ok = std.bytes.eq(arc.manifest.header.bank_hash, hist.bank_hash)
+    let lt_ok = match arc.manifest.accounts_lthash {
+        .Some(lt) => lt == hist.lthash,
+        .None => true,
+    }
+    if bh_ok && lt_ok {
+        let head: view ManifestHeader = arc.manifest.header
+        if hist.capitalization != 0 && (hist.capitalization != head.capitalization || hist.block_height != head.block_height) {
+            lre_stdout_line("layer ${layer.slot}: SUMS DIFFER, capitalization ours ${hist.capitalization} chain ${head.capitalization}, height ours ${hist.block_height} chain ${head.block_height}")
+        }
+        return .Ok(.None)
+    }
+    let chain_bh = arc.manifest.header.bank_hash
+    .Ok(.Some((layer.slot, hist.bank_hash, chain_bh, move arc)))
+}
+
+// ---------------------------------------------------------------------------
+// 6. Background Stake Account Sweep Thread
+// ---------------------------------------------------------------------------
+
+priv enum LreStakeMsg {
+    Page { keys: Vec<Key> }
+    Done
+    Error { why: str }
+}
+
+priv linear struct LreStakeEnv {
+    door_url: str
+    timeout_ms: u64
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    tx: std.sync.Sink<LreStakeMsg>
+}
+
+priv linear struct LreStakeSweeper {
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    rx: std.sync.Channel<LreStakeMsg>
+    thread: std.sys.Thread<()>
+}
+
+priv fn lre_stake_sweeper_worker(move env: LreStakeEnv) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let LreStakeEnv { door_url, timeout_ms, stop_flag, tx } = move env
+    let finished_ok = true
+    // The vote accounts as well: an epoch change looks at every one of them, and a block names only a few.
+    for program in [VOTE, STAKE_PROGRAM_ID] {
+        let cursor: Option<str> = .None
+        let page_retries: u64 = 0
+        while finished_ok && std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Acquire) }) == 0u64 {
+            match door_fetch_program_keys_page(door_url, program, cursor, LRE_STAKE_PAGE_LIMIT, timeout_ms) {
+                .Ok(page) => {
+                    page_retries = 0
+                    if !page.keys.is_empty() {
+                        if tx.send(.Page { keys: move page.keys }) is .Err(_) {
+                            finished_ok = false
+                            break
+                        }
+                    }
+                    match move page.next_pagination_key {
+                        .Some(next_k) => {
+                            if next_k.is_empty() { break }
+                            cursor = .Some(move next_k)
+                        },
+                        .None => break,
+                    }
+                },
+                .Err(err) => {
+                    let retriable = match err {
+                        .Timeout { .. } | .Http { .. } => true,
+                        _ => false,
+                    }
+                    if retriable && page_retries < 10 {
+                        page_retries += 1
+                        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 })
+                        continue
+                    }
+                    let _ = tx.send(.Error { why: lre_door_error_text(err) })
+                    finished_ok = false
+                    break
+                },
+            }
+        }
+    }
+    if finished_ok && std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Acquire) }) == 0u64 {
+        let _ = tx.send(.Done)
+    }
+    std.sync.Shared.release_atomic(move stop_flag)
+    std.sync.Sink.release(move tx)
+}
+
+priv fn LreStakeSweeper.start(door_url: str, timeout_ms: u64) -> Result<LreStakeSweeper, str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Threads } {
+    let flag = std.sync.Shared.new_atomic(0u64)
+    let w_flag = std.sync.Shared.share(flag)
+    let ch = std.sync.Channel.unbounded<LreStakeMsg>()
+    let tx = ch.sink()
+    let env = LreStakeEnv {
+        door_url: door_url.clone(),
+        timeout_ms,
+        stop_flag: move w_flag,
+        tx: move tx,
+    }
+    match std.sys.Thread.spawn(move env, std.sys.Thread.Options {}, { move e => lre_stake_sweeper_worker(move e) }) {
+        .Ok(thread) => .Ok(LreStakeSweeper { stop_flag: move flag, rx: move ch, thread: move thread }),
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let LreStakeEnv { door_url: _, timeout_ms: _, stop_flag: bf, tx: btx } = move arg
+            std.sync.Shared.release_atomic(move bf)
+            std.sync.Sink.release(move btx)
+            std.sync.Shared.release_atomic(move flag)
+            std.sync.Channel.release(move ch)
+            .Err("spawn stake sweeper failed: ${error.kind}")
+        },
+    }
+}
+
+priv fn LreStakeSweeper.stop(move s: LreStakeSweeper) {
+    let LreStakeSweeper { stop_flag, rx, thread } = move s
+    std.sync.Shared.with(stop_flag, { a => a.store(1u64, std.sync.Ordering.Release) })
+    std.sync.Channel.close(rx)
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release_atomic(move stop_flag)
+    std.sync.Channel.release(move rx)
+}
+
+/// Checks the epoch-boundary readiness invariant: never guess across an epoch change
+/// before all stake accounts have been loaded.
+pub fn check_epoch_boundary_stakes_ready(
+    parent_epoch: u64,
+    epoch: u64,
+    stake_accounts_ready: bool,
+    stake_accounts_loaded: u64,
+) -> Result<(), str> {
+    if epoch > parent_epoch && !stake_accounts_ready {
+        return .Err("epoch change $parent_epoch -> $epoch before all stake accounts loaded (loaded=$stake_accounts_loaded)")
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 7. Main Live Full-Replay Loop & Auto-Restart Orchestrator
+// ---------------------------------------------------------------------------
+
+priv fn lre_build_state_snapshot(
+    slot: u64,
+    bank_hash: [u8; 32],
+    in_a_row: u64,
+    since: u64,
+    start_slot: u64,
+    starts: u64,
+    behind_blocks: u64,
+    total_ms: u64,
+    most_ms: u64,
+    accounts: u64,
+    memory_bytes: u64,
+    layers_checked: u64,
+    stake_accounts_ready: bool,
+    stake_accounts_loaded: u64,
+    door_questions: u64,
+    last_difference: view Option<LiveDiffInfo>,
+    last_restart: view Option<LiveRestartInfo>,
+) -> LiveStateSnapshot {
+    let mean_ms_x10 = if in_a_row > 0 { (total_ms * 10) / in_a_row } else { 0u64 }
+    LiveStateSnapshot {
+        slot,
+        bank_hash,
+        in_a_row,
+        since,
+        start_slot,
+        starts,
+        behind_blocks,
+        mean_ms_x10,
+        most_ms,
+        accounts,
+        memory_bytes,
+        layers_checked,
+        stake_accounts_ready,
+        stake_accounts_loaded,
+        door_questions,
+        last_difference: match last_difference {
+            .Some(d) => .Some(lre_clone_diff(d)),
+            .None => .None,
+        },
+        last_restart: match last_restart {
+            .Some(r) => .Some(lre_clone_restart(r)),
+            .None => .None,
+        },
+    }
+}
+
+priv fn lre_compute_behind(queue: [CaseBlock], finished_slot: u64, ring_latest: u64) -> u64 {
+    let queued_tip = if queue.is_empty() { finished_slot } else { queue[queue.len() - 1].slot }
+    let unqueued = ring_latest.saturating_sub(queued_tip)
+    queue.len().saturating_add(unqueued)
+}
+
+priv fn lre_should_stop(
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    sig: view Option<std.sys.SignalWatcher>,
+) -> bool needs { std.sys.Signals } {
+    if std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Acquire) }) != 0u64 { return true }
+    if sig is .Some(w) {
+        if (try std.sys.Signals.try_recv(w)) is .Ok(.Some(_)) {
+            std.sync.Shared.with(stop_flag, { a => a.store(1u64, std.sync.Ordering.Release) })
+            return true
+        }
+    }
+    false
+}
+
+/// Runs the live full-replay engine with optional external `stop_flag` and
+/// OS `SignalWatcher`. Keeps `LiveRingTap` and `LreHttpServer` alive across automatic restarts.
+pub fn run_full_replay_live_with_control(
+    cfg: LiveReplayConfig,
+    move stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    move sig: Option<std.sys.SignalWatcher>,
+) -> Result<LiveStateSnapshot, str> needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, std.sys.Threads, std.sys.Signals
+} {
+    defer { std.sync.Shared.release_atomic(move stop_flag) }
+    defer { if move sig is .Some(w) { let _ = try std.sys.Signals.close(move w) } }
+
+    if !clerk_is_local_url(cfg.door_url) {
+        return .Err("door URL must be local loopback (127.0.0.1 / localhost): ${cfg.door_url}")
+    }
+
+    let sip = lre_sip_key()
+    let zero_hash: [u8; 32] = [0u8; 32]
+
+    let starts: u64 = 0
+    let layers_checked: u64 = 0
+    let last_checked_layer_slot: u64 = 0
+    let door_questions: u64 = 0
+    let last_difference: Option<LiveDiffInfo> = .None
+    let last_restart: Option<LiveRestartInfo> = .None
+    let last_snapshot = lre_build_state_snapshot(
+        0, zero_hash, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, last_difference, last_restart,
+    )
+
+    // 0. Load persisted epoch rewards (`DIR/rewards-<epoch>.bin`) BEFORE opening HTTP.
+    let rewards_store = LreEpochRewardsStore.new()
+    let _ = rewards_store.load_from_dir(cfg.dir)
+    let init_rew_tables: Vec<EpochRewardTable> = Vec.with_capacity(rewards_store.epochs.len())
+    for tbl in rewards_store.epochs {
+        init_rew_tables.push(tbl.clone_table())
+    }
+
+    // 1. Start the ring reader immediately (NEVER pauses across restarts!).
+    let ring = LiveRingTap.start(cfg.ring_path)?
+    defer { ring.stop() }
+
+    // 2. Start the dedicated non-blocking loopback HTTP server (`127.0.0.1:PORT`) with persisted rewards pre-seeded.
+    let http_srv = LreHttpServer.start_with_rewards(
+        cfg.port,
+        format_live_state_json(last_snapshot),
+        cfg.bacc_max_bytes,
+        move init_rew_tables,
+    )?
+    defer { http_srv.stop() }
+
+    // 3. Start persistent Sealevel worker pool + lookahead prefetcher (reused across restarts).
+    let pool = if cfg.workers > 1 { StrictWorkerPool.start(cfg.workers) } else { StrictWorkerPool.start_inline() }
+    defer { pool.shutdown() }
+
+    let prefetcher = LrePrefetcher.start(cfg.door_url, cfg.door_timeout_ms)?
+    defer { prefetcher.stop() }
+
+    let queue: Vec<CaseBlock> = []
+    let bad_slot_cutoff: u64 = 0
+    let session_gen: u64 = 0
+    let restarts_done: u64 = 0
+    let pending_next_layer: Option<LreLayerFile> = .None
+
+    while !lre_should_stop(stop_flag, sig) {
+        if cfg.max_restarts > 0 && restarts_done >= cfg.max_restarts {
+            break
+        }
+        session_gen += 1
+
+        // -------------------------------------------------------------------
+        // Phase A: Drain ring & wait for newest ready incremental layer S
+        // -------------------------------------------------------------------
+        let chosen_layer: Option<LreLayerFile> = pending_next_layer.take()
+        while chosen_layer is .None && !lre_should_stop(stop_flag, sig) {
+            while ring.try_recv() is .Some(ev) {
+                match move ev {
+                    .Block { block, received_ns: _ } => {
+                        lre_queue_insert(mut queue, move block)
+                    },
+                    .Incomplete { slot, why: _ } => {
+                        if slot > bad_slot_cutoff { bad_slot_cutoff = slot }
+                        lre_queue_drop_upto(mut queue, slot)
+                    },
+                    .WriterRestarted { old_epoch: _, new_epoch: _ } => {
+                        queue.clear()
+                        bad_slot_cutoff = 0
+                    },
+                    .Overrun { lost: _ } => {
+                        queue.clear()
+                        bad_slot_cutoff = ring.latest_slot()
+                    },
+                }
+            }
+            lre_queue_trim_max(mut queue, LRE_QUEUE_MAX_WAIT_BLOCKS)
+
+            let layers = scan_incremental_layers(cfg.dir)
+            if find_ready_layer(layers, queue, bad_slot_cutoff) is .Some(idx) {
+                chosen_layer = .Some(LreLayerFile {
+                    base_slot: layers[idx].base_slot,
+                    slot: layers[idx].slot,
+                    path: layers[idx].path.clone(),
+                    is_zst: layers[idx].is_zst,
+                })
+                break
+            }
+
+            if ring.recv_timeout(25u64) is .Some(ev) {
+                match move ev {
+                    .Block { block, received_ns: _ } => {
+                        lre_queue_insert(mut queue, move block)
+                    },
+                    .Incomplete { slot, why: _ } => {
+                        if slot > bad_slot_cutoff { bad_slot_cutoff = slot }
+                        lre_queue_drop_upto(mut queue, slot)
+                    },
+                    .WriterRestarted { old_epoch: _, new_epoch: _ } => {
+                        queue.clear()
+                        bad_slot_cutoff = 0
+                    },
+                    .Overrun { lost: _ } => {
+                        queue.clear()
+                        bad_slot_cutoff = ring.latest_slot()
+                    },
+                }
+            }
+        }
+
+        let .Some(layer) = move chosen_layer else { break }
+
+        lre_queue_drop_upto(mut queue, layer.slot)
+
+        // -------------------------------------------------------------------
+        // Ask the door BEFORE loading the snapshot layer (~30s),
+        // so accounts of all waiting blocks are captured before the state rotates layers!
+        // -------------------------------------------------------------------
+        let preloaded_tip: u64 = if !queue.is_empty() { queue[queue.len() - 1].slot } else { layer.slot }
+        let preload_cache: Option<PreloadDoorCache> = match lst_preload_door_before_layer(
+            cfg.door_url,
+            cfg.door_timeout_ms,
+            queue,
+            sip,
+        ) {
+            .Ok(cache) => {
+                door_questions += cache.door_questions
+                .Some(move cache)
+            },
+            .Err(err) => {
+                if cfg.door_retry_policy.max_wait_ms > 0 && cfg.door_retry_policy.max_wait_ms <= cfg.door_timeout_ms.saturating_add(100) {
+                    let why = lre_door_error_text(err)
+                    lre_stdout_line("restart at slot ${layer.slot}: $why")
+                    starts += 1
+                    last_restart = .Some(LiveRestartInfo { slot: layer.slot, why })
+                    restarts_done += 1
+                    continue
+                }
+                .None
+            },
+        }
+
+        // -------------------------------------------------------------------
+        // Phase B: Load layer S, seed Bank + Store, publish Reset to HTTP
+        // -------------------------------------------------------------------
+        let from_archive = match load_layer_archive(layer) {
+            .Ok(arc) => move arc,
+            .Err(why) => {
+                lre_stdout_line("restart at slot ${layer.slot}: $why")
+                last_restart = .Some(LiveRestartInfo { slot: layer.slot, why })
+                restarts_done += 1
+                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+                continue
+            },
+        }
+
+        let start_slot = if from_archive.manifest.manifest_slot > 0 {
+            from_archive.manifest.manifest_slot
+        } else {
+            layer.slot
+        }
+        let finished_slot = start_slot
+        let current_bank_hash = from_archive.manifest.header.bank_hash
+        let hard_forks = from_archive.manifest.header.hard_forks.clone()
+        let bank = fr_seed_bank(start_slot, from_archive, [])
+        if fr_has_active_epoch_rewards_sysvar(bank.store) {
+            // For the first 508 blocks of an epoch every block pays some two thousand stake accounts. Who gets how much was worked out in
+            // the first of them from all the stakes of that moment, and a layer that lies in between does not hold those.
+            let why = "the last epoch is still being paid in this layer, waiting for one behind that"
+            lre_stdout_line("restart at slot ${layer.slot}: $why")
+            last_restart = .Some(LiveRestartInfo { slot: layer.slot, why })
+            last_snapshot = lre_build_state_snapshot(
+                0, zero_hash, 0, 0, start_slot, starts,
+                lre_compute_behind(queue, start_slot, ring.latest_slot()),
+                0, 0, bank.store.len(), lre_read_memory_bytes(bank.store), layers_checked,
+                false, 0, door_questions, last_difference, last_restart,
+            )
+            http_srv.publish_state(format_live_state_json(last_snapshot))
+            restarts_done += 1
+            bad_slot_cutoff = layer.slot + 1
+            continue
+        }
+        starts += 1
+        last_checked_layer_slot = std.num.max(last_checked_layer_slot, start_slot)
+
+        bank.store.full = 16_000_000
+        bank.store.heavy = 16 * 1024 * 1024 * 1024
+
+        let now_ns = std.sys.Clock.now()
+        let live_cap = bank.store.len() + 16_384
+        let last_used_ns: std.SecureMap<Key, u64> = std.SecureMap.with_key_and_capacity(sip, live_cap)
+        let last_changed_slot: std.SecureMap<Key, u64> = std.SecureMap.with_key_and_capacity(sip, live_cap)
+        let init_mirror: Vec<(Key, Option<u64>, Option<Account>)> = Vec.with_capacity(bank.store.len())
+
+        // Seed only live (`lamports > 0`) snapshot accounts into RAM & HTTP mirror. Of the ~2.96M closed ones only the
+        // address is kept, in `layer_start.closed`: the door may still be at a layer in which they were alive.
+        let layer_start = LreLayerStart {
+            base_slot: layer.base_slot,
+            slot: start_slot,
+            closed: std.SecureMap.with_key_and_capacity(sip, 3_200_000),
+        }
+        for pair in move std.mem.take(mut from_archive.accounts) {
+            let (k, acc) = move pair
+            if acc.lamports == 0 {
+                layer_start.closed.insert(k, true)
+                continue
+            }
+            last_used_ns.insert(k, now_ns)
+            last_changed_slot.insert(k, start_slot)
+            init_mirror.push((k, .Some(start_slot), .Some(move acc)))
+        }
+
+        let rstate = fr_init_replay_state(from_archive, bank)
+        let feature_keys = lre_fetch_feature_keys_best_effort(cfg.door_url, cfg.door_timeout_ms)
+        let protected_set = lre_init_protected_set(bank.store, rstate, feature_keys, sip)
+
+        let in_a_row: u64 = 0
+        let since: u64 = 0
+        let total_ms: u64 = 0
+        let most_ms: u64 = 0
+        let last_door_exact_slot: u64 = 0
+        let stake_accounts_ready = !cfg.enable_stake_sweep
+        let stake_accounts_loaded: u64 = 0
+        let stake_sweep_pages_done = !cfg.enable_stake_sweep
+        let stake_sweepers = std.Vec.new_linear<LreStakeSweeper>()
+        defer { std.Vec.drain_with(move stake_sweepers, { move sw => sw.stop() }) }
+        let pending_stake_keys: Vec<Key> = []
+        let pending_http: Vec<(Key, Option<u64>, Option<Account>)> = []
+        let pending_evicted_http: Vec<Key> = []
+        let passed_history: Vec<LrePassedBlock> = [LrePassedBlock {
+            slot: start_slot,
+            bank_hash: current_bank_hash,
+            lthash: LtHash { limbs: bank.store.lthash.limbs },
+            capitalization: rstate.capitalization,
+            block_height: rstate.block_height,
+        }]
+        let prefetched_up_to: u64 = start_slot
+        let in_flight_prefetch: std.SecureMap<Key, bool> = std.SecureMap.with_key(sip)
+        let last_evict_ns = now_ns
+        let evict_cursor: u64 = 0
+        let last_layer_check_ns = now_ns
+
+        let init_behind = lre_compute_behind(queue, finished_slot, ring.latest_slot())
+        let init_mem = lre_read_memory_bytes(bank.store)
+        last_snapshot = lre_build_state_snapshot(
+            finished_slot, current_bank_hash, in_a_row, since, start_slot, starts, init_behind,
+            total_ms, most_ms, bank.store.len(), init_mem, layers_checked,
+            stake_accounts_ready, stake_accounts_loaded, door_questions, last_difference, last_restart,
+        )
+        http_srv.publish_reset(start_slot, move init_mirror, format_live_state_json(last_snapshot))
+
+        // -------------------------------------------------------------------
+        // Phase C: Immediately fetch startup runtime + manifest + feature + ALL queued blocks' accounts!
+        // -------------------------------------------------------------------
+        let startup_fault: Option<str> = .None
+        while ring.try_recv() is .Some(ev) {
+            match move ev {
+                .Block { block, received_ns: _ } => {
+                    if block.slot > start_slot { lre_queue_insert(mut queue, move block) }
+                },
+                .Incomplete { slot, why } => {
+                    startup_fault = .Some("incomplete block at slot $slot: $why")
+                    if slot > bad_slot_cutoff { bad_slot_cutoff = slot }
+                    break
+                },
+                .WriterRestarted { old_epoch, new_epoch } => {
+                    startup_fault = .Some("node restarted (writer_epoch $old_epoch -> $new_epoch)")
+                    queue.clear()
+                    bad_slot_cutoff = 0
+                    break
+                },
+                .Overrun { lost } => {
+                    startup_fault = .Some("ring overrun ($lost frames lost)")
+                    queue.clear()
+                    bad_slot_cutoff = ring.latest_slot()
+                    break
+                },
+            }
+        }
+
+        if startup_fault is .Some(why) {
+            lre_stdout_line("restart at slot $finished_slot: $why")
+            last_restart = .Some(LiveRestartInfo { slot: finished_slot, why })
+            last_snapshot = lre_build_state_snapshot(
+                finished_slot, current_bank_hash, in_a_row, since, start_slot, starts,
+                lre_compute_behind(queue, finished_slot, ring.latest_slot()),
+                total_ms, most_ms, bank.store.len(), lre_read_memory_bytes(bank.store), layers_checked,
+                stake_accounts_ready, stake_accounts_loaded, door_questions, last_difference, last_restart,
+            )
+            http_srv.publish_state(format_live_state_json(last_snapshot))
+            restarts_done += 1
+            continue
+        }
+
+        // Apply pre-loaded door cache (ONLY for keys not in `from.tar.zst`) BEFORE asking the door
+        // for any remaining manifest/feature/ALT keys.
+        let startup_future_err: Option<str> = .None
+        if preload_cache is .Some(ref_cache) {
+            match lst_apply_preload_cache(
+                mut bank.store,
+                ref_cache,
+                finished_slot,
+                std.sys.Clock.now(),
+                mut last_door_exact_slot,
+                mut last_used_ns,
+                mut last_changed_slot,
+                mut pending_http,
+                mut protected_set,
+                mut layer_start,
+                cfg.omit_door_key,
+            ) {
+                .Ok(_) => {},
+                .Err((fk, fslot)) => {
+                    if fslot == 0 {
+                        startup_future_err = .Some("door account ${fk.text()} not known/exact (known=false, exact=false)")
+                    } else {
+                        startup_future_err = .Some(lst_format_future_wait_line(finished_slot, fk, fslot))
+                    }
+                },
+            }
+        }
+
+        // Only force-load blocks up to `preloaded_tip` at start_slot (blocks arriving during the ~30s
+        // snapshot load stay in `queue` and load block-by-block in Phase D as `finished_slot` advances).
+        let startup_blocks: Vec<CaseBlock> = []
+        if startup_future_err is .None {
+            for qb in queue {
+                if qb.slot <= preloaded_tip {
+                    let parts_c: Vec<Vec<u8>> = Vec.with_capacity(qb.parts.len())
+                    for p in qb.parts { parts_c.push(p.clone()) }
+                    startup_blocks.push(CaseBlock {
+                        slot: qb.slot,
+                        parent: qb.parent,
+                        made_ms: qb.made_ms,
+                        signatures: qb.signatures,
+                        leader: qb.leader,
+                        block_id: qb.block_id,
+                        bank_hash: qb.bank_hash,
+                        last_blockhash: qb.last_blockhash,
+                        parts: move parts_c,
+                    })
+                }
+            }
+        }
+
+        let startup_touched: Vec<Key> = []
+        let startup_load_res: Result<(), str> = match move startup_future_err {
+            .Some(fmsg) => .Err(fmsg),
+            .None => lre_ensure_blocks_keys_loaded(
+                cfg.door_url,
+                cfg.door_timeout_ms,
+                startup_blocks,
+                true,
+                feature_keys,
+                mut bank.store,
+                rstate,
+                finished_slot,
+                std.sys.Clock.now(),
+                mut last_door_exact_slot,
+                mut door_questions,
+                mut last_used_ns,
+                mut last_changed_slot,
+                mut pending_http,
+                mut protected_set,
+                mut layer_start,
+                sip,
+                mut startup_touched,
+                cfg.omit_door_key,
+            ),
+        }
+        if startup_load_res is .Err(why) {
+            // If a few answers still came from the future at start, wait for
+            // the next layer in DIR while the queue keeps filling (keeping threads & ring alive!).
+            if lst_is_future_door_error(why) && cfg.future_layer_wait_ms > 0 {
+                let wait_pol = DoorRetryPolicy {
+                    retry_interval_ms: cfg.door_retry_policy.retry_interval_ms,
+                    max_queue_fill_pct: cfg.door_retry_policy.max_queue_fill_pct,
+                    queue_capacity: cfg.door_retry_policy.queue_capacity,
+                    max_wait_ms: cfg.future_layer_wait_ms,
+                }
+                match lst_wait_for_newer_layer_with_sig(cfg.dir, start_slot, ring, mut queue, mut bad_slot_cutoff, stop_flag, wait_pol, sig) {
+                    .Found { layer: newer, waited_ms } => {
+                        lre_stdout_line("start at slot $start_slot: $why -> switching to newer layer ${newer.slot} after ${waited_ms} ms")
+                        starts = starts.saturating_sub(1)
+                        pending_next_layer = .Some(move newer)
+                        continue
+                    },
+                    _ => {},
+                }
+            }
+            lre_stdout_line("restart at slot $finished_slot: $why")
+            last_restart = .Some(LiveRestartInfo { slot: finished_slot, why })
+            last_snapshot = lre_build_state_snapshot(
+                finished_slot, current_bank_hash, in_a_row, since, start_slot, starts,
+                lre_compute_behind(queue, finished_slot, ring.latest_slot()),
+                total_ms, most_ms, bank.store.len(), lre_read_memory_bytes(bank.store), layers_checked,
+                stake_accounts_ready, stake_accounts_loaded, door_questions, last_difference, last_restart,
+            )
+            http_srv.publish_state(format_live_state_json(last_snapshot))
+            restarts_done += 1
+            continue
+        }
+        // Verify that the core runtime accounts read by `fr_init_replay_state` are known.
+        let init_missing: Option<Key> = if !bank.store.knows(GENESIS_CERTIFICATE_ACCOUNT) {
+            .Some(GENESIS_CERTIFICATE_ACCOUNT)
+        } else if !bank.store.knows(REWARDS) {
+            .Some(REWARDS)
+        } else {
+            .None
+        }
+        if init_missing is .Some(mk) {
+            let why = "unknown account ${mk.text()} at slot $start_slot in step full_replay.init_replay_state"
+            lre_stdout_line("restart at slot $start_slot: $why")
+            last_restart = .Some(LiveRestartInfo { slot: start_slot, why })
+            last_snapshot = lre_build_state_snapshot(
+                finished_slot, current_bank_hash, in_a_row, since, start_slot, starts,
+                lre_compute_behind(queue, finished_slot, ring.latest_slot()),
+                total_ms, most_ms, bank.store.len(), lre_read_memory_bytes(bank.store), layers_checked,
+                stake_accounts_ready, stake_accounts_loaded, door_questions, last_difference, last_restart,
+            )
+            http_srv.publish_state(format_live_state_json(last_snapshot))
+            restarts_done += 1
+            continue
+        }
+        // Re-read sysvars & re-initialize `rstate` now that missing sysvars, `GENESIS_CERTIFICATE_ACCOUNT`,
+        // `SysvarEpochRewards`, and Feature Gate accounts have arrived from the door!
+        bank.store.read_sysvars()
+        rstate = fr_init_replay_state(from_archive, bank)
+        prefetched_up_to = preloaded_tip
+
+        // Initialize store-held byte tracker, 60s pressure-eviction cooldown gate,
+        // and cached StakeHistory for consensus-safe non-rewardable stake eviction.
+        let mem_tracker = LreStoreMemoryTracker.from_store(bank.store)
+        let pressure_gate = LrePressureEvictGate.new(cfg.pressure_evict_cooldown_ns)
+        let cached_sh_epoch: u64 = std.u64.MAX
+        let cached_stake_history = StakeHistoryData { entries: [] }
+        let last_mem_resync_block: u64 = 0
+
+        // -------------------------------------------------------------------
+        // Phase D: Block-by-block replay loop (catches up queue, then follows live)
+        // -------------------------------------------------------------------
+        let session_restart_reason: Option<str> = .None
+        let reached_max_blocks = false
+
+        while !lre_should_stop(stop_flag, sig) {
+            // 1. Drain all ready ring events non-blockingly.
+            while ring.try_recv() is .Some(ev) {
+                match move ev {
+                    .Block { block, received_ns: _ } => {
+                        if block.slot > finished_slot {
+                            lre_queue_insert(mut queue, move block)
+                        }
+                    },
+                    .Incomplete { slot, why } => {
+                        if slot > bad_slot_cutoff { bad_slot_cutoff = slot }
+                        session_restart_reason = .Some("incomplete block at slot $slot: $why")
+                        break
+                    },
+                    .WriterRestarted { old_epoch, new_epoch } => {
+                        queue.clear()
+                        bad_slot_cutoff = 0
+                        session_restart_reason = .Some("node restarted (writer_epoch $old_epoch -> $new_epoch)")
+                        break
+                    },
+                    .Overrun { lost } => {
+                        queue.clear()
+                        bad_slot_cutoff = ring.latest_slot()
+                        session_restart_reason = .Some("ring overrun ($lost frames lost)")
+                        break
+                    },
+                }
+            }
+            if session_restart_reason is .Some(_) { break }
+
+            // 2. Drain any completed lookahead prefetch replies from `LrePrefetcher`.
+            while prefetcher.try_recv() is .Some(rep) {
+                if rep.gen != session_gen { continue }
+                door_questions += rep.batches
+                match move rep.result {
+                    .Ok(batch) => {
+                        last_door_exact_slot = std.num.max(last_door_exact_slot, batch.exact_slot)
+                        for rec in batch.records {
+                            let _ = in_flight_prefetch.remove(rec.key)
+                        }
+                        let _ = lre_insert_prefetch_records(
+                            mut bank.store,
+                            batch.records,
+                            finished_slot,
+                            std.sys.Clock.now(),
+                            mut last_used_ns,
+                            mut last_changed_slot,
+                            mut pending_http,
+                            mut protected_set,
+                            mut layer_start,
+                            cfg.omit_door_key,
+                        )
+                    },
+                    .Err(err) => {
+                        match err {
+                            // A transient door outage/timeout during speculative
+                            // prefetch never kills the run; step 8 handles resilient door retries.
+                            .Timeout { .. } | .Http { .. } => {
+                                in_flight_prefetch.clear()
+                            },
+                            _ => {
+                                session_restart_reason = .Some("prefetch ${lre_door_error_text(err)}")
+                                break
+                            },
+                        }
+                    },
+                }
+            }
+            if session_restart_reason is .Some(_) { break }
+
+            // 3. Submit early lookahead prefetch for newly arrived queued blocks,
+            //    bounded to `finished_slot + LRE_PREFETCH_BATCH_BLOCKS` so we never prefetch
+            //    far-future accounts while catching up across a layer rotation.
+            let pf_horizon = finished_slot.saturating_add(LRE_PREFETCH_BATCH_BLOCKS)
+            if !queue.is_empty() && prefetched_up_to < pf_horizon {
+                let pf_seen: std.SecureMap<Key, bool> = std.SecureMap.with_key(sip)
+                let pf_keys: Vec<Key> = []
+                let pf_touched: Vec<Key> = []
+                let scanned: u64 = 0
+                let new_pf_tip = prefetched_up_to
+                for qblk in queue {
+                    if qblk.slot <= prefetched_up_to { continue }
+                    if qblk.slot > pf_horizon { break }
+                    if scanned >= LRE_PREFETCH_BATCH_BLOCKS { break }
+                    let _ = lre_extract_block_keys(bank.store, qblk, rstate, mut pf_seen, mut pf_keys, mut pf_touched)
+                    new_pf_tip = qblk.slot
+                    scanned += 1
+                }
+                let filtered: Vec<Key> = []
+                for k in pf_keys {
+                    if cfg.omit_door_key == .Some(k) { continue }
+                    if !in_flight_prefetch.contains(k) {
+                        filtered.push(k)
+                    }
+                }
+                if filtered.is_empty() {
+                    prefetched_up_to = new_pf_tip
+                } else if prefetcher.submit(session_gen, filtered.clone()) {
+                    for k in filtered { in_flight_prefetch.insert(k, true) }
+                    prefetched_up_to = new_pf_tip
+                }
+            }
+
+            // 4. Start background Stake sweep once caught up (`behindBlocks <= 5`).
+            let behind_now = lre_compute_behind(queue, finished_slot, ring.latest_slot())
+            if cfg.enable_stake_sweep && !stake_accounts_ready && stake_sweepers.is_empty() && behind_now <= 5 {
+                if LreStakeSweeper.start(cfg.door_url, cfg.door_timeout_ms) is .Ok(sw) {
+                    std.Vec.push_linear(mut stake_sweepers, move sw)
+                }
+            }
+            if !stake_sweepers.is_empty() {
+                while true {
+                    match stake_sweepers[0].rx.try_recv() {
+                        .Ok(.Page { keys }) => {
+                            for sk in keys {
+                                protected_set.insert(sk, true)
+                                if !bank.store.knows(sk) {
+                                    pending_stake_keys.push(sk)
+                                } else {
+                                    stake_accounts_loaded += 1
+                                }
+                            }
+                        },
+                        .Ok(.Done) => {
+                            stake_sweep_pages_done = true
+                        },
+                        .Ok(.Error { why }) => {
+                            lre_stdout_line("stake sweep warning at slot $finished_slot: $why")
+                            break
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            }
+            if !pending_stake_keys.is_empty() {
+                let chunk_cap = if queue.is_empty() { LRE_STAKE_FETCH_IDLE_CHUNK } else { LRE_STAKE_FETCH_BUSY_CHUNK }
+                let take = std.num.min(chunk_cap, pending_stake_keys.len())
+                let batch_keys: Vec<Key> = Vec.with_capacity(take)
+                let rest_keys: Vec<Key> = Vec.with_capacity(pending_stake_keys.len() - take)
+                let si: u64 = 0
+                for sk in move pending_stake_keys {
+                    if si < take { batch_keys.push(sk) } else { rest_keys.push(sk) }
+                    si += 1
+                }
+                pending_stake_keys = move rest_keys
+                match lre_fetch_keys_resilient_sync(
+                    cfg.door_url,
+                    cfg.door_timeout_ms,
+                    batch_keys,
+                    ring,
+                    mut queue,
+                    mut bad_slot_cutoff,
+                    stop_flag,
+                    cfg.door_retry_policy,
+                    mut bank.store,
+                    finished_slot,
+                    std.sys.Clock.now(),
+                    mut last_door_exact_slot,
+                    mut door_questions,
+                    mut last_used_ns,
+                    mut last_changed_slot,
+                    mut pending_http,
+                    true,
+                    mut protected_set,
+                    mut layer_start,
+                    cfg.omit_door_key,
+                    sig,
+                ) {
+                    .Ok(n) => { stake_accounts_loaded += n },
+                    .Err(why) => {
+                        session_restart_reason = .Some("stake sweep $why")
+                        break
+                    },
+                }
+            }
+            if stake_sweep_pages_done && pending_stake_keys.is_empty() && !stake_accounts_ready {
+                let named = lre_epoch_change_unknown_keys(mut pool, mut bank.store)
+                let added: u64 = 0
+                for nk in named {
+                    if cfg.omit_door_key == .Some(nk) { continue }
+                    protected_set.insert(nk, true)
+                    pending_stake_keys.push(nk)
+                    added += 1
+                }
+                if added == 0 { stake_accounts_ready = true }
+            }
+
+            // 5. Wait briefly for the next ring event when queue is empty.
+            if queue.is_empty() {
+                let wait_ms: u64 = if !pending_stake_keys.is_empty() { 1u64 } else { 10u64 }
+                if ring.recv_timeout(wait_ms) is .Some(ev) {
+                    match move ev {
+                        .Block { block, received_ns: _ } => {
+                            if block.slot > finished_slot {
+                                lre_queue_insert(mut queue, move block)
+                            }
+                        },
+                        .Incomplete { slot, why } => {
+                            if slot > bad_slot_cutoff { bad_slot_cutoff = slot }
+                            session_restart_reason = .Some("incomplete block at slot $slot: $why")
+                            break
+                        },
+                        .WriterRestarted { old_epoch, new_epoch } => {
+                            queue.clear()
+                            bad_slot_cutoff = 0
+                            session_restart_reason = .Some("node restarted (writer_epoch $old_epoch -> $new_epoch)")
+                            break
+                        },
+                        .Overrun { lost } => {
+                            queue.clear()
+                            bad_slot_cutoff = ring.latest_slot()
+                            session_restart_reason = .Some("ring overrun ($lost frames lost)")
+                            break
+                        },
+                    }
+                }
+                continue
+            }
+
+            // 6. Pop next block and verify parent continuity (`parent == finished_slot`).
+            let .Some(blk) = lre_queue_pop_front(mut queue) else { continue }
+            if blk.parent != finished_slot {
+                session_restart_reason = .Some("missing block: got slot ${blk.slot} parent ${blk.parent}, expected parent $finished_slot")
+                break
+            }
+
+            // 7. Epoch-boundary guard: never guess across an epoch change before all stakes load.
+            let schedule = bank.store.epoch_schedule()
+            let epoch = schedule.get_epoch(blk.slot)
+            let parent_epoch = schedule.get_epoch(blk.parent)
+            if epoch > parent_epoch && !stake_accounts_ready {
+                if stake_sweep_pages_done && !pending_stake_keys.is_empty() {
+                    let tail_keys = std.mem.take(mut pending_stake_keys)
+                    match lre_fetch_keys_resilient_sync(
+                        cfg.door_url,
+                        cfg.door_timeout_ms,
+                        tail_keys,
+                        ring,
+                        mut queue,
+                        mut bad_slot_cutoff,
+                        stop_flag,
+                        cfg.door_retry_policy,
+                        mut bank.store,
+                        finished_slot,
+                        std.sys.Clock.now(),
+                        mut last_door_exact_slot,
+                        mut door_questions,
+                        mut last_used_ns,
+                        mut last_changed_slot,
+                        mut pending_http,
+                        true,
+                        mut protected_set,
+                        mut layer_start,
+                        cfg.omit_door_key,
+                        sig,
+                    ) {
+                        .Ok(n) => {
+                            stake_accounts_loaded += n
+                            stake_accounts_ready = true
+                        },
+                        .Err(why) => {
+                            session_restart_reason = .Some("epoch stake load $why")
+                            break
+                        },
+                    }
+                }
+                if check_epoch_boundary_stakes_ready(parent_epoch, epoch, stake_accounts_ready, stake_accounts_loaded) is .Err(why) {
+                    session_restart_reason = .Some(why)
+                    break
+                }
+            }
+            if epoch > parent_epoch {
+                // A vote account can name another collector by now, and what nobody uses for ten minutes is forgotten.
+                let rounds: u64 = 0
+                while rounds < 4 {
+                    let raw_named = lre_epoch_change_unknown_keys(mut pool, mut bank.store)
+                    let named: Vec<Key> = []
+                    for nk in raw_named {
+                        if cfg.omit_door_key == .Some(nk) { continue }
+                        named.push(nk)
+                    }
+                    if named.is_empty() { break }
+                    lre_stdout_line("epoch change $parent_epoch -> $epoch: ${named.len()} accounts more to ask for")
+                    match lre_fetch_keys_resilient_sync(
+                        cfg.door_url,
+                        cfg.door_timeout_ms,
+                        named,
+                        ring,
+                        mut queue,
+                        mut bad_slot_cutoff,
+                        stop_flag,
+                        cfg.door_retry_policy,
+                        mut bank.store,
+                        finished_slot,
+                        std.sys.Clock.now(),
+                        mut last_door_exact_slot,
+                        mut door_questions,
+                        mut last_used_ns,
+                        mut last_changed_slot,
+                        mut pending_http,
+                        true,
+                        mut protected_set,
+                        mut layer_start,
+                        cfg.omit_door_key,
+                        sig,
+                    ) {
+                        .Ok(_) => {},
+                        .Err(why) => {
+                            session_restart_reason = .Some("epoch change $why")
+                            break
+                        },
+                    }
+                    rounds += 1
+                }
+                if session_restart_reason is .Some(_) { break }
+            }
+
+            // 8. Re-resolve block keys right before execution (catches ALT extensions & Loader v3 homes
+            //    updated by earlier blocks) and fetch any remaining unknown keys from the door,
+            //    retrying transiently across 20–60s door pauses while draining the ring.
+            let block_now_ns = std.sys.Clock.now()
+            let block_touched: Vec<Key> = []
+            if lre_ensure_one_block_keys_resilient(
+                cfg.door_url,
+                cfg.door_timeout_ms,
+                blk,
+                ring,
+                mut queue,
+                mut bad_slot_cutoff,
+                stop_flag,
+                cfg.door_retry_policy,
+                mut bank.store,
+                rstate,
+                finished_slot,
+                block_now_ns,
+                mut last_door_exact_slot,
+                mut door_questions,
+                mut last_used_ns,
+                mut last_changed_slot,
+                mut pending_http,
+                mut protected_set,
+                mut layer_start,
+                sip,
+                mut block_touched,
+                cfg.omit_door_key,
+                sig,
+            ) is .Err(why) {
+                session_restart_reason = .Some(why)
+                break
+            }
+            for tk in block_touched {
+                last_used_ns.insert(tk, block_now_ns)
+            }
+
+            // 9. Replay the block with strict 3-state known-key enforcement and exact changed-key tracking!
+            let want_results = http_srv.results_active(block_now_ns)
+            let step = match fr_replay_one_block(
+                mut bank,
+                mut rstate,
+                mut pool,
+                blk,
+                hard_forks,
+                true,
+                sip,
+                true,
+                true,
+                true,
+                want_results,
+            ) {
+                .Ok(s) => move s,
+                .Err(.UnknownAccount { address, slot: u_slot, step: u_step }) => {
+                    session_restart_reason = .Some("unknown account $address at slot $u_slot in step $u_step")
+                    break
+                },
+                .Err(err) => {
+                    session_restart_reason = .Some("replay error at slot ${blk.slot}: $err")
+                    break
+                },
+            }
+
+            // 10. Handle bank-hash divergence!
+            if !step.matched {
+                let diff_slot = blk.slot
+                lre_stdout_line(fr_format_differs_line(diff_slot, step.ours, step.chain, "waiting for next layer"))
+                last_difference = .Some(LiveDiffInfo {
+                    slot: diff_slot,
+                    ours: step.ours,
+                    chain: step.chain,
+                    accounts: [],
+                })
+                last_restart = .Some(LiveRestartInfo { slot: diff_slot, why: "bank hash differs" })
+                last_snapshot = lre_build_state_snapshot(
+                    finished_slot, current_bank_hash, in_a_row, since, start_slot, starts,
+                    lre_compute_behind(queue, finished_slot, ring.latest_slot()),
+                    total_ms, most_ms, bank.store.len(), lre_read_memory_bytes(bank.store), layers_checked,
+                    stake_accounts_ready, stake_accounts_loaded, door_questions, last_difference, last_restart,
+                )
+                http_srv.publish_state(format_live_state_json(last_snapshot))
+
+                let wait_start_ns = std.sys.Clock.now()
+                let target_layer: Option<LreLayerFile> = .None
+                while !lre_should_stop(stop_flag, sig) {
+                    while ring.try_recv() is .Some(ev) {
+                        if ev is .Block { block, received_ns: _ } {
+                            if block.slot > diff_slot { lre_queue_insert(mut queue, move block) }
+                        }
+                    }
+                    let layers = scan_incremental_layers(cfg.dir)
+                    for cand in layers {
+                        if cand.slot >= diff_slot {
+                            target_layer = .Some(LreLayerFile {
+                                base_slot: cand.base_slot,
+                                slot: cand.slot,
+                                path: cand.path.clone(),
+                                is_zst: cand.is_zst,
+                            })
+                            break
+                        }
+                    }
+                    if target_layer is .Some(_) { break }
+                    if std.sys.Clock.now().saturating_sub(wait_start_ns) >= LRE_DIFF_WAIT_MAX_NS { break }
+                    if ring.recv_timeout(25u64) is .Some(ev) {
+                        if ev is .Block { block, received_ns: _ } {
+                            if block.slot > diff_slot { lre_queue_insert(mut queue, move block) }
+                        }
+                    }
+                }
+
+                if target_layer is .Some(tlayer) {
+                    let tail_wait_ns = std.sys.Clock.now()
+                    while !lre_should_stop(stop_flag, sig) {
+                        while ring.try_recv() is .Some(ev) {
+                            if ev is .Block { block, received_ns: _ } {
+                                if block.slot > diff_slot { lre_queue_insert(mut queue, move block) }
+                            }
+                        }
+                        let have_t = !queue.is_empty() && queue[queue.len() - 1].slot >= tlayer.slot
+                        if have_t || diff_slot == tlayer.slot { break }
+                        if std.sys.Clock.now().saturating_sub(tail_wait_ns) >= 5_000_000_000 { break }
+                        let _ = ring.recv_timeout(25u64)
+                    }
+
+                    let diag_slot = diff_slot
+                    while !queue.is_empty() {
+                        if queue[0].slot > tlayer.slot { break }
+                        let .Some(tblk) = lre_queue_pop_front(mut queue) else { break }
+                        if tblk.parent != diag_slot { break }
+                        let diag_touched: Vec<Key> = []
+                        if lre_ensure_one_block_keys_loaded(
+                            cfg.door_url,
+                            cfg.door_timeout_ms,
+                            tblk,
+                            mut bank.store,
+                            rstate,
+                            diag_slot,
+                            std.sys.Clock.now(),
+                            mut last_door_exact_slot,
+                            mut door_questions,
+                            mut last_used_ns,
+                            mut last_changed_slot,
+                            mut pending_http,
+                            mut protected_set,
+                            mut layer_start,
+                            sip,
+                            mut diag_touched,
+                        ) is .Err(dwhy) {
+                            lre_stdout_line("$diff_slot DIFFERS tail fetch error at slot ${tblk.slot}: $dwhy")
+                            break
+                        }
+                        let _ = fr_replay_one_block(
+                            mut bank,
+                            mut rstate,
+                            mut pool,
+                            tblk,
+                            hard_forks,
+                            false,
+                            sip,
+                            true,
+                            false,
+                            false,
+                        )
+                        diag_slot = tblk.slot
+                    }
+
+                    if load_layer_archive(tlayer) is .Ok(ta) {
+                        match write_differs_report(cfg.dir, diff_slot, tlayer.slot, step.ours, step.chain, bank.store, ta.accounts) {
+                            .Ok(diff_keys) => {
+                                let first_name = if diff_keys.is_empty() { "none" } else { diff_keys[0] }
+                                lre_stdout_line("$diff_slot DIFFERS wrote ${lre_trim_slash(cfg.dir)}/differs-$diff_slot.txt (${diff_keys.len()} accounts; first: $first_name)")
+                                last_difference = .Some(LiveDiffInfo {
+                                    slot: diff_slot,
+                                    ours: step.ours,
+                                    chain: step.chain,
+                                    accounts: move diff_keys,
+                                })
+                            },
+                            .Err(why) => {
+                                lre_stdout_line("$diff_slot DIFFERS failed writing report: $why")
+                            },
+                        }
+                    }
+                }
+                session_restart_reason = .Some("bank hash differs at slot $diff_slot")
+                break
+            }
+
+            // 11. Block matched! Advance finished state, update mirror & logs!
+            finished_slot = blk.slot
+            current_bank_hash = step.ours
+            in_a_row += 1
+            if since == 0 { since = blk.slot }
+            total_ms += step.elapsed_ms
+            if step.elapsed_ms > most_ms { most_ms = step.elapsed_ms }
+
+            passed_history.push(LrePassedBlock {
+                slot: blk.slot,
+                bank_hash: step.ours,
+                lthash: LtHash { limbs: bank.store.lthash.limbs },
+                capitalization: rstate.capitalization,
+                block_height: rstate.block_height,
+            })
+            if passed_history.len() > LRE_PASSED_HISTORY_MAX {
+                let kept: Vec<LrePassedBlock> = Vec.with_capacity(LRE_PASSED_HISTORY_MAX / 2)
+                let start_keep = passed_history.len() - (LRE_PASSED_HISTORY_MAX / 2)
+                let hi: u64 = 0
+                for pb in move std.mem.take(mut passed_history) {
+                    if hi >= start_keep { kept.push(move pb) }
+                    hi += 1
+                }
+                passed_history = move kept
+            }
+
+            for ck in step.changed_keys {
+                last_changed_slot.insert(ck, blk.slot)
+                last_used_ns.insert(ck, block_now_ns)
+                let place = bank.store.place(ck)
+                if place != NO_PLACE && bank.store.kept[place].account.lamports > 0 {
+                    pending_http.push((ck, .Some(blk.slot), .Some(lre_clone_account(bank.store.kept[place].account))))
+                } else {
+                    pending_http.push((ck, .Some(blk.slot), .None))
+                }
+            }
+
+            // Encode the `BACC` v1 finished-block payload before eviction mutates store.
+            let bacc_time_ms = if step.made_ms > 0 { step.made_ms } else { step.next_time_ns / 1_000_000 }
+            let bacc_payload = encode_bacc_from_store(
+                blk.slot,
+                blk.parent,
+                rstate.block_height,
+                bacc_time_ms,
+                step.last_blockhash,
+                step.ours,
+                rstate.capitalization,
+                step.rewards,
+                step.changed_keys,
+                bank.store,
+            )
+
+            // Record epoch voting/staking rewards for `POST /replay/rewards/<epoch>` and persist on completion.
+            if step.epoch_boundary_started is .Some(rew_ep) {
+                rewards_store.begin_epoch(rew_ep, blk.slot, true)
+                http_srv.publish_rewards_begin(rew_ep, blk.slot, true)
+            }
+            let rew_rows: Vec<EpochRewardRow> = []
+            for rw in step.rewards {
+                if (rw.kind == BACC_REWARD_VOTING || rw.kind == BACC_REWARD_STAKING) && rw.lamports > 0 {
+                    rew_rows.push(EpochRewardRow {
+                        address: rw.address,
+                        amount: rw.lamports.to_u64(),
+                        post_balance: rw.post_balance,
+                        effective_slot: blk.slot,
+                        commission: lrw_commission_bps_to_pct(rw.commission_bps),
+                    })
+                }
+            }
+            if !rew_rows.is_empty() {
+                let rew_ep = step.epoch_boundary_started ?? epoch.saturating_sub(1)
+                if rewards_store.find_epoch(rew_ep) is .None {
+                    rewards_store.begin_epoch(rew_ep, blk.slot, false)
+                    http_srv.publish_rewards_begin(rew_ep, blk.slot, false)
+                }
+                rewards_store.record_batch(rew_ep, rew_rows)
+                http_srv.publish_rewards_batch(rew_ep, move rew_rows)
+            }
+            if step.epoch_rewards_finished is .Some(done_ep) {
+                if rewards_store.mark_complete_in_memory(done_ep) {
+                    http_srv.publish_rewards_complete(done_ep)
+                }
+                match rewards_store.finish_epoch(done_ep, cfg.dir) {
+                    .Ok(.Some(saved_path)) => {
+                        lre_stdout_line("epoch $done_ep rewards complete and saved to $saved_path")
+                    },
+                    .Ok(.None) => {},
+                    .Err(why) => {
+                        lre_stdout_line("epoch $done_ep rewards save warning: $why")
+                    },
+                }
+            }
+
+            // Bounded store-held memory & idle eviction (pressure scan at most once per minute;
+            // counts what the store holds rather than process RSS, and evicts non-rewardable stakes).
+            let post_now_ns = std.sys.Clock.now()
+            mem_tracker.live_accounts = bank.store.len()
+            let held_est = mem_tracker.held_bytes()
+            let periodic_evict_tick = in_a_row % LRE_EVICT_EVERY_BLOCKS == 0
+                || post_now_ns.saturating_sub(last_evict_ns) >= LRE_EVICT_EVERY_NS
+            let pressure_evict_due = pressure_gate.should_run(post_now_ns, held_est, cfg.max_memory_bytes)
+            if periodic_evict_tick || pressure_evict_due {
+                if in_a_row >= last_mem_resync_block + 50 || pressure_evict_due {
+                    mem_tracker.resync(bank.store)
+                    last_mem_resync_block = in_a_row
+                } else {
+                    mem_tracker.sync_programs(bank.store)
+                }
+                let evict_epoch = lre_stake_evict_epoch(epoch, rstate.rewards_state.active)
+                if cached_sh_epoch != evict_epoch {
+                    cached_stake_history = match bank.store.account(STAKE_HISTORY) {
+                        .Some(sh_acc) => decode_stake_history(sh_acc.data),
+                        .None => StakeHistoryData { entries: [] },
+                    }
+                    cached_sh_epoch = evict_epoch
+                }
+                let new_rate_ep = feature_new_warmup_cooldown_rate_epoch(rstate.active_features, schedule)
+                let evicted = lre_evict_accounts_bounded_tracked(
+                    mut bank.store,
+                    post_now_ns,
+                    cfg.evict_idle_secs,
+                    cfg.max_memory_bytes,
+                    mut mem_tracker,
+                    last_door_exact_slot,
+                    evict_epoch,
+                    cached_stake_history,
+                    new_rate_ep,
+                    mut pressure_gate,
+                    mut protected_set,
+                    mut last_used_ns,
+                    mut last_changed_slot,
+                    mut evict_cursor,
+                    LRE_EVICT_SCAN_BUDGET,
+                    LRE_EVICT_MAX_PER_TICK,
+                )
+                for ek in evicted {
+                    pending_evicted_http.push(ek)
+                }
+                last_evict_ns = post_now_ns
+            }
+
+            // Periodic second proof (`layersChecked`).
+            let layer_diff_hit = false
+            let check_layers_now = in_a_row % LRE_LAYER_CHECK_EVERY_BLOCKS == 0
+                || post_now_ns.saturating_sub(last_layer_check_ns) >= LRE_LAYER_CHECK_EVERY_NS
+                || (cfg.max_blocks > 0 && in_a_row >= cfg.max_blocks)
+            if check_layers_now {
+                let layers = scan_incremental_layers(cfg.dir)
+                for lyr in layers {
+                    if lyr.slot <= last_checked_layer_slot || lyr.slot > finished_slot { continue }
+                    match verify_passed_layer_against_history(lyr, passed_history) {
+                        .Ok(.None) => {
+                            let matched_in_hist = false
+                            for hb in passed_history {
+                                if hb.slot == lyr.slot { matched_in_hist = true; break }
+                            }
+                            if matched_in_hist {
+                                layers_checked += 1
+                                lre_stdout_line("layer ${lyr.slot} verified (layersChecked=$layers_checked)")
+                            }
+                            last_checked_layer_slot = lyr.slot
+                        },
+                        .Ok(.Some((bad_slot, ours_bh, chain_bh, arc))) => {
+                            let diff_keys = match write_differs_report(cfg.dir, bad_slot, lyr.slot, ours_bh, chain_bh, bank.store, arc.accounts) {
+                                .Ok(ks) => move ks,
+                                .Err(_) => [],
+                            }
+                            lre_stdout_line("$bad_slot DIFFERS layer second proof failed (ours ${fr_short_hash(ours_bh)} chain ${fr_short_hash(chain_bh)})")
+                            last_difference = .Some(LiveDiffInfo {
+                                slot: bad_slot,
+                                ours: ours_bh,
+                                chain: chain_bh,
+                                accounts: move diff_keys,
+                            })
+                            session_restart_reason = .Some("validator layer $bad_slot bank hash/lthash differs")
+                            layer_diff_hit = true
+                            break
+                        },
+                        .Err(_) => {},
+                    }
+                }
+                last_layer_check_ns = post_now_ns
+            }
+
+            let behind_after = lre_compute_behind(queue, finished_slot, ring.latest_slot())
+            let mem_after = lre_read_memory_bytes(bank.store)
+            last_snapshot = lre_build_state_snapshot(
+                finished_slot, current_bank_hash, in_a_row, since, start_slot, starts, behind_after,
+                total_ms, most_ms, bank.store.len(), mem_after, layers_checked,
+                stake_accounts_ready, stake_accounts_loaded, door_questions, last_difference, last_restart,
+            )
+            let commit_updates = std.mem.take(mut pending_http)
+            let commit_evicted = std.mem.take(mut pending_evicted_http)
+            http_srv.publish_commit_block(
+                finished_slot,
+                blk.parent,
+                move commit_updates,
+                move commit_evicted,
+                move bacc_payload,
+                move step.bres_payload,
+                format_live_state_json(last_snapshot),
+            )
+
+            lre_stdout_line(fr_format_ok_line(blk.slot, step.tx_count, step.accounts_changed, step.ours, step.elapsed_ms))
+            if in_a_row % 100 == 0 {
+                lre_stdout_line(format_100_block_summary(last_snapshot))
+            }
+
+            if layer_diff_hit { break }
+            if cfg.max_blocks > 0 && in_a_row >= cfg.max_blocks {
+                reached_max_blocks = true
+                break
+            }
+        }
+
+        if reached_max_blocks || lre_should_stop(stop_flag, sig) {
+            break
+        }
+
+        if session_restart_reason is .Some(why) {
+            lre_stdout_line("restart at slot $finished_slot: $why")
+            last_restart = .Some(LiveRestartInfo { slot: finished_slot, why })
+            last_snapshot = lre_build_state_snapshot(
+                finished_slot, current_bank_hash, in_a_row, since, start_slot, starts,
+                lre_compute_behind(queue, finished_slot, ring.latest_slot()),
+                total_ms, most_ms, bank.store.len(), lre_read_memory_bytes(bank.store), layers_checked,
+                stake_accounts_ready, stake_accounts_loaded, door_questions, last_difference, last_restart,
+            )
+            http_srv.publish_state(format_live_state_json(last_snapshot))
+            restarts_done += 1
+        }
+    }
+
+    .Ok(move last_snapshot)
+}
+
+/// Runs live full replay without external stop flag (convenience entrypoint for tests & callers).
+pub fn run_full_replay_live(cfg: LiveReplayConfig) -> Result<LiveStateSnapshot, str> needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, std.sys.Threads, std.sys.Signals
+} {
+    let stop_flag = std.sync.Shared.new_atomic(0u64)
+    run_full_replay_live_with_control(cfg, move stop_flag, .None)
+}
+
+/// CLI entrypoint for `svm full-replay-live DIR RING DOOR PORT`.
+/// Optional environment overrides:
+///   - `REPLAY_EVICT_SECS` (default 600)
+///   - `REPLAY_MAX_MEMORY_MB` (default 16384 = 16 GB)
+///   - `REPLAY_WORKERS` (default 16)
+///   - `REPLAY_MAX_BLOCKS` (default 0 = unlimited)
+///   - `REPLAY_STAKE_SWEEP` (`0` disables background stake sweep)
+pub fn run_full_replay_live_cli(args: [str]) -> Result<(), str> needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, std.sys.Env, std.sys.Threads, std.sys.Signals
+} {
+    if args.len() < 5 {
+        return .Err("usage: svm full-replay-live DIR RING DOOR PORT")
+    }
+    let dir = args[1]
+    let ring_path = args[2]
+    let door_url = args[3]
+    let .Some(port_u64) = lre_parse_ascii_u64(std.bytes.of_str(args[4])) else {
+        return .Err("invalid PORT: ${args[4]}")
+    }
+    if port_u64 > 65_535 {
+        return .Err("PORT out of range (0..=65535): $port_u64")
+    }
+
+    let evict_idle_secs = match std.sys.Env.var_non_empty("REPLAY_EVICT_SECS") {
+        .Some(v) => lre_parse_ascii_u64(std.bytes.of_str(v)) ?? LRE_DEFAULT_EVICT_IDLE_SECS,
+        .None => LRE_DEFAULT_EVICT_IDLE_SECS,
+    }
+    let max_memory_bytes = match std.sys.Env.var_non_empty("REPLAY_MAX_MEMORY_MB") {
+        .Some(v) => (lre_parse_ascii_u64(std.bytes.of_str(v)) ?? 16_384).saturating_mul(1024 * 1024),
+        .None => LRE_DEFAULT_MAX_MEMORY_BYTES,
+    }
+    let workers = match std.sys.Env.var_non_empty("REPLAY_WORKERS") {
+        .Some(v) => lre_parse_ascii_u64(std.bytes.of_str(v)) ?? LRE_DEFAULT_WORKERS,
+        .None => LRE_DEFAULT_WORKERS,
+    }
+    let max_blocks = match std.sys.Env.var_non_empty("REPLAY_MAX_BLOCKS") {
+        .Some(v) => lre_parse_ascii_u64(std.bytes.of_str(v)) ?? 0u64,
+        .None => 0u64,
+    }
+    let enable_stake_sweep = std.sys.Env.var_non_empty("REPLAY_STAKE_SWEEP") != .Some("0")
+    let bacc_max_bytes = match std.sys.Env.var_non_empty("REPLAY_BACC_MAX_MB") {
+        .Some(v) => (lre_parse_ascii_u64(std.bytes.of_str(v)) ?? 2_048).saturating_mul(1024 * 1024),
+        .None => BACC_MAX_BYTES,
+    }
+    let pressure_evict_cooldown_ns = match std.sys.Env.var_non_empty("REPLAY_PRESSURE_COOLDOWN_SECS") {
+        .Some(v) => (lre_parse_ascii_u64(std.bytes.of_str(v)) ?? 60u64).saturating_mul(1_000_000_000u64),
+        .None => LRE_PRESSURE_EVICT_COOLDOWN_NS,
+    }
+
+    let sig: Option<std.sys.SignalWatcher> = match (try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])) {
+        .Ok(w) => .Some(move w),
+        .Err(_) => .None,
+    }
+    let stop_flag = std.sync.Shared.new_atomic(0u64)
+    let cfg = LiveReplayConfig {
+        dir: dir.clone(),
+        ring_path: ring_path.clone(),
+        door_url: door_url.clone(),
+        port: port_u64.to_u16(),
+        evict_idle_secs,
+        max_memory_bytes,
+        door_timeout_ms: LRE_DEFAULT_DOOR_TIMEOUT_MS,
+        workers,
+        max_blocks,
+        enable_stake_sweep,
+        max_restarts: 0,
+        bacc_max_bytes,
+        pressure_evict_cooldown_ns,
+    }
+    let _ = run_full_replay_live_with_control(cfg, move stop_flag, move sig)?
+    .Ok(())
+}

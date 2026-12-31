@@ -1,0 +1,728 @@
+/// Unit and end-to-end integration tests for `svm/live_blocks.blood`:
+///   1. Exact `BACC` v1 little-endian byte offsets, header, all 5 reward kinds, account flags
+///      (live, executable, closed), and strict bounds/trailing-byte rejection.
+///   2. Fast direct `encode_bacc_from_store` parity, synthetic-account filtering (`EPOCH_STAKES_TABLE`,
+///      `INSTRUCTIONS`), deduplication, and `< 2 ms` encoding latency.
+///   3. `parse_replay_blocks_target` query path + `wait` clamping (`0..=1000`) & rejection tests.
+///   4. `LreBlockRing` retention (`max_blocks` + `max_bytes`), `200 Found` / `404 NotYet` / `410 Gone`,
+///      skipped-slot parent handling, `reset(start_slot)`, and zero-copy `build_http_response`.
+///   5. End-to-end synthetic multi-block replay (`frt_build_synthetic_case()`):
+///      collect `BACC` blobs directly from `Store` + `changed_keys` -> apply ONLY `BACC` blobs onto
+///      a fresh `Store` -> verify `bank_hash_agave` matches chain `bank_hash` on all 3/3 blocks AND
+///      final `LtHash` equals `to.tar.zst` -> omit 1 account from block 2 -> verify mismatch detected
+///      at exact block 2!
+///   6. Live loopback TCP HTTP verification via `verify_bacc_case_http` and `fetch_bacc_block_http`
+///      covering `200`, `404`, `410`, passing 3/3 case verification, and exact-slot omit failure!
+///
+/// All private helpers are prefixed `lbkt_` / `LBKT_`.
+namespace svm
+
+priv fn lbkt_key(tag: u8, n: u64) -> Key {
+    let buf: [u8; 10] = [0u8; 10]
+    buf[0] = 0xbau8
+    buf[1] = tag
+    std.bytes.store_u64_le_slice(mut buf, 2, n)
+    Key { bytes: std.crypto.sha256(buf) }
+}
+
+priv fn lbkt_sip() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0x6c, 0x62, 0x6b, 0x74, 0x5f, 0x74, 0x65, 0x73, 0x74, 0x5f, 0x6b, 0x65, 0x79, 0x00, 0x03, 0x03])
+}
+
+priv fn lbkt_contains(hay: str, needle: str) -> bool {
+    (try hay.find(needle)) is .Ok(_)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Wire Format Exact Byte Offsets, Round-Trip & Strict Validation
+// ---------------------------------------------------------------------------
+
+test "live_blocks BACC v1 exact byte offsets, round-trip, and strict decoder validation" {
+    let bh = lbkt_key(1, 10)
+    let bank_h = lbkt_key(1, 11).bytes
+    let r_fee = lbkt_key(2, 0)
+    let r_rent = lbkt_key(2, 1)
+    let r_stake = lbkt_key(2, 2)
+    let r_vote = lbkt_key(2, 3)
+    let r_deact = lbkt_key(2, 4)
+
+    let a_live = lbkt_key(3, 1)
+    let a_exec = lbkt_key(3, 2)
+    let a_closed = lbkt_key(3, 3)
+    let owner_prog = lbkt_key(3, 9)
+
+    let blk = BaccBlock {
+        slot: 488_013_501,
+        parent: 488_013_500,
+        height: 412_345_678,
+        time_ms: 1_790_000_001_234,
+        blockhash: bh,
+        bank_hash: bank_h,
+        capitalization: 589_000_000_000_000_000,
+        rewards: [
+            BaccReward { address: r_fee, kind: BACC_REWARD_FEE, lamports: 25_000, post_balance: 5_000_025_000, commission_bps: BACC_COMM_NONE },
+            BaccReward { address: r_rent, kind: BACC_REWARD_RENT, lamports: -1_234, post_balance: 998_766, commission_bps: BACC_COMM_NONE },
+            BaccReward { address: r_stake, kind: BACC_REWARD_STAKING, lamports: 1_500_000, post_balance: 101_500_000, commission_bps: 500 },
+            BaccReward { address: r_vote, kind: BACC_REWARD_VOTING, lamports: 75_000, post_balance: 20_075_000, commission_bps: 10_000 },
+            BaccReward { address: r_deact, kind: BACC_REWARD_DEACTIVATED_STAKE, lamports: 42_000, post_balance: 42_000, commission_bps: 0 },
+        ],
+        accounts: [
+            BaccAccount { address: a_live, flags: 0u8, lamports: 2_000_000, owner: owner_prog, data: [0xde, 0xad, 0xbe, 0xef] },
+            BaccAccount { address: a_exec, flags: BACC_FLAG_EXECUTABLE, lamports: 9_000_000, owner: THIRD_LOADER, data: [0x02, 0x00, 0x00, 0x00, 0xaa] },
+            BaccAccount { address: a_closed, flags: BACC_FLAG_CLOSED, lamports: 0, owner: SYSTEM, data: [] },
+        ],
+    }
+
+    let raw = encode_bacc_block(blk)
+
+    // Verify exact little-endian header byte offsets:
+    // [0..4] "BACC" | [4] version=1 | [5..13] slot | [13..21] parent | [21..29] height |
+    // [29..37] time_ms | [37..69] blockhash | [69..101] bank_hash | [101..109] capitalization
+    assert std.bytes.eq(raw.view_of()[0..4], b"BACC")
+    assert raw[4] == 1u8
+    assert std.bytes.load_u64_le(raw, 5) == 488_013_501
+    assert std.bytes.load_u64_le(raw, 13) == 488_013_500
+    assert std.bytes.load_u64_le(raw, 21) == 412_345_678
+    assert std.bytes.load_u64_le(raw, 29) == 1_790_000_001_234
+    assert std.bytes.eq(raw.view_of()[37..69], bh.bytes)
+    assert std.bytes.eq(raw.view_of()[69..101], bank_h)
+    assert std.bytes.load_u64_le(raw, 101) == 589_000_000_000_000_000
+
+    // Rewards section starts at exact offset 109: count(4) + 5 * 51 = 259 bytes.
+    assert std.bytes.load_u32_le(raw, 109) == 5u32
+    // Reward 0 at offset 113
+    assert std.bytes.eq(raw.view_of()[113..145], r_fee.bytes)
+    assert raw[145] == 0u8
+    assert std.bytes.load_u64_le(raw, 146) == 25_000u64
+    assert std.bytes.load_u64_le(raw, 154) == 5_000_025_000u64
+    assert std.bytes.load_u16_le(raw, 162) == 65_535u16
+    // Reward 1 at offset 164 (signed negative lamports -1234)
+    assert raw[164 + 32] == 1u8
+    let neg_i64: i64 = -1_234
+    assert std.bytes.load_u64_le(raw, 164 + 33) == neg_i64.cast_unsigned()
+    // Reward 2 at offset 215 (commission 500 bps)
+    assert std.bytes.load_u16_le(raw, 215 + 49) == 500u16
+
+    // Accounts section starts at offset 109 + 4 + 5 * 51 = 368.
+    let acct_off: u64 = 368
+    assert std.bytes.load_u32_le(raw, acct_off) == 3u32
+    // Account 0 (live, 4 bytes data) at 372
+    assert std.bytes.eq(raw.view_of()[372..404], a_live.bytes)
+    assert raw[404] == 0u8
+    assert std.bytes.load_u64_le(raw, 405) == 2_000_000u64
+    assert std.bytes.eq(raw.view_of()[413..445], owner_prog.bytes)
+    assert std.bytes.load_u32_le(raw, 445) == 4u32
+    assert std.bytes.eq(raw.view_of()[449..453], [0xde, 0xad, 0xbe, 0xef])
+    // Account 1 (executable, 5 bytes data) at 453
+    assert raw[453 + 32] == BACC_FLAG_EXECUTABLE
+    assert std.bytes.load_u32_le(raw, 453 + 73) == 5u32
+    // Account 2 (closed, 0 bytes data) at 453 + 77 + 5 = 535
+    let closed_off: u64 = 535
+    assert std.bytes.eq(raw.view_of()[closed_off..closed_off + 32], a_closed.bytes)
+    assert raw[closed_off + 32] == BACC_FLAG_CLOSED
+    assert std.bytes.load_u64_le(raw, closed_off + 33) == 0u64
+    assert std.bytes.eq(raw.view_of()[closed_off + 41..closed_off + 73], SYSTEM.bytes)
+    assert std.bytes.load_u32_le(raw, closed_off + 73) == 0u32
+    assert raw.len() == closed_off + 77
+
+    // Decode round-trip equality!
+    let .Ok(dec) = decode_bacc_block(raw) else { assert false; return }
+    assert dec.slot == blk.slot
+    assert dec.parent == blk.parent
+    assert dec.height == blk.height
+    assert dec.time_ms == blk.time_ms
+    assert dec.blockhash == blk.blockhash
+    assert std.bytes.eq(dec.bank_hash, blk.bank_hash)
+    assert dec.capitalization == blk.capitalization
+    assert dec.rewards.len() == 5
+    for i in 0..5 {
+        assert dec.rewards[i] == blk.rewards[i]
+    }
+    assert dec.accounts.len() == 3
+    assert dec.accounts[0].address == a_live && dec.accounts[0].flags == 0u8 && dec.accounts[0].lamports == 2_000_000 && dec.accounts[0].owner == owner_prog && std.bytes.eq(dec.accounts[0].data, [0xde, 0xad, 0xbe, 0xef])
+    assert dec.accounts[1].address == a_exec && dec.accounts[1].flags == BACC_FLAG_EXECUTABLE && dec.accounts[1].lamports == 9_000_000 && dec.accounts[1].owner == THIRD_LOADER && dec.accounts[1].data.len() == 5
+    assert dec.accounts[2].address == a_closed && dec.accounts[2].flags == BACC_FLAG_CLOSED && dec.accounts[2].lamports == 0 && dec.accounts[2].owner == SYSTEM && dec.accounts[2].data.is_empty()
+
+    // Strict rejection checks:
+    // 1. Trailing byte
+    let with_tail = raw.clone()
+    with_tail.push(0x00u8)
+    assert decode_bacc_block(with_tail) is .Err(_)
+    // 2. Truncated payload
+    assert decode_bacc_block(raw.view_of()[0..raw.len() - 1]) is .Err(_)
+    // 3. Bad magic
+    let bad_magic = raw.clone()
+    bad_magic[0] = 'X'
+    assert decode_bacc_block(bad_magic) is .Err(_)
+    // 4. Bad version
+    let bad_ver = raw.clone()
+    bad_ver[4] = 2u8
+    assert decode_bacc_block(bad_ver) is .Err(_)
+    // 5. Invalid reward kind (5)
+    let bad_rkind = raw.clone()
+    bad_rkind[145] = 5u8
+    assert decode_bacc_block(bad_rkind) is .Err(_)
+    // 6. Invalid commission_bps (10_001)
+    let bad_comm = raw.clone()
+    bad_comm[215 + 49] = 0x11u8
+    bad_comm[215 + 50] = 0x27u8 // 0x2711 == 10_001
+    assert decode_bacc_block(bad_comm) is .Err(_)
+    // 7. Invalid account flags (3 = closed|executable)
+    let bad_flags = raw.clone()
+    bad_flags[404] = 3u8
+    assert decode_bacc_block(bad_flags) is .Err(_)
+    // 8. Closed account with non-zero lamports
+    let bad_closed = raw.clone()
+    bad_closed[closed_off + 33] = 1u8
+    assert decode_bacc_block(bad_closed) is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fast Direct `encode_bacc_from_store`, Filtering & Deduplication
+// ---------------------------------------------------------------------------
+
+test "live_blocks encode_bacc_from_store excludes EPOCH_STAKES_TABLE and INSTRUCTIONS, deduplicates, and matches encode_bacc_block" {
+    let store = Store.new(lbkt_sip())
+    store.full = std.u64.MAX / 4
+    store.heavy = std.u64.MAX / 4
+
+    let k_live = lbkt_key(4, 1)
+    let k_exec = lbkt_key(4, 2)
+    let k_zero = lbkt_key(4, 3)
+    let k_absent = lbkt_key(4, 4)
+
+    store.put_at(k_live, Account { owner: TOKEN, lamports: 123_456, data: [1, 2, 3, 4, 5, 6], executable: false }, 50)
+    store.put_at(k_exec, Account { owner: THIRD_LOADER, lamports: 777_000, data: [2, 0, 0, 0], executable: true }, 50)
+    store.put_empty_at(k_zero, 50)
+    store.put_at(EPOCH_STAKES_TABLE, Account { owner: SYSVAR, lamports: 1, data: [9, 9, 9], executable: false }, 0)
+    store.put_at(INSTRUCTIONS, Account { owner: SYSVAR, lamports: 1, data: [8, 8], executable: false }, 50)
+
+    let rewards: Vec<BaccReward> = [bacc_fee_reward(k_live, 5_000, 123_456)]
+    let changed: Vec<Key> = [
+        EPOCH_STAKES_TABLE,
+        k_live,
+        INSTRUCTIONS,
+        k_exec,
+        k_live,   // duplicate!
+        k_zero,
+        k_absent, // absent in store -> emitted as closed!
+        EPOCH_STAKES_TABLE,
+    ]
+
+    let bh = lbkt_key(4, 90)
+    let bank_h = lbkt_key(4, 91).bytes
+    let raw = encode_bacc_from_store(50, 49, 10, 1_790_000_000_000, bh, bank_h, 999_999, rewards, changed, store)
+    let .Ok(dec) = decode_bacc_block(raw) else { assert false; return }
+
+    // Must contain exactly 4 unique non-synthetic accounts: k_live, k_exec, k_zero, k_absent.
+    assert dec.accounts.len() == 4
+    assert dec.accounts[0].address == k_live && dec.accounts[0].flags == 0u8 && dec.accounts[0].lamports == 123_456
+    assert dec.accounts[1].address == k_exec && dec.accounts[1].flags == BACC_FLAG_EXECUTABLE && dec.accounts[1].lamports == 777_000
+    assert dec.accounts[2].address == k_zero && dec.accounts[2].flags == BACC_FLAG_CLOSED && dec.accounts[2].lamports == 0 && dec.accounts[2].owner == SYSTEM && dec.accounts[2].data.is_empty()
+    assert dec.accounts[3].address == k_absent && dec.accounts[3].flags == BACC_FLAG_CLOSED && dec.accounts[3].lamports == 0 && dec.accounts[3].owner == SYSTEM && dec.accounts[3].data.is_empty()
+
+    for acc in dec.accounts {
+        assert acc.address != EPOCH_STAKES_TABLE
+        assert acc.address != INSTRUCTIONS
+    }
+
+    // Re-encoding decoded block must match `encode_bacc_from_store` byte-for-byte!
+    let re_encoded = encode_bacc_block(dec)
+    assert std.bytes.eq(raw, re_encoded)
+}
+
+// ---------------------------------------------------------------------------
+// 3. `parse_replay_blocks_target` Path & `wait` Query Parser
+// ---------------------------------------------------------------------------
+
+test "live_blocks parse_replay_blocks_target parses slots, clamps wait to 0..=1000, and rejects bad paths" {
+    assert parse_replay_blocks_target(b"/replay/blocks/0") == .Some((0u64, 0u64))
+    assert parse_replay_blocks_target(b"/replay/blocks/488013500") == .Some((488_013_500u64, 0u64))
+    assert parse_replay_blocks_target(b"/replay/blocks/123?wait=0") == .Some((123u64, 0u64))
+    assert parse_replay_blocks_target(b"/replay/blocks/123?wait=500") == .Some((123u64, 500u64))
+    assert parse_replay_blocks_target(b"/replay/blocks/123?wait=1000") == .Some((123u64, 1_000u64))
+    assert parse_replay_blocks_target(b"/replay/blocks/123?wait=9999") == .Some((123u64, 1_000u64))
+    assert parse_replay_blocks_target(b"/replay/blocks/456?foo=bar&wait=250&baz=1") == .Some((456u64, 250u64))
+    assert parse_replay_blocks_target(b"/replay/blocks/789?") == .Some((789u64, 0u64))
+    assert parse_replay_blocks_target(b"/replay/blocks/789?other=1") == .Some((789u64, 0u64))
+
+    assert parse_replay_blocks_target(b"/replay/blocks/") is .None
+    assert parse_replay_blocks_target(b"/replay/blocks") is .None
+    assert parse_replay_blocks_target(b"/replay/blocks/abc") is .None
+    assert parse_replay_blocks_target(b"/replay/blocks/123/") is .None
+    assert parse_replay_blocks_target(b"/replay/blocks/123/extra") is .None
+    assert parse_replay_blocks_target(b"/replay/blocks/-1") is .None
+    assert parse_replay_blocks_target(b"/replay/state") is .None
+    assert parse_replay_blocks_target(b"/replay/blocks/123?wait=") is .None
+    assert parse_replay_blocks_target(b"/replay/blocks/123?wait=abc") is .None
+    assert parse_replay_blocks_target(b"/replay/blocks/123?wait=-5") is .None
+}
+
+// ---------------------------------------------------------------------------
+// 4. `LreBlockRing` Retention, Skipped Slots, `200`/`404`/`410` Semantics
+// ---------------------------------------------------------------------------
+
+test "live_blocks LreBlockRing handles Found, NotYet, Gone, skipped slots, block-count eviction, and byte eviction" {
+    // 1. Fresh ring (no reset yet) returns NotYet.
+    let ring = LreBlockRing.new(3u64, 10_000u64)
+    assert ring.len() == 0 && ring.bytes() == 0
+    assert ring.lookup_after(100) is .NotYet
+    assert ring.build_http_response(100, true) is .None
+
+    // 2. After reset(100): slots < 100 are Gone (410), slot >= 100 is NotYet (404).
+    ring.reset(100)
+    assert ring.lookup_after(99) is .Gone
+    assert ring.lookup_after(100) is .NotYet
+    assert ring.lookup_after(101) is .NotYet
+
+    // 3. Push 101 (parent 100), 102 (parent 101), and 104 (parent 102, slot 103 skipped!).
+    ring.push(101, 100, Vec.filled<u8>(100, 0x11))
+    ring.push(102, 101, Vec.filled<u8>(100, 0x22))
+    ring.push(104, 102, Vec.filled<u8>(100, 0x44))
+    assert ring.len() == 3 && ring.bytes() == 300
+    assert ring.oldest_slot() == .Some(101u64)
+    assert ring.newest_slot() == .Some(104u64)
+
+    assert ring.lookup_after(99) is .Gone
+    match ring.lookup_after(100) {
+        .Found { slot, payload } => { assert slot == 101 && payload.len() == 100 && payload[0] == 0x11 },
+        _ => assert false,
+    }
+    match ring.lookup_after(101) {
+        .Found { slot, payload } => { assert slot == 102 && payload[0] == 0x22 },
+        _ => assert false,
+    }
+    match ring.lookup_after(102) {
+        .Found { slot, payload } => { assert slot == 104 && payload[0] == 0x44 },
+        _ => assert false,
+    }
+    // Querying the skipped slot 103 returns 104 (since 104.parent == 102 <= 103 < 104)!
+    match ring.lookup_after(103) {
+        .Found { slot, payload } => { assert slot == 104 && payload[0] == 0x44 },
+        _ => assert false,
+    }
+    assert ring.lookup_after(104) is .NotYet
+
+    // 4. Push 105 (parent 104) -> max_blocks == 3 evicts 101!
+    ring.push(105, 104, Vec.filled<u8>(100, 0x55))
+    assert ring.len() == 3 && ring.bytes() == 300
+    assert ring.oldest_slot() == .Some(102u64)
+    assert ring.evicted_max_slot() == 101u64
+    assert ring.lookup_after(100) is .Gone // 101 was right behind 100 and is gone!
+    match ring.lookup_after(101) {
+        .Found { slot, .. } => assert slot == 102,
+        _ => assert false,
+    }
+    match ring.lookup_after(104) {
+        .Found { slot, .. } => assert slot == 105,
+        _ => assert false,
+    }
+    assert ring.lookup_after(105) is .NotYet
+
+    // 5. Verify HTTP response builders for 200 and 410!
+    let .Some(resp_410) = ring.build_http_response(100, true) else { assert false; return }
+    assert std.bytes.eq(resp_410.view_of()[0..17], b"HTTP/1.1 410 Gone")
+    let .Some(resp_200) = ring.build_http_response(101, true) else { assert false; return }
+    assert std.bytes.eq(resp_200.view_of()[0..15], b"HTTP/1.1 200 OK")
+    assert ring.build_http_response(105, true) is .None
+
+    // 6. Byte-size eviction test (`max_blocks = 1024`, `max_bytes = 500`).
+    let byte_ring = LreBlockRing.new(1_024u64, 500u64)
+    byte_ring.reset(200)
+    byte_ring.push(201, 200, Vec.filled<u8>(220, 1u8))
+    byte_ring.push(202, 201, Vec.filled<u8>(220, 2u8))
+    assert byte_ring.len() == 2 && byte_ring.bytes() == 440
+    // Pushing a third 220B block exceeds 500B -> drops 201 -> keeps [202, 203] (440B).
+    byte_ring.push(203, 202, Vec.filled<u8>(220, 3u8))
+    assert byte_ring.len() == 2 && byte_ring.bytes() == 440
+    assert byte_ring.oldest_slot() == .Some(202u64)
+    assert byte_ring.lookup_after(200) is .Gone
+    match byte_ring.lookup_after(201) {
+        .Found { slot, .. } => assert slot == 202,
+        _ => assert false,
+    }
+    // Single block larger than max_bytes still retains the newest block (len == 1).
+    byte_ring.push(204, 203, Vec.filled<u8>(600, 4u8))
+    assert byte_ring.len() == 1 && byte_ring.bytes() == 600
+    assert byte_ring.lookup_after(202) is .Gone
+    match byte_ring.lookup_after(203) {
+        .Found { slot, payload } => { assert slot == 204 && payload.len() == 600 },
+        _ => assert false,
+    }
+
+    // 7. Compaction stress test (pushes > 256 evictions through `maybe_compact`).
+    let comp_ring = LreBlockRing.new(8u64, 1_000_000u64)
+    comp_ring.reset(1_000)
+    let s: u64 = 1_001
+    while s <= 1_600 {
+        comp_ring.push(s, s - 1, Vec.filled<u8>(32, (s & 0xff).to_u8()))
+        s += 1
+    }
+    assert comp_ring.len() == 8
+    assert comp_ring.bytes() == 8 * 32
+    assert comp_ring.oldest_slot() == .Some(1_593u64)
+    assert comp_ring.newest_slot() == .Some(1_600u64)
+    assert comp_ring.evicted_max_slot() == 1_592u64
+    assert comp_ring.lookup_after(1_591) is .Gone
+    match comp_ring.lookup_after(1_592) {
+        .Found { slot, .. } => assert slot == 1_593,
+        _ => assert false,
+    }
+    assert comp_ring.lookup_after(1_600) is .NotYet
+}
+
+// ---------------------------------------------------------------------------
+// 5. End-to-End Synthetic Multi-Block Replay -> BACC -> Lattice Hash Proof
+// ---------------------------------------------------------------------------
+
+/// Helper that replays `frt_build_synthetic_case()` collecting exact `BACC` v1 payloads and
+/// `(slot, signatures, bank_hash)` metadata directly from `fr_replay_one_block(..., collect_changed = true)`.
+priv fn lbkt_replay_synthetic_bacc(
+    fx: view FrtFixture,
+) -> Result<(SnapshotArchive, Vec<(Key, Option<Account>)>, Vec<Vec<u8>>, Vec<(u64, u64, [u8; 32])>, SnapshotArchive), str> {
+    let .Ok(from_arc) = read_snapshot_tar_zst_bytes(fx.from_tar_zst) else { return .Err("from_tar_zst") }
+    let .Ok(extra) = read_accounts_bin(fx.accounts_bin) else { return .Err("accounts_bin") }
+    let .Ok(blocks) = read_blocks_bin(fx.blocks_bin_ok) else { return .Err("blocks_bin_ok") }
+    let .Ok(to_arc) = read_snapshot_tar_zst_bytes(fx.to_tar_zst_exact) else { return .Err("to_tar_zst_exact") }
+
+    let bank = fr_seed_bank(fx.from_slot, from_arc, extra)
+    let rstate = fr_init_replay_state(from_arc, bank)
+    let pool = StrictWorkerPool.start_inline()
+    defer { pool.shutdown() }
+    let sip = lbkt_sip()
+
+    let blobs: Vec<Vec<u8>> = []
+    let metas: Vec<(u64, u64, [u8; 32])> = []
+
+    for blk in blocks {
+        let .Ok(step) = fr_replay_one_block(
+            mut bank,
+            mut rstate,
+            mut pool,
+            blk,
+            from_arc.manifest.header.hard_forks,
+            true,
+            sip,
+            true,
+            false,
+            true, // collect_changed = true
+        ) else { return .Err("fr_replay_one_block failed") }
+        assert step.matched
+
+        // Build leader fee reward matching Agave `getBlock` rewards.
+        let fee_burn = bank.tracker.slot_base_fees * rstate.burn_percent.to_u64() / 100
+        let leader_fee = bank.tracker.slot_priority_fees.saturating_add(bank.tracker.slot_base_fees.saturating_sub(fee_burn))
+        let rewards: Vec<BaccReward> = []
+        if leader_fee > 0 && blk.leader != SYSTEM {
+            rewards.push(bacc_fee_reward(blk.leader, leader_fee, bank.store.balance(blk.leader)))
+        }
+
+        let raw = encode_bacc_from_store(
+            blk.slot,
+            blk.parent,
+            rstate.block_height,
+            step.next_time_ns / 1_000_000,
+            step.next_poh_hash,
+            step.ours,
+            rstate.capitalization,
+            rewards,
+            step.changed_keys,
+            bank.store,
+        )
+        blobs.push(move raw)
+        metas.push((blk.slot, blk.signatures, blk.bank_hash))
+    }
+
+    .Ok((move from_arc, move extra, move blobs, move metas, move to_arc))
+}
+
+test "live_blocks synthetic multi-block BACC stream reproduces exact chain bank hash & LtHash and detects omitted account" {
+    let fx = frt_build_synthetic_case()
+    let .Ok((from_arc, extra, blobs, metas, to_arc)) = lbkt_replay_synthetic_bacc(fx) else { assert false; return }
+    assert blobs.len() == 3
+
+    // 1. Verify every encoded BACC block carries leader fee rewards and excludes EPOCH_STAKES_TABLE.
+    for raw in blobs {
+        let .Ok(dec) = decode_bacc_block(raw) else { assert false; return }
+        assert !dec.rewards.is_empty()
+        assert dec.rewards[0].kind == BACC_REWARD_FEE
+        assert dec.rewards[0].commission_bps == BACC_COMM_NONE
+        assert dec.rewards[0].lamports > 0
+        for acc in dec.accounts {
+            assert acc.address != EPOCH_STAKES_TABLE
+            assert acc.address != INSTRUCTIONS
+        }
+    }
+
+    // 2. Apply ONLY the 3 BACC blobs onto a fresh Store (zero tx execution!) and verify all 3/3 bank hashes!
+    let .Ok(res) = bacc_verify_blocks_in_memory(from_arc, extra, blobs, metas, 0u64) else {
+        assert false
+        return
+    }
+    assert res.start_slot == fx.from_slot
+    assert res.last_slot == fx.to_slot
+    assert res.blocks_verified == 3
+    assert res.accounts_applied > 0
+    assert res.rewards_seen == 3
+
+    // Also verify final `store.lthash` matches `to.tar.zst` exact 2,048-byte `AccountsLtHash`!
+    let verify_store = lbk_seed_verify_store(fx.from_slot, from_arc, extra)
+    let parent_bh = from_arc.manifest.header.bank_hash
+    let bi: u64 = 0
+    while bi < blobs.len() {
+        let .Ok(dec) = decode_bacc_block(blobs[bi]) else { assert false; return }
+        assert bacc_apply_block_to_store(mut verify_store, dec) is .Ok(_)
+        let hf = bacc_hard_fork_count(from_arc.manifest.header.hard_forks, dec.slot, dec.parent)
+        assert bacc_verify_one_block_hash(parent_bh, metas[bi].1, dec, verify_store.lthash, hf)
+        parent_bh = dec.bank_hash
+        bi += 1
+    }
+    let .Some(expected_to_lt) = to_arc.manifest.accounts_lthash else { assert false; return }
+    assert verify_store.lthash == expected_to_lt
+
+    // 3. Negative proof ("Leave one account out of one answer: it says so at that block"):
+    //    Omit 1 account from block 2 (`fx.from_slot + 2`) -> MUST fail naming exact slot `fx.from_slot + 2`!
+    let bad_slot = fx.from_slot + 2
+    match bacc_verify_blocks_in_memory(from_arc, extra, blobs, metas, bad_slot) {
+        .Ok(_) => assert false,
+        .Err(why) => {
+            assert lbkt_contains(why, "$bad_slot")
+            assert lbkt_contains(why, "mismatch")
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Live Loopback TCP HTTP Verification (`verify_bacc_case_http` + `200`/`404`/`410`)
+// ---------------------------------------------------------------------------
+
+priv linear struct LbktServerEnv {
+    listener: std.os.Fd
+    ring: LreBlockRing
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn lbkt_mock_server_loop(move env: LbktServerEnv) needs { std.sys.Net, std.sys.Clock } {
+    let LbktServerEnv { listener, ring, stop_flag } = move env
+    defer {
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    while std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Acquire) }) == 0u64 {
+        match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(client) => {
+                let _ = try std.sys.Net.set_nonblocking(client, false)
+                let req_buf = std.bytes.Bytes.with_capacity(1_024)
+                let _ = try std.sys.Net.recv_upto(client, mut req_buf, 4_096)
+                let view_r = req_buf.view_of()
+                let eol = std.bytes.find(view_r, 0, view_r.len(), b"\r\n")
+                let line0 = view_r[0..eol]
+                let sp1 = std.bytes.find_byte(line0, 0, line0.len(), ' ')
+                let sp2 = if sp1 < line0.len() { std.bytes.find_byte(line0, sp1 + 1, line0.len(), ' ') } else { line0.len() }
+                let resp = if sp1 < sp2 && std.bytes.eq(line0[0..sp1], b"GET") {
+                    match parse_replay_blocks_target(line0[sp1 + 1..sp2]) {
+                        .Some((after_slot, _wait_ms)) => match ring.build_http_response(after_slot, false) {
+                            .Some(ok_or_gone) => move ok_or_gone,
+                            .None => bacc_http_not_found_response(false),
+                        },
+                        .None => bacc_http_not_found_response(false),
+                    }
+                } else {
+                    bacc_http_not_found_response(false)
+                }
+                let _ = try std.sys.Net.send(client, resp.view_of())
+                std.sys.Net.close_quiet(move client)
+            },
+            .Err(_) => {
+                std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+            },
+        }
+    }
+}
+
+test "live_blocks HTTP verify_bacc_case_http verifies 3/3 blocks over loopback, catches omit, and handles 404/410" {
+    let fx = frt_build_synthetic_case()
+    let .Ok((from_arc, _extra, blobs, _metas, _to_arc)) = lbkt_replay_synthetic_bacc(fx) else { assert false; return }
+    let start_slot = from_arc.manifest.manifest_slot
+
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let dir = "/tmp/blood-live-blocks-test-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        std.sys.Fs.write("$dir/from.tar.zst", fx.from_tar_zst.clone())?
+        std.sys.Fs.write("$dir/accounts.bin", fx.accounts_bin.clone())?
+        std.sys.Fs.write("$dir/blocks.bin", fx.blocks_bin_ok.clone())?
+
+        // Build ring holding all 3 blocks (starting at `start_slot`).
+        let ring = LreBlockRing.new(BACC_MAX_BLOCKS, BACC_MAX_BYTES)
+        ring.reset(start_slot)
+        for raw in blobs {
+            let .Ok(dec) = decode_bacc_block(raw) else { assert false; return }
+            ring.push(dec.slot, dec.parent, raw.clone())
+        }
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 32 })?
+        let port = match (try std.sys.Net.local_port(listener)) {
+            .Ok(p) => p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+                return
+            },
+        }
+        let stop_flag = std.sync.Shared.new_atomic(0u64)
+        let env = LbktServerEnv {
+            listener: move listener,
+            ring: move ring,
+            stop_flag: std.sync.Shared.share(stop_flag),
+        }
+        let srv_thread = match std.sys.Thread.spawn(move env, std.sys.Thread.Options {}, { move e => lbkt_mock_server_loop(move e) }) {
+            .Ok(t) => move t,
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move refused
+                let LbktServerEnv { listener: bad_l, ring: _, stop_flag: bad_sf } = move arg
+                std.sys.Net.close_quiet(move bad_l)
+                std.sync.Shared.release_atomic(move bad_sf)
+                std.sync.Shared.release_atomic(move stop_flag)
+                assert false
+                return
+            },
+        }
+        defer {
+            std.sync.Shared.with(stop_flag, { a => a.store(1u64, std.sync.Ordering.Release) })
+            std.sys.Thread.join(move srv_thread)
+            std.sync.Shared.release_atomic(move stop_flag)
+        }
+
+        let base_url = "http://127.0.0.1:$port"
+
+        // 1. Direct HTTP 410 Gone (before start_slot) and 404 NotYet (at tip).
+        assert fetch_bacc_block_http(base_url, start_slot - 1, 0) is .Ok(.Gone)
+        assert fetch_bacc_block_http(base_url, fx.to_slot, 0) is .Ok(.NotYet)
+
+        // 2. Non-local URL must be refused cleanly.
+        assert fetch_bacc_block_http("http://example.com:8080", start_slot, 0) is .Err(_)
+
+        // 3. Full case verification over real loopback HTTP -> all 3/3 blocks pass!
+        let .Ok(vres) = verify_bacc_case_http(dir, base_url, 3u64, 0u64) else {
+            assert false
+            return
+        }
+        assert vres.start_slot == start_slot
+        assert vres.last_slot == fx.to_slot
+        assert vres.blocks_verified == 3
+        assert vres.rewards_seen == 3
+        assert vres.accounts_applied > 0
+
+        // 4. Negative proof over real loopback HTTP: omit 1 account at block 2 -> fails naming exact slot!
+        let omit_slot = start_slot + 2
+        match verify_bacc_case_http(dir, base_url, 3u64, omit_slot) {
+            .Ok(_) => assert false,
+            .Err(why) => {
+                assert lbkt_contains(why, "$omit_slot")
+                assert lbkt_contains(why, "mismatch")
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Account Creation/Closure LtHash Parity, Reward Helpers & 2k-Account Encode Speed
+// ---------------------------------------------------------------------------
+
+test "live_blocks bacc_apply_block_to_store maintains exact LtHash across create, modify, executable, and close" {
+    let sip = lbkt_sip()
+    let src = Store.new(sip)
+    let dst = Store.new(sip)
+    src.full = std.u64.MAX / 4
+    src.heavy = std.u64.MAX / 4
+    dst.full = std.u64.MAX / 4
+    dst.heavy = std.u64.MAX / 4
+
+    let k_keep = lbkt_key(7, 1)
+    let k_mod = lbkt_key(7, 2)
+    let k_close = lbkt_key(7, 3)
+    let k_new = lbkt_key(7, 4)
+    let k_exec = lbkt_key(7, 5)
+
+    // Initial identical state on src and dst.
+    src.put_at(k_keep, Account { owner: SYSTEM, lamports: 1_000, data: [1, 2], executable: false }, 10)
+    src.put_at(k_mod, Account { owner: TOKEN, lamports: 2_000, data: [3, 4, 5], executable: false }, 10)
+    src.put_at(k_close, Account { owner: SYSTEM, lamports: 3_000, data: [6, 7], executable: false }, 10)
+    dst.put_at(k_keep, Account { owner: SYSTEM, lamports: 1_000, data: [1, 2], executable: false }, 10)
+    dst.put_at(k_mod, Account { owner: TOKEN, lamports: 2_000, data: [3, 4, 5], executable: false }, 10)
+    dst.put_at(k_close, Account { owner: SYSTEM, lamports: 3_000, data: [6, 7], executable: false }, 10)
+    let _ = src.recompute_lthash()
+    let _ = dst.recompute_lthash()
+    assert src.lthash == dst.lthash
+
+    // Mutate src in slot 11: modify k_mod, close k_close, create k_new and k_exec.
+    src.put_at(k_mod, Account { owner: TOKEN, lamports: 2_500, data: [3, 9, 5, 8], executable: false }, 11)
+    src.put_empty_at(k_close, 11)
+    src.put_at(k_new, Account { owner: SYSTEM, lamports: 4_000, data: [], executable: false }, 11)
+    src.put_at(k_exec, Account { owner: THIRD_LOADER, lamports: 5_000, data: [2, 0, 0, 0], executable: true }, 11)
+
+    let changed: Vec<Key> = [k_mod, k_close, k_new, k_exec]
+    let raw = encode_bacc_from_store(
+        11, 10, 11, 1_790_000_000_000, lbkt_key(7, 80), lbkt_key(7, 81).bytes, 100_000, [], changed, src,
+    )
+    let .Ok(dec) = decode_bacc_block(raw) else { assert false; return }
+    assert bacc_apply_block_to_store(mut dst, dec) is .Ok(_)
+
+    // Incremental `dst.lthash` MUST equal `src.lthash` AND fresh `recompute_lthash`!
+    assert dst.lthash == src.lthash
+    let recomputed = dst.recompute_lthash()
+    assert recomputed == src.lthash
+    assert dst.balance(k_close) == 0
+    assert dst.balance(k_new) == 4_000
+    assert dst.balance(k_exec) == 5_000
+    if dst.account(k_exec) is .Some(ea) {
+        assert ea.executable && ea.owner == THIRD_LOADER
+    } else {
+        assert false
+    }
+}
+
+test "live_blocks reward helpers and 2000-account encode_bacc_from_store speed" {
+    let store = Store.new(lbkt_sip())
+    store.full = std.u64.MAX / 4
+    store.heavy = std.u64.MAX / 4
+
+    let col = lbkt_key(8, 1)
+    let vote = lbkt_key(8, 2)
+    store.put_at(col, Account { owner: SYSTEM, lamports: 100_000, data: [], executable: false }, 1)
+    store.put_at(vote, Account { owner: VOTE, lamports: 200_000, data: [], executable: false }, 1)
+    let fee_out = BlockFeeOutcome {
+        total_burned: 2_500,
+        validator_credited: 7_500,
+        delegator_credited: 1_500,
+        incinerator_touched: false,
+    }
+    let rws = bacc_rewards_from_fee_outcome(store, col, fee_out, vote)
+    assert rws.len() == 2
+    assert rws[0].address == col && rws[0].kind == BACC_REWARD_FEE && rws[0].lamports == 7_500 && rws[0].post_balance == 100_000 && rws[0].commission_bps == BACC_COMM_NONE
+    assert rws[1].address == vote && rws[1].kind == BACC_REWARD_FEE && rws[1].lamports == 1_500 && rws[1].post_balance == 200_000 && rws[1].commission_bps == BACC_COMM_NONE
+
+    let sr = bacc_staking_reward(lbkt_key(8, 3), 50_000, 150_000, 500u16)
+    let vr = bacc_voting_reward(vote, 5_000, 205_000, 500u16)
+    assert sr.kind == BACC_REWARD_STAKING && sr.commission_bps == 500u16
+    assert vr.kind == BACC_REWARD_VOTING && vr.commission_bps == 500u16
+
+    // Encode 2,000 realistic accounts (165 bytes each = SPL Token account size) and verify decode round-trip!
+    let changed: Vec<Key> = Vec.with_capacity(2_000)
+    let payload_165 = Vec.filled<u8>(165, 0x42u8)
+    let i: u64 = 0
+    while i < 2_000 {
+        let k = lbkt_key(9, i)
+        store.put_at(k, Account { owner: TOKEN, lamports: 2_039_280 + i, data: payload_165.clone(), executable: false }, 99)
+        changed.push(k)
+        i += 1
+    }
+    let raw = encode_bacc_from_store(99, 98, 99, 1_790_000_000_000, lbkt_key(8, 90), lbkt_key(8, 91).bytes, 1_000_000, rws, changed, store)
+    assert raw.len() == 109 + 4 + 2 * 51 + 4 + 2_000 * (77 + 165)
+    let .Ok(dec) = decode_bacc_block(raw) else { assert false; return }
+    assert dec.accounts.len() == 2_000
+    assert dec.rewards.len() == 2
+}

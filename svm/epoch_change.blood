@@ -1,0 +1,1455 @@
+/// Agave 4.5.2 Epoch Boundary (`process_new_epoch`), Feature Gate Activations (SIMD-0437 / SIMD-0438 /
+/// Inflation / Slot-Time), `SlotParamsArchive`, Float & SIMD-0607/0550 Integer Inflation,
+/// Stakes Cache & `calculate_activated_stake`, SIMD-0599 Inert Eviction, SIMD-0357 VAT Filtering & Burn,
+/// `REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT`, `EpochInflationAccountState`, `SysvarStakeHistory`,
+/// and Mid-Distribution Partitioned Epoch Rewards Entrypoints.
+///
+/// 100% pure Blood 0.0.28. All private symbols are prefixed with `epc_` / `EPC_`.
+namespace svm
+
+// ---------------------------------------------------------------------------
+// 1. Named Agave 4.5.2 Feature Gate IDs (First 8 Bytes LE of Pubkey)
+// ---------------------------------------------------------------------------
+
+pub const FEAT_ALPENGLOW: u64 = 0xb2513619e40fef85u64
+pub const FEAT_CUSTOM_COMMISSION_COLLECTOR: u64 = 0x1dd8741ccebef821u64
+pub const FEAT_BLOCK_REVENUE_SHARING: u64 = 0x4adfa8e90824109bu64
+pub const FEAT_COMMISSION_RATE_IN_BPS: u64 = 0xd388d8dbc65e2dcbu64
+pub const FEAT_REDUCE_STAKE_WARMUP_COOLDOWN: u64 = 0x74b022574093eeecu64
+pub const FEAT_DEPRECATE_RENT_EXEMPTION_THRESHOLD: u64 = 0xf4792febab30b80cu64
+
+// SIMD-0437 & SIMD-0438 rent reduction / safeguard gates
+pub const FEAT_SET_LPB_6333: u64 = 0xf2d71f1fc49f0d35u64
+pub const FEAT_SET_LPB_5080: u64 = 0x805cef511fbe564au64
+pub const FEAT_SET_LPB_2575: u64 = 0x2c05ce7fe856c10cu64
+pub const FEAT_SET_LPB_1322: u64 = 0x650bbc5f28953b30u64
+pub const FEAT_SET_LPB_696: u64 = 0xb897ee67cafae939u64
+pub const FEAT_SET_LPB_6960: u64 = 0xe139441eed44b3d4u64
+
+// Slot-time reduction gates
+pub const FEAT_SLOT_350MS: u64 = 0xde035bfb30988c0au64
+pub const FEAT_SLOT_300MS: u64 = 0x916a998836988c0au64
+pub const FEAT_SLOT_250MS: u64 = 0x50a11a2037988c0au64
+pub const FEAT_SLOT_200MS: u64 = 0x2bc8c7833f988c0au64
+
+// Inflation & disinflation gates
+pub const FEAT_PICO_INFLATION: u64 = 0x7095d36bc836da32u64
+pub const FEAT_FULL_INFLATION_VOTE: u64 = 0x47e18859d27e3aa3u64
+pub const FEAT_FULL_INFLATION_ENABLE: u64 = 0xe7571f86aa06f160u64
+pub const FEAT_REMOVE_RUNTIME_FLOAT_OPS: u64 = 0x5c39ef0e36c30ba8u64
+pub const FEAT_DOUBLE_DISINFLATION_RATE: u64 = 0xc83e513ea1b7a128u64
+
+// Staking, rent & block limits gates
+pub const FEAT_REMOVE_INACTIVE_STAKES: u64 = 0x3d030a2e7e893d06u64
+pub const FEAT_RELAX_POST_EXEC_MIN_BALANCE: u64 = 0x4153c63f859c899cu64
+pub const FEAT_RAISE_BLOCK_LIMITS_100M: u64 = 0xb59b06bf02faa205u64
+pub const FEAT_VOTE_STATE_V4: u64 = 0x8921a3abf23afaecu64
+pub const FEAT_BLS_PUBKEY_VOTE: u64 = 0xe24990064fed4a91u64
+pub const FEAT_PARTITIONED_EPOCH_REWARDS: u64 = 0x81fcbfa0d0f6b105u64
+
+/// Complete sorted table of all 300 unique feature IDs in Agave 4.5.2 `FEATURE_NAMES`.
+/// Feature accounts whose ID is not in this set (e.g., removed historical gates) are ignored.
+priv const EPC_KNOWN_FEATURE_IDS: [u64; 300] = [
+    0x010f656d89a4e808u64, 0x01c747ea6424fc04u64, 0x0207866b7b2c7452u64, 0x06adecee02a12019u64,
+    0x073a0a7d3f570b55u64, 0x08dc7e6d724d4e47u64, 0x0aa03b3d696091edu64, 0x0aa7b29de47f96cbu64,
+    0x0b9047b5bb9ef961u64, 0x0d8a57d3828615b9u64, 0x0e7aa95037c5daacu64, 0x0f1fc5fdd7907244u64,
+    0x10a1e092dd7f1573u64, 0x116e31cc55ce7d0bu64, 0x14a73a8e87cee681u64, 0x14bfb27001414cc4u64,
+    0x154206ed5990d30cu64, 0x15766ba9a908483cu64, 0x159967bd804742c2u64, 0x168bc52564a1181fu64,
+    0x1728caf9bc767c3fu64, 0x17c3bf03ba90e43bu64, 0x1cec25430fa6229fu64, 0x1d15c9469c7c0ca8u64,
+    0x1d41fee249e6cc37u64, 0x1dd8741ccebef821u64, 0x1ff810a925eece65u64, 0x202ee386e65ae0b3u64,
+    0x204b4907aacbc996u64, 0x210aba8db8103506u64, 0x21407894183f6809u64, 0x21746beaa849f9d9u64,
+    0x22f4515111b41205u64, 0x2434a84be5b684a5u64, 0x2577305f7cc65fe7u64, 0x2758d3af483c6abeu64,
+    0x28f6b335e2fb2040u64, 0x2ac194a6a536cee4u64, 0x2b8134b3adacd035u64, 0x2bc8c7833f988c0au64,
+    0x2bd7391d0e103c41u64, 0x2bf29bf13f0e1d5du64, 0x2c05ce7fe856c10cu64, 0x2ca5833736ba5c69u64,
+    0x2e9fa2046b77cb0eu64, 0x2f51d89fe8ee0500u64, 0x2fdc300bd0720815u64, 0x30ab53221abfd626u64,
+    0x30bf137796030f21u64, 0x317a863da11d0a8du64, 0x33e6e44dc3a9cfb2u64, 0x351933dc20486107u64,
+    0x35639bb5e67799a9u64, 0x35dd1ed4b9d19b9bu64, 0x3711b30f40730240u64, 0x39ff54f20ee0791au64,
+    0x3ab28ef5d5cf7ca6u64, 0x3ca58e628f040b68u64, 0x3cbf822ccb2eebd4u64, 0x3d030a2e7e893d06u64,
+    0x3dcc912fc59968a8u64, 0x401b668e4b13b8f9u64, 0x408e6a8a269a6ad1u64, 0x4153c63f859c899cu64,
+    0x41b914ee34cb0368u64, 0x41fd0d35fd8339c9u64, 0x4326215512ec440cu64, 0x4439548ebff1d6f1u64,
+    0x47e18859d27e3aa3u64, 0x49781d065bfd2956u64, 0x499ab78fe1142d63u64, 0x4ab8b2b10003ad50u64,
+    0x4adfa8e90824109bu64, 0x4b1e586fc635dc65u64, 0x4b241cb4c6f3b3b2u64, 0x4b5c55d9eaf96eeeu64,
+    0x4c8dc4f1e61649ddu64, 0x4d6ae02c256bdf10u64, 0x4d86ca23d81d6d11u64, 0x500aab8a23ff8b33u64,
+    0x50a11a2037988c0au64, 0x50a615bae8ca3874u64, 0x51949af2871c7c99u64, 0x5425f53cee4679cfu64,
+    0x54c5c5132eaae808u64, 0x55792888a8cf31efu64, 0x55d3a0c392cf63e0u64, 0x562011e7dbadd982u64,
+    0x562f76c6d74c31eau64, 0x56ad272220bfd146u64, 0x56b57bbf5f6afc04u64, 0x5795654d01457757u64,
+    0x583989aa9681db6au64, 0x592e701c2ba17409u64, 0x5a5c2eab595223bfu64, 0x5b2c24f10d5a1a81u64,
+    0x5c39ef0e36c30ba8u64, 0x5c64cc1a9be3790au64, 0x606490c1431ae278u64, 0x61aaf185493a599fu64,
+    0x61dca589e1a25649u64, 0x62885c46a116e1d6u64, 0x632b9b7c9e9a3257u64, 0x640dddd90caae808u64,
+    0x650bbc5f28953b30u64, 0x65b79c7f3e7441b3u64, 0x6796bad7d20e8806u64, 0x687770f5d46797d3u64,
+    0x68b66c984ac5e709u64, 0x6aeefa417e597b27u64, 0x6c49f08f6ae2dad4u64, 0x6d1e7092a4aae574u64,
+    0x6d22c4ce75df6f0bu64, 0x7095d36bc836da32u64, 0x7428565ab3b6d152u64, 0x74326f811fd7d861u64,
+    0x74b022574093eeecu64, 0x74bb9abc81624c0du64, 0x76648e7186624c0du64, 0x7864cf278798ebd7u64,
+    0x795c88a20bcb6dfdu64, 0x7a63cd44b42c0b82u64, 0x7ad140684cd0a720u64, 0x7affdaae80acdea0u64,
+    0x7b0bfb11986ce7bfu64, 0x7b285d0430faf2fcu64, 0x7bc99a080444c8d9u64, 0x7c4802b8ba3fa849u64,
+    0x7ca46573f5a27822u64, 0x7e787d5c6d662d23u64, 0x7e8f67ed363c31a6u64, 0x7f29632535392bc7u64,
+    0x7f5bea39613bbc0du64, 0x7f6371bf4a56a106u64, 0x80288c645d23a80bu64, 0x805cef511fbe564au64,
+    0x80f1bedb2c2facafu64, 0x814079c434b79c66u64, 0x819bd0526bd811cbu64, 0x81b8fd99bea25f9bu64,
+    0x81f658d2653a6051u64, 0x81fcbfa0d0f6b105u64, 0x823d14dd6235f859u64, 0x829062f252ef5ba8u64,
+    0x839964c2f6077e4cu64, 0x855543b1e6e31e10u64, 0x8921a3abf23afaecu64, 0x899b8fa63fb4f376u64,
+    0x8a22c4e80489c387u64, 0x8a8eb9085ca2bb0bu64, 0x8ba9e9038d9fdcffu64, 0x8c2c2963ae9f420cu64,
+    0x8c43e9b9ea49be60u64, 0x8c7bee4552d93e0cu64, 0x8e1411a93085cb0eu64, 0x8ef4f4fdbc3d6c85u64,
+    0x8f688d4e3ab17a60u64, 0x8ff9cf8537529ed8u64, 0x9021d56a2c13c119u64, 0x902a0ec624adfb04u64,
+    0x916a998836988c0au64, 0x91a7af96555ea309u64, 0x91b03055f3636ce0u64, 0x92be3cd65cb3e2c3u64,
+    0x944290a2683bbc0du64, 0x9479e273205da38au64, 0x96ac475392d395d8u64, 0x99e38f77f30f2b34u64,
+    0x9bb55b5df1c396c5u64, 0x9c92e629e8d74f0du64, 0x9e11ee2f4bbcb608u64, 0x9f4323f726178849u64,
+    0x9f43d6cae453a7e5u64, 0xa1518043438beb0du64, 0xa3a6f94db269070du64, 0xa414b36a8ea378a1u64,
+    0xa4c86f030ee0440cu64, 0xa511cde5058d996fu64, 0xa5ce8f931961b80cu64, 0xa5ece90c9d468a56u64,
+    0xa6862bcb2044252bu64, 0xa6b1a5bbb608b7c9u64, 0xa6d8eedf48633be2u64, 0xa7654aedafa0a2a4u64,
+    0xa85d651d8da169c6u64, 0xa952e12150121a45u64, 0xa9a90df1904da912u64, 0xa9e3bfbaf8d67260u64,
+    0xaaef1edeb6c5bf85u64, 0xab2a2311ca83eb09u64, 0xabff1d2abfa0c4bcu64, 0xac343a421f9cca30u64,
+    0xada15a4b53efaad4u64, 0xafe148ad652172ddu64, 0xb0399cb49a7f7396u64, 0xb0e571b1579c09fcu64,
+    0xb0e642812b3e0576u64, 0xb1c53a6bb132cf8du64, 0xb2513619e40fef85u64, 0xb3f6cd09abba192bu64,
+    0xb59b06bf02faa205u64, 0xb5b508c4a6313e99u64, 0xb6edac8134dff06eu64, 0xb70571e63638394du64,
+    0xb897ee67cafae939u64, 0xb9c6e34566289509u64, 0xbd02d2f51146c257u64, 0xbdb86acdf94382f4u64,
+    0xbe56a012b91e1808u64, 0xbe955088bcb5a209u64, 0xbff452bfed793f26u64, 0xc2d9bb293769154bu64,
+    0xc358973434287fe8u64, 0xc3922fa769a2e83cu64, 0xc3cc3bdc6eea2eb1u64, 0xc548c6b11d33172fu64,
+    0xc66648576f67b1a5u64, 0xc6eb259e772475c8u64, 0xc83e513ea1b7a128u64, 0xca6992e519a78985u64,
+    0xca9ab2701c9aa81bu64, 0xcae3ec6191402713u64, 0xcb5d0779751b0c2bu64, 0xcd42326b6c24cb0eu64,
+    0xce2f9f1c3aeba901u64, 0xce82bcc13c5649fau64, 0xd151c2100e71455bu64, 0xd17b392feb1e0fe6u64,
+    0xd1c6c076ac3fd910u64, 0xd2ff523ae3f23607u64, 0xd30c04a5f2586e4fu64, 0xd388d8dbc65e2dcbu64,
+    0xd571e3dc9532c905u64, 0xd5830390d36ee60eu64, 0xd6120d1b80de5feau64, 0xd79987a3abf61d2du64,
+    0xd89ef3a8c30d1ba7u64, 0xd924059c5749c4c1u64, 0xda4dd6055b75ae43u64, 0xdaaca2a2c8c1fb04u64,
+    0xdab5b6a991a03e4bu64, 0xdb27ab6a4a6379d5u64, 0xdda7e56980356920u64, 0xde035bfb30988c0au64,
+    0xe02ac5f848d395d8u64, 0xe0724b3421984e49u64, 0xe139441eed44b3d4u64, 0xe210655c824cfb2fu64,
+    0xe21e6fa7a57304e2u64, 0xe2276359bb5e6007u64, 0xe24990064fed4a91u64, 0xe2d13039d5f9c6a6u64,
+    0xe364c75ced9b53a7u64, 0xe4f010aefd867566u64, 0xe505bd1df7964bfcu64, 0xe5394b6d65186d70u64,
+    0xe5937c9dd5edd306u64, 0xe72f76507222e3bbu64, 0xe7571f86aa06f160u64, 0xe779d032af3fc8c8u64,
+    0xe79e065446760ac3u64, 0xe8f10f26141749ddu64, 0xe8f8dc2ca192d30cu64, 0xe8f97382b03240a1u64,
+    0xe9d32123513c4d0du64, 0xec3a4c069e71cb0eu64, 0xee2a44e1f54f5e5au64, 0xeee4f782117a3096u64,
+    0xef8ea76db306cad4u64, 0xefc2cb9c2b40f3ffu64, 0xf02385c19b529325u64, 0xf08a42c3c040e908u64,
+    0xf1084016618f3ec0u64, 0xf162e5606a687206u64, 0xf1762ae45609273bu64, 0xf1d277eeafe62810u64,
+    0xf1f206f6027db529u64, 0xf28b599c33eda89fu64, 0xf2d71f1fc49f0d35u64, 0xf3c6b09362953438u64,
+    0xf3ee1d3b0fcfec0cu64, 0xf423d4e1d688cb0eu64, 0xf46b1f18665c4236u64, 0xf4792febab30b80cu64,
+    0xf5434d796d0f975au64, 0xf55c421c9eccc012u64, 0xf70ae71daf8a1bd6u64, 0xf711255aedfe2d0du64,
+    0xfaa4899494a281ecu64, 0xfba69c4970d7ad9du64, 0xfbce25936c716309u64, 0xfc0fb9c317b6c16bu64,
+    0xfc12b1cef363afa7u64, 0xfcd1ef949cf886f1u64, 0xfde0b578d38fc5a1u64, 0xfde26f7b21c28506u64,
+    0xff00aac3cfaafcfeu64, 0xffc496b47872d42fu64, 0xffe35ea7abb29bbbu64, 0xffed385aa352ef27u64,
+]
+
+/// Returns whether `id` (first 8 bytes LE of a feature pubkey) is a known Agave 4.5.2 feature gate.
+pub fn is_known_agave_feature(id: u64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = EPC_KNOWN_FEATURE_IDS.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = EPC_KNOWN_FEATURE_IDS[mid]
+        if cur == id { return true }
+        if cur < id { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+/// Extracts the 64-bit feature ID (first 8 bytes LE) from a Solana feature gate pubkey.
+pub fn feature_id_of_key(k: Key) -> u64 {
+    std.bytes.load_u64_le(k.bytes, 0)
+}
+
+/// An active feature gate and the slot at which it was activated.
+@derive(Copy, Eq, Show)
+pub struct FeatureActivation {
+    id: u64
+    slot: u64
+}
+
+pub fn feature_activated_slot(active: [FeatureActivation], id: u64) -> Option<u64> {
+    for fa in active {
+        if fa.id == id { return .Some(fa.slot) }
+    }
+    .None
+}
+
+pub fn feature_is_active(active: [FeatureActivation], id: u64) -> bool {
+    feature_activated_slot(active, id) is .Some(_)
+}
+
+pub fn feature_new_warmup_cooldown_rate_epoch(
+    active: [FeatureActivation],
+    schedule: EpochSchedule,
+) -> Option<u64> {
+    match feature_activated_slot(active, FEAT_REDUCE_STAKE_WARMUP_COOLDOWN) {
+        .Some(act_slot) => .Some(schedule.get_epoch(act_slot)),
+        .None => .None,
+    }
+}
+
+priv fn epc_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0x65, 0x70, 0x63, 0x5f, 0x73, 0x76, 0x6d, 0x5f, 0x34, 0x35, 0x32, 0x5f, 0x6b, 0x65, 0x79, 0x07])
+}
+
+priv fn epc_f64_pos_inf() -> f64 {
+    std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+}
+
+priv fn epc_has_u64(xs: [u64], target: u64) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 2. `SlotParams` & `SlotParamsArchive` (`runtime/src/slot_params.rs`)
+// ---------------------------------------------------------------------------
+
+/// Runtime slot timing, cost-tracker limits, PER store budget, and VAT burn per epoch.
+@derive(Copy, Show)
+pub struct SlotParams {
+    ns_per_slot: u64
+    slots_per_year: f64
+    account_cost: u64
+    block_cost: u64
+    allocated_data_size: u64
+    stores_per_block: u64
+    vat_to_burn_per_epoch: u64
+}
+
+pub fn SlotParams.legacy() -> SlotParams {
+    SlotParams {
+        ns_per_slot: 400_000_000,
+        slots_per_year: 78_892_314.984,
+        account_cost: 24_000_000,
+        block_cost: 60_000_000,
+        allocated_data_size: 100_000_000,
+        stores_per_block: 4_096,
+        vat_to_burn_per_epoch: 1_600_000_000,
+    }
+}
+
+pub fn SlotParams.ms350() -> SlotParams {
+    SlotParams {
+        ns_per_slot: 350_000_000,
+        slots_per_year: 90_162_645.696,
+        account_cost: 21_000_000,
+        block_cost: 52_500_000,
+        allocated_data_size: 87_500_000,
+        stores_per_block: 3_584,
+        vat_to_burn_per_epoch: 1_400_000_000,
+    }
+}
+
+pub fn SlotParams.ms300() -> SlotParams {
+    SlotParams {
+        ns_per_slot: 300_000_000,
+        slots_per_year: 105_189_753.312,
+        account_cost: 18_000_000,
+        block_cost: 45_000_000,
+        allocated_data_size: 75_000_000,
+        stores_per_block: 3_072,
+        vat_to_burn_per_epoch: 1_200_000_000,
+    }
+}
+
+pub fn SlotParams.ms250() -> SlotParams {
+    SlotParams {
+        ns_per_slot: 250_000_000,
+        slots_per_year: 126_227_703.974,
+        account_cost: 15_000_000,
+        block_cost: 37_500_000,
+        allocated_data_size: 62_500_000,
+        stores_per_block: 2_560,
+        vat_to_burn_per_epoch: 1_000_000_000,
+    }
+}
+
+pub fn SlotParams.ms200() -> SlotParams {
+    SlotParams {
+        ns_per_slot: 200_000_000,
+        slots_per_year: 157_784_629.968,
+        account_cost: 12_000_000,
+        block_cost: 30_000_000,
+        allocated_data_size: 50_000_000,
+        stores_per_block: 2_048,
+        vat_to_burn_per_epoch: 800_000_000,
+    }
+}
+
+/// Builds baseline `SlotParams` from `ns_per_slot` matching Agave `conformance/src/block.rs`
+/// (`slots_per_year = SECONDS_PER_YEAR * 1e9 / ns_per_slot`, yielding `+inf` when `ns_per_slot == 0`).
+pub fn SlotParams.baseline(ns_per_slot: u64) -> SlotParams {
+    let base = SlotParams.legacy()
+    let spy = if ns_per_slot == 0 {
+        epc_f64_pos_inf()
+    } else {
+        (SECONDS_PER_YEAR_F64 * 1_000_000_000.0) / ns_per_slot.to_f64()
+    }
+    SlotParams {
+        ns_per_slot,
+        slots_per_year: spy,
+        account_cost: base.account_cost,
+        block_cost: base.block_cost,
+        allocated_data_size: base.allocated_data_size,
+        stores_per_block: base.stores_per_block,
+        vat_to_burn_per_epoch: base.vat_to_burn_per_epoch,
+    }
+}
+
+/// Returns `(account_cost, block_cost, allocated_data_size)` scaled for `raise_block_limits_to_100m`.
+pub fn SlotParams.cost_limits(p: SlotParams, raise_100m: bool) -> (u64, u64, u64) {
+    if raise_100m {
+        (
+            p.account_cost.saturating_mul(100) / 60,
+            p.block_cost.saturating_mul(100) / 60,
+            p.allocated_data_size,
+        )
+    } else {
+        (p.account_cost, p.block_cost, p.allocated_data_size)
+    }
+}
+
+@derive(Copy, Show)
+pub struct SlotParamsTransition {
+    effective_slot: u64
+    params: SlotParams
+}
+
+/// Sorted archive of `(effective_slot, SlotParams)` transitions (always includes slot 0 baseline).
+pub struct SlotParamsArchive {
+    transitions: Vec<SlotParamsTransition>
+}
+
+/// Exact Agave `SlotParamsArchive::new(feature_set, epoch_schedule, baseline_params)`.
+pub fn build_slot_params_archive(
+    active: [FeatureActivation],
+    schedule: EpochSchedule,
+    baseline: SlotParams,
+) -> SlotParamsArchive {
+    let trans: Vec<SlotParamsTransition> = [SlotParamsTransition { effective_slot: 0, params: baseline }]
+    let earliest = std.u64.MAX
+    // Walk shortest-to-longest (200ms -> 250ms -> 300ms -> 350ms), matching Agave `.rev()`.
+    let gates: [(u64, SlotParams); 4] = [
+        (FEAT_SLOT_200MS, SlotParams.ms200()),
+        (FEAT_SLOT_250MS, SlotParams.ms250()),
+        (FEAT_SLOT_300MS, SlotParams.ms300()),
+        (FEAT_SLOT_350MS, SlotParams.ms350()),
+    ]
+    for g in gates {
+        let fid = g.0
+        let gp = g.1
+        if gp.ns_per_slot > baseline.ns_per_slot {
+            continue
+        }
+        let .Some(act_slot) = feature_activated_slot(active, fid) else {
+            continue
+        }
+        let act_epoch = schedule.get_epoch(act_slot)
+        let eff_slot = schedule.get_first_slot_in_epoch(act_epoch.saturating_add(1))
+        if eff_slot < earliest {
+            let replaced = false
+            let i: u64 = 0
+            while i < trans.len() {
+                if trans[i].effective_slot == eff_slot {
+                    trans[i].params = gp
+                    replaced = true
+                    break
+                }
+                i += 1
+            }
+            if !replaced {
+                trans.push(SlotParamsTransition { effective_slot: eff_slot, params: gp })
+            }
+            earliest = eff_slot
+        }
+    }
+    trans.sort_by({ a, b =>
+        if a.effective_slot < b.effective_slot { .Less }
+        else if a.effective_slot > b.effective_slot { .Greater }
+        else { .Equal }
+    })
+    SlotParamsArchive { transitions: move trans }
+}
+
+/// The slot time that the chain's history begins with, for a state that comes out of a snapshot. A snapshot holds the slot time of its own
+/// slot only. Once a shorter one is in effect, Agave takes the one of the genesis (`Bank::snapshot_restore_slot_params_baseline`): the
+/// years before the change were not shorter than they were. The genesis of mainnet says 400 ms.
+pub fn restored_baseline_ns_per_slot(active: [FeatureActivation], schedule: EpochSchedule, slot: u64, ns_per_slot: u64) -> u64 {
+    let genesis = SlotParams.legacy().ns_per_slot
+    for id in [FEAT_SLOT_350MS, FEAT_SLOT_300MS, FEAT_SLOT_250MS, FEAT_SLOT_200MS] {
+        let .Some(activated) = feature_activated_slot(active, id) else { continue }
+        if schedule.get_first_slot_in_epoch(schedule.get_epoch(activated).saturating_add(1)) <= slot { return genesis }
+    }
+    ns_per_slot
+}
+
+/// Returns the `SlotParams` effective at `slot`.
+pub fn SlotParamsArchive.params_at_slot(ar: view SlotParamsArchive, slot: u64) -> SlotParams {
+    let out = if ar.transitions.is_empty() { SlotParams.legacy() } else { ar.transitions[0].params }
+    for t in ar.transitions {
+        if t.effective_slot <= slot {
+            out = t.params
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Returns `slots_per_year` for `epoch` (`params_at_slot(first_slot_in_epoch(epoch)).slots_per_year`).
+pub fn SlotParamsArchive.slots_per_year_for_epoch(
+    ar: view SlotParamsArchive,
+    schedule: EpochSchedule,
+    epoch: u64,
+) -> f64 {
+    let first_slot = schedule.get_first_slot_in_epoch(epoch)
+    ar.params_at_slot(first_slot).slots_per_year
+}
+
+/// Exact Agave `Bank::slot_range_duration_in_years(start_slot, end_slot)` over `[start_slot, end_slot)`.
+pub fn SlotParamsArchive.slot_range_duration_in_years(
+    ar: view SlotParamsArchive,
+    start_slot: u64,
+    end_slot: u64,
+) -> f64 {
+    if start_slot >= end_slot { return 0.0 }
+    let cursor = start_slot
+    let params = if ar.transitions.is_empty() { SlotParams.legacy() } else { ar.transitions[0].params }
+    let duration = 0.0
+    for t in ar.transitions {
+        if t.effective_slot <= start_slot {
+            params = t.params
+            continue
+        }
+        if t.effective_slot >= end_slot {
+            break
+        }
+        duration = duration + (t.effective_slot - cursor).to_f64() / params.slots_per_year
+        cursor = t.effective_slot
+        params = t.params
+    }
+    duration + (end_slot - cursor).to_f64() / params.slots_per_year
+}
+
+// ---------------------------------------------------------------------------
+// 3. Epoch Inflation Rewards (Float & SIMD-0607 / SIMD-0550 Integer)
+// ---------------------------------------------------------------------------
+
+priv fn epc_inflation_start_slot_aligned(
+    active: [FeatureActivation],
+    schedule: EpochSchedule,
+) -> u64 {
+    let start_slot: u64 = 0
+    if feature_is_active(active, FEAT_FULL_INFLATION_VOTE) {
+        if feature_activated_slot(active, FEAT_FULL_INFLATION_ENABLE) is .Some(s) {
+            start_slot = s
+        }
+    } else if feature_activated_slot(active, FEAT_PICO_INFLATION) is .Some(s) {
+        start_slot = s
+    }
+    let ep = schedule.get_epoch(start_slot).saturating_sub(1)
+    schedule.get_first_slot_in_epoch(ep)
+}
+
+priv fn epc_integer_inflation_rate_between(
+    ar: view SlotParamsArchive,
+    anchor_rate: u64,
+    start_slot: u64,
+    end_slot: u64,
+    taper_pct: u64,
+) -> Option<u64> {
+    if start_slot > end_slot { return .None }
+    let rate = anchor_rate
+    let cursor = start_slot
+    for t in ar.transitions {
+        if t.effective_slot <= start_slot { continue }
+        if t.effective_slot >= end_slot { break }
+        let slots = t.effective_slot - cursor
+        let ns = ar.params_at_slot(cursor).ns_per_slot
+        rate = inflation_decayed_rate_u64(rate, taper_pct, 100, ns, slots)?
+        cursor = t.effective_slot
+    }
+    if cursor < end_slot {
+        let slots = end_slot - cursor
+        let ns = ar.params_at_slot(cursor).ns_per_slot
+        rate = inflation_decayed_rate_u64(rate, taper_pct, 100, ns, slots)?
+    }
+    .Some(rate)
+}
+
+/// Exact Agave `Bank::integer_inflation_rate` (SIMD-0607 + SIMD-0550).
+pub fn calculate_integer_inflation_rate(
+    active: [FeatureActivation],
+    schedule: EpochSchedule,
+    ar: view SlotParamsArchive,
+    bank_epoch: u64,
+) -> Option<u64> {
+    let start_slot = epc_inflation_start_slot_aligned(active, schedule)
+    let end_slot = schedule.get_first_slot_in_epoch(bank_epoch)
+    if feature_activated_slot(active, FEAT_DOUBLE_DISINFLATION_RATE) is .Some(dd_slot) {
+        let anchor_slot = std.num.min(dd_slot, end_slot)
+        let r1 = epc_integer_inflation_rate_between(ar, INFLATION_INITIAL_RATE, start_slot, anchor_slot, 15)?
+        let anchor_rate = std.num.max(r1, INFLATION_TERMINAL_RATE)
+        let r2 = epc_integer_inflation_rate_between(ar, anchor_rate, anchor_slot, end_slot, 30)?
+        .Some(std.num.max(r2, INFLATION_TERMINAL_RATE))
+    } else {
+        let r = epc_integer_inflation_rate_between(ar, INFLATION_INITIAL_RATE, start_slot, end_slot, 15)?
+        .Some(std.num.max(r, INFLATION_TERMINAL_RATE))
+    }
+}
+
+/// Exact Agave `Bank::calculate_epoch_inflation_rewards(capitalization, target_epoch)`.
+/// `bank_epoch` is `self.epoch()` (used for `slot_in_year_for_inflation` / `integer_inflation_rate`);
+/// `target_epoch` is the epoch whose slot count & `slots_per_year` scale the reward (either
+/// `rewarded_epoch` for Tower rewards or `bank_epoch` for `EpochInflationAccountState`).
+pub fn calculate_epoch_inflation_rewards(
+    active: [FeatureActivation],
+    inflation: InflationParams,
+    schedule: EpochSchedule,
+    ar: view SlotParamsArchive,
+    bank_epoch: u64,
+    capitalization: u64,
+    target_epoch: u64,
+) -> u64 {
+    if feature_is_active(active, FEAT_REMOVE_RUNTIME_FLOAT_OPS) {
+        let .Some(rate) = calculate_integer_inflation_rate(active, schedule, ar, bank_epoch) else {
+            return 0
+        }
+        let first_slot = schedule.get_first_slot_in_epoch(target_epoch)
+        let ns = ar.params_at_slot(first_slot).ns_per_slot
+        let slots_in_ep = schedule.get_slots_in_epoch(target_epoch)
+        return inflation_epoch_reward_integer(capitalization, rate, slots_in_ep, ns) ?? 0u64
+    }
+    let start_slot = epc_inflation_start_slot_aligned(active, schedule)
+    let end_slot = schedule.get_first_slot_in_epoch(bank_epoch)
+    let slot_in_year = ar.slot_range_duration_in_years(start_slot, end_slot)
+    let validator_rate = inflation_validator_rate_f64(inflation, slot_in_year)
+    let spy = ar.slots_per_year_for_epoch(schedule, target_epoch)
+    let epoch_dur = schedule.get_slots_in_epoch(target_epoch).to_f64() / spy
+    let raw = validator_rate * capitalization.to_f64() * epoch_dur
+    if std.f64.is_nan(raw) || raw <= 0.0 { return 0 }
+    if !std.f64.is_finite(raw) { return std.u64.MAX }
+    std.f64.trunc(raw).to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Pending Feature Activations (SIMD-0437 / SIMD-0438 / Inflation / Slot-Time)
+// ---------------------------------------------------------------------------
+
+/// Result of `compute_and_apply_new_feature_activations`.
+pub struct FeatureActivationResult {
+    active_features: Vec<FeatureActivation>
+    newly_activated: Vec<u64>
+    inflation: InflationParams
+    burn_percent: u8
+    slot_params_archive: SlotParamsArchive
+    cap: u64
+}
+
+/// Exact Agave `Bank::compute_and_apply_new_feature_activations`:
+/// 1. Scans `Store` for known Agave 4.5.2 feature accounts not yet in `active_features`.
+///    - If `data[0] == 0` (`activated_at == None`): activates at `slot`, adds to `newly_activated`,
+///      writes `[1, slot LE u64]` back to the feature account.
+///    - If `data[0] == 1` (`activated_at == Some(act_slot)` with `slot >= act_slot`): adds to
+///      `active_features` at `act_slot` (without adding to `newly_activated`).
+/// 2. Applies SIMD-0437 (`6333, 5080, 2575, 1322, 696`) and SIMD-0438 (`6960`) rent updates
+///    for `newly_activated` gates and writes `SysvarRent` via `update_sysvar_account_cap`.
+/// 3. Applies `pico_inflation`, `full_inflation`, `remove_runtime_float_ops`, and
+///    `double_disinflation_rate` inflation updates for `newly_activated` gates.
+/// 4. Rebuilds `SlotParamsArchive` from the updated active feature set.
+pub fn compute_and_apply_new_feature_activations(
+    mut store: Store,
+    slot: u64,
+    cap: u64,
+    schedule: EpochSchedule,
+    baseline_params: SlotParams,
+    initial_active: [FeatureActivation],
+    initial_inflation: InflationParams,
+    initial_burn_percent: u8,
+) -> FeatureActivationResult {
+    let at: Vec<u64> = []
+    for i in 0..store.kept.len() {
+        let acc: view Account = store.kept[i].account
+        if acc.lamports == 0 || acc.owner != FEATURE_PROGRAM_ID { continue }
+        if store.place(store.kept[i].key) == i { at.push(i) }
+    }
+    activate_new_features(mut store, at, slot, cap, schedule, baseline_params, initial_active, initial_inflation, initial_burn_percent)
+}
+
+/// `compute_and_apply_new_feature_activations` for the feature accounts that lie at `features_at`.
+priv fn activate_new_features(
+    mut store: Store,
+    features_at: [u64],
+    slot: u64,
+    cap: u64,
+    schedule: EpochSchedule,
+    baseline_params: SlotParams,
+    initial_active: [FeatureActivation],
+    initial_inflation: InflationParams,
+    initial_burn_percent: u8,
+) -> FeatureActivationResult {
+    let active: Vec<FeatureActivation> = Vec.with_capacity(initial_active.len() + 8)
+    for fa in initial_active { active.push(fa) }
+    let newly_activated: Vec<u64> = []
+    let pending_keys: Vec<(Key, u64)> = []
+
+    for i in features_at {
+        let k = store.kept[i].key
+        let acc: view Account = store.kept[i].account
+        if acc.data.len() < 9 { continue }
+        let fid = feature_id_of_key(k)
+        if !is_known_agave_feature(fid) { continue }
+        if feature_is_active(active, fid) { continue }
+        let tag = acc.data[0]
+        if tag == 0u8 {
+            pending_keys.push((k, fid))
+            active.push(FeatureActivation { id: fid, slot })
+            newly_activated.push(fid)
+        } else if tag == 1u8 {
+            let act_slot = std.bytes.load_u64_le(acc.data, 1)
+            if slot >= act_slot {
+                active.push(FeatureActivation { id: fid, slot: act_slot })
+            }
+        }
+    }
+
+    // Write `Feature { activated_at: Some(slot) }` to each newly activated feature account.
+    for pair in pending_keys {
+        let fk = pair.0
+        store.require_known(fk, slot, "epoch_change.activate_new_features")
+        if store.account(fk) is .Some(acc) {
+            if acc.data.len() >= 9 {
+                acc.data[0] = 1u8
+                acc.data.put_u64_le(1, slot)
+                store.put_at(fk, move acc, slot)
+            }
+        }
+    }
+
+    let next_cap = cap
+    store.require_known(RENT, slot, "epoch_change.activate_new_features")
+    let rent = read_rent_sysvar_raw(store)
+    let rent_gates: [(u64, u64); 5] = [
+        (FEAT_SET_LPB_6333, 6_333u64),
+        (FEAT_SET_LPB_5080, 5_080u64),
+        (FEAT_SET_LPB_2575, 2_575u64),
+        (FEAT_SET_LPB_1322, 1_322u64),
+        (FEAT_SET_LPB_696, 696u64),
+    ]
+    for rg in rent_gates {
+        if epc_has_u64(newly_activated, rg.0) {
+            rent.lamports_per_byte_year = rg.1
+            next_cap = update_sysvar_account_with_rent(
+                mut store,
+                slot,
+                next_cap,
+                RENT,
+                RENT_BYTES,
+                encode_rent(rent),
+                true,
+                rent,
+            )
+        }
+    }
+    if epc_has_u64(newly_activated, FEAT_SET_LPB_6960) {
+        rent.lamports_per_byte_year = 6_960u64
+        next_cap = update_sysvar_account_with_rent(
+            mut store,
+            slot,
+            next_cap,
+            RENT,
+            RENT_BYTES,
+            encode_rent(rent),
+            true,
+            rent,
+        )
+    }
+
+    let inflation = initial_inflation
+    let burn_percent = initial_burn_percent
+    if epc_has_u64(newly_activated, FEAT_PICO_INFLATION) {
+        inflation = InflationParams.pico()
+        burn_percent = 50u8
+    }
+    // Check full_inflation pair: enabled iff both vote and enable are active, and at least one is newly activated.
+    if feature_is_active(active, FEAT_FULL_INFLATION_VOTE)
+        && feature_is_active(active, FEAT_FULL_INFLATION_ENABLE)
+        && (epc_has_u64(newly_activated, FEAT_FULL_INFLATION_ENABLE)
+            || epc_has_u64(newly_activated, FEAT_FULL_INFLATION_VOTE))
+    {
+        inflation = InflationParams.full()
+        burn_percent = 50u8
+    }
+    if epc_has_u64(newly_activated, FEAT_REMOVE_RUNTIME_FLOAT_OPS) {
+        inflation.initial = 0.08
+    }
+    if epc_has_u64(newly_activated, FEAT_DOUBLE_DISINFLATION_RATE) {
+        inflation.taper = 0.30
+    }
+
+    let archive = build_slot_params_archive(active, schedule, baseline_params)
+
+    FeatureActivationResult {
+        active_features: move active,
+        newly_activated: move newly_activated,
+        inflation,
+        burn_percent,
+        slot_params_archive: move archive,
+        cap: next_cap,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Stakes Cache, `calculate_activated_stake`, SIMD-0599 Eviction, SIMD-0357 VAT
+// ---------------------------------------------------------------------------
+
+/// Scans `Store` for live `StakeStateV2::Stake` delegations (`lamports > 0`, `owner == STAKE_PROGRAM_ID`,
+/// `data.len() >= 197`, tag `2u32`), optionally excluding SIMD-0599 inert delegations (`remove_inert_at_epoch`).
+/// Returns `(live_delegations, evicted_inert_keys)`.
+pub fn load_live_stake_delegations(
+    store: Store,
+    epoch: u64,
+    stake_history: view StakeHistoryData,
+    new_rate_epoch: Option<u64>,
+    remove_inactive_stakes: bool,
+    in_epoch_rewards_period: bool,
+) -> (Vec<LiveStakeDelegation>, Vec<Key>) {
+    let live: Vec<LiveStakeDelegation> = []
+    let evicted: Vec<Key> = []
+    for i in 0..store.kept.len() {
+        let acc: view Account = store.kept[i].account
+        if acc.lamports == 0 || acc.owner != STAKE_PROGRAM_ID { continue }
+        let k = store.kept[i].key
+        if store.place(k) != i { continue }
+        let .Some(del) = decode_stake_account_delegation(acc.data) else { continue }
+        if remove_inactive_stakes {
+            let inactive_now = is_stake_delegation_inert(del, epoch, stake_history, new_rate_epoch)
+            let drop_it = inactive_now && (
+                !in_epoch_rewards_period
+                    || is_stake_delegation_inert(del, epoch.saturating_sub(1), stake_history, new_rate_epoch)
+            )
+            if drop_it {
+                evicted.push(k)
+                continue
+            }
+        }
+        live.push(LiveStakeDelegation {
+            stake_pubkey: k,
+            lamports: acc.lamports,
+            data_len: acc.data.len(),
+            delegation: del,
+        })
+    }
+    (move live, move evicted)
+}
+
+/// Reads the live vote accounts at `votes_at` (`lamports > 0`, `owner == VOTE`), those of a valid initialized size,
+/// and populates each vote account's `stake` from `delegated_stakes_by_vote`.
+priv fn load_live_vote_snapshots(
+    store: Store,
+    votes_at: [u64],
+    delegated_stakes_by_vote: view std.SecureMap<Key, u64>,
+) -> Vec<EpochVoteSnapshot> {
+    let out: Vec<EpochVoteSnapshot> = Vec.with_capacity(votes_at.len())
+    for i in votes_at {
+        let k = store.kept[i].key
+        let acc: view Account = store.kept[i].account
+        let st = delegated_stakes_by_vote.get(k) ?? 0u64
+        if decode_epoch_vote_snapshot(k, acc, st) is .Some(snap) {
+            out.push(move snap)
+        }
+    }
+    out
+}
+
+/// Exact Agave `VoteAccounts::clone_and_filter_for_vat` (SIMD-0357):
+/// Keeps vote accounts with `has_bls_pubkey && stake > 0 && available_balance >= min_balance`,
+/// where `available_balance = lamports - pending_delegator_rewards` when `block_revenue_sharing` is active.
+/// If more than `max_vote_accounts` qualify, drops EVERY account with `stake <= floor_stake`
+/// where `floor_stake` is the `max_vote_accounts`-th largest stake (0-indexed).
+pub fn filter_vote_accounts_for_vat(
+    votes: [EpochVoteSnapshot],
+    max_vote_accounts: u64,
+    minimum_vote_account_balance: u64,
+    block_revenue_sharing: bool,
+) -> Vec<EpochVoteSnapshot> {
+    if max_vote_accounts == 0 { return [] }
+    let valid_idx: Vec<u64> = Vec.with_capacity(votes.len())
+    let i: u64 = 0
+    while i < votes.len() {
+        let v: view EpochVoteSnapshot = votes[i]
+        let avail = if block_revenue_sharing {
+            v.lamports.saturating_sub(v.pending_delegator_rewards)
+        } else {
+            v.lamports
+        }
+        if v.has_bls_pubkey && v.stake != 0 && avail >= minimum_vote_account_balance {
+            valid_idx.push(i)
+        }
+        i += 1
+    }
+    if valid_idx.len() > max_vote_accounts {
+        let stakes: Vec<u64> = Vec.with_capacity(valid_idx.len())
+        for vi in valid_idx { stakes.push(votes[vi].stake) }
+        stakes.sort_by({ a, b =>
+            if b < a { .Less } else if b > a { .Greater } else { .Equal }
+        })
+        let floor_stake = stakes[max_vote_accounts]
+        let kept: Vec<EpochVoteSnapshot> = Vec.with_capacity(max_vote_accounts)
+        for vi in valid_idx {
+            if votes[vi].stake > floor_stake {
+                kept.push(votes[vi].clone_snap())
+            }
+        }
+        return kept
+    }
+    let out: Vec<EpochVoteSnapshot> = Vec.with_capacity(valid_idx.len())
+    for vi in valid_idx {
+        out.push(votes[vi].clone_snap())
+    }
+    out
+}
+
+/// Exact Agave `Bank::maybe_burn_vat_from_staked_accounts` (SIMD-0357):
+/// When `alpenglow` is active, debits `vat_to_burn_per_epoch` from every filtered vote account,
+/// credits `total_vat` to `INCINERATOR`, and marks `incinerator_touched = true` unconditionally
+/// (so `run_incinerator` burns both collected VAT and any pre-existing incinerator lamports).
+pub fn burn_vat_from_staked_accounts(
+    mut store: Store,
+    slot: u64,
+    alpenglow: bool,
+    filtered_votes: [EpochVoteSnapshot],
+    vat_to_burn_per_epoch: u64,
+) -> (u64, bool) {
+    if !alpenglow { return (0u64, false) }
+    let total_vat: u64 = 0
+    for v in filtered_votes {
+        store.require_known(v.vote_pubkey, slot, "epoch_change.burn_vat")
+        if store.account(v.vote_pubkey) is .Some(acc) {
+            let debit = std.num.min(acc.lamports, vat_to_burn_per_epoch)
+            acc.lamports = acc.lamports - debit
+            total_vat = total_vat.saturating_add(debit)
+            store.put_at(v.vote_pubkey, move acc, slot)
+        }
+    }
+    store.require_known(INCINERATOR, slot, "epoch_change.burn_vat")
+    let incin = match store.account(INCINERATOR) {
+        .Some(a) => move a,
+        .None => Account { owner: SYSTEM, lamports: 0, data: [], executable: false },
+    }
+    incin.lamports = incin.lamports.saturating_add(total_vat)
+    store.put_at(INCINERATOR, move incin, slot)
+    (total_vat, true)
+}
+
+/// Exact Agave `Bank::update_stake_history`: writes `SysvarStakeHistory` zero-padded to 16,392 bytes
+/// with rent top-up and capitalization update.
+pub fn update_stake_history_sysvar(
+    mut store: Store,
+    slot: u64,
+    cap: u64,
+    stake_history: view StakeHistoryData,
+) -> u64 {
+    store.require_known(STAKE_HISTORY, slot, "epoch_change.update_stake_history")
+    update_sysvar_account_cap(
+        mut store,
+        slot,
+        cap,
+        STAKE_HISTORY,
+        STAKE_HISTORY_BYTES,
+        encode_stake_history(stake_history),
+        true,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 6. Main Public Entrypoints: `process_new_epoch` & `prepare_and_distribute_epoch_rewards`
+// ---------------------------------------------------------------------------
+
+/// One epoch entry in `epoch_stakes` (`epoch -> Vec<EpochVoteSnapshot>`).
+pub struct EpochStakesEntry {
+    epoch: u64
+    votes: Vec<EpochVoteSnapshot>
+}
+
+/// Lookup helper for `epoch_stakes` slice.
+pub fn find_epoch_stakes(entries: [EpochStakesEntry], epoch: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].epoch == epoch { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Full input context for `process_new_epoch` (usable directly by `full_replay.blood` and `runner.mjs`).
+pub struct EpochChangeContext {
+    slot: u64
+    parent_slot: u64
+    block_height: u64
+    parent_capitalization: u64
+    parent_blockhash: Key
+    ns_per_slot: u64
+    schedule: EpochSchedule
+    active_features: Vec<FeatureActivation>
+    inflation: InflationParams
+    burn_percent: u8
+    epoch_stakes: Vec<EpochStakesEntry>
+    pre_evicted_inert_stakes: Vec<Key>
+}
+
+/// Complete output state produced by `process_new_epoch`.
+pub struct EpochChangeOutcome {
+    capitalization: u64
+    active_features: Vec<FeatureActivation>
+    newly_activated_features: Vec<u64>
+    inflation: InflationParams
+    burn_percent: u8
+    slot_params: SlotParams
+    stake_history: StakeHistoryData
+    filtered_distribution_votes: Vec<EpochVoteSnapshot>
+    leader_schedule_epoch: u64
+    rewards_state: EpochRewardsRuntimeState
+    total_epoch_rewards: u64
+    total_vat_burned: u64
+    incinerator_touched: bool
+    evicted_inert_stakes: Vec<Key>
+    commissions: Vec<(Key, u64, u64, bool)> = []
+    comm_bps_entries: Vec<(Key, u16)> = []
+}
+
+/// Exact Agave 4.5.2 `Bank::process_new_epoch` (`runtime/src/bank.rs:1900-1991`):
+/// 1. `compute_and_apply_new_feature_activations` (feature accounts, SIMD-0437/0438 `SysvarRent`,
+///    inflation gates, `SlotParamsArchive`).
+/// 2. `calculate_activated_stake` for `parent_epoch` -> updates `StakeHistory`, builds
+///    `RewardEpochDelegatedStakes` (`parent_epoch`), refreshes vote stakes for `current_epoch`,
+///    collects SIMD-0599 inert delegations (capped at `MAX_INERT_STAKES_REMOVED_PER_EPOCH`).
+/// 3. SIMD-0357 `filter_vote_accounts_for_vat` using `rent(3762) + (vat if alpenglow else 0)`.
+/// 4. If `is_alpenglow_or_migration_epoch(rewarded_epoch)`: filters & writes
+///    `REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT` (`lamports = rent(80_016)`).
+/// 5. Computes `epoch_inflation_rewards` (from `EpochInflationAccountState` when Alpenglow/Migration,
+///    else `calculate_epoch_inflation_rewards`) and runs `calculate_epoch_rewards_pure`.
+/// 6. `update_epoch_stakes` + `burn_vat_from_staked_accounts` (VAT debit -> `INCINERATOR`).
+/// 7. `begin_partitioned_rewards` (commission payouts, SIMD-0123 V4 sweep, `SysvarEpochRewards`).
+/// 8. If `alpenglow`: `EpochInflationAccountState::new_epoch_update_account` at
+///    `VOTE_REWARD_ACCOUNT_ADDR` using `parent_capitalization + total_epoch_rewards`.
+pub fn process_new_epoch(mut store: Store, ctx: EpochChangeContext) -> EpochChangeOutcome {
+    let pool = StrictWorkerPool.start_inline()
+    let out = process_new_epoch_in(mut pool, mut store, ctx)
+    StrictWorkerPool.shutdown(move pool)
+    out
+}
+
+/// `process_new_epoch` with its passes over the accounts and the stakes shared out over the threads of `pool`.
+pub fn process_new_epoch_in(mut pool: StrictWorkerPool, mut store: Store, ctx: EpochChangeContext) -> EpochChangeOutcome {
+    let current_epoch = ctx.schedule.get_epoch(ctx.slot)
+    let parent_epoch = ctx.schedule.get_epoch(ctx.parent_slot)
+    let rewarded_epoch = parent_epoch
+    let baseline = SlotParams.baseline(ctx.ns_per_slot)
+
+    // Where the feature, vote and stake accounts lie. The steps below write to accounts but forget none, so the places stay right.
+    let features_at: Vec<u64> = []
+    let votes_at: Vec<u64> = []
+    let stakes_at: Vec<u64> = []
+    let accounts = EpochWork.over_accounts(.Places, store)
+    for part in pool.epoch_pass(mut store, mut accounts) {
+        for i in part.features { features_at.push(i) }
+        for i in part.votes { votes_at.push(i) }
+        for i in part.stakes_at { stakes_at.push(i) }
+    }
+
+    // Step 1: Feature activations (must run before stake/VAT/rewards calculations).
+    let feat_res = activate_new_features(
+        mut store,
+        features_at,
+        ctx.slot,
+        ctx.parent_capitalization,
+        ctx.schedule,
+        baseline,
+        ctx.active_features,
+        ctx.inflation,
+        ctx.burn_percent,
+    )
+    let cap = feat_res.cap
+    let active = move feat_res.active_features
+    let newly_activated = move feat_res.newly_activated
+    let inflation = feat_res.inflation
+    let burn_percent = feat_res.burn_percent
+    let archive = move feat_res.slot_params_archive
+    let cur_slot_params = archive.params_at_slot(ctx.slot)
+
+    let is_alpenglow_feat = feature_is_active(active, FEAT_ALPENGLOW)
+    let custom_comm = feature_is_active(active, FEAT_CUSTOM_COMMISSION_COLLECTOR)
+    let block_rev = feature_is_active(active, FEAT_BLOCK_REVENUE_SHARING)
+    let remove_inert = feature_is_active(active, FEAT_REMOVE_INACTIVE_STAKES)
+    let relax_min_bal = feature_is_active(active, FEAT_RELAX_POST_EXEC_MIN_BALANCE)
+    let new_rate_epoch = feature_new_warmup_cooldown_rate_epoch(active, ctx.schedule)
+
+    // Step 2: Load current StakeHistory & live stake delegations (excluding any pre-evicted inert stakes).
+    store.require_known(STAKE_HISTORY, ctx.slot, "epoch_change.process_new_epoch")
+    let stake_history = match store.sysvar(STAKE_HISTORY) {
+        .Some(raw) => decode_stake_history(raw),
+        .None => StakeHistoryData.empty(),
+    }
+    let work = EpochWork.over_stakes(move stakes_at)
+    for ek in ctx.pre_evicted_inert_stakes { work.skip.insert(ek, true) }
+    work.epoch = parent_epoch
+    work.history = move stake_history
+    work.new_rate_epoch = new_rate_epoch
+    work.remove_inert = remove_inert
+
+    // `calculate_activated_stake` for `parent_epoch`:
+    let sh_entry = StakeHistoryEntry.zero()
+    let eff_places: std.SecureMap<Key, u64> = std.SecureMap.with_key(epc_sip_key())
+    let eff_by_vote: Vec<(Key, u64)> = []
+    let inert_evicted: Vec<Key> = []
+    for ek in ctx.pre_evicted_inert_stakes { inert_evicted.push(ek) }
+    let boundary_inert_count: u64 = 0
+
+    let read = pool.epoch_pass(mut store, mut work)
+    for part in mut read {
+        sh_entry = StakeHistoryEntry.sat_add(sh_entry, part.sum)
+        for k in part.inert {
+            if boundary_inert_count < MAX_INERT_STAKES_REMOVED_PER_EPOCH {
+                inert_evicted.push(k)
+                boundary_inert_count += 1
+            }
+        }
+        for pair in part.by_vote { epoch_add_by_vote(mut eff_places, mut eff_by_vote, pair.0, pair.1) }
+        work.stakes.push(std.mem.take(mut part.stakes))
+    }
+    work.history.add(parent_epoch, sh_entry)
+    work.pieces = work.stakes.len()
+
+    // `refresh_vote_accounts` for `current_epoch` using updated `stake_history`.
+    let next_by_vote: std.SecureMap<Key, u64> = std.SecureMap.with_key(epc_sip_key())
+    work.pass = .Refresh
+    work.epoch = current_epoch
+    for part in pool.epoch_pass(mut store, mut work) {
+        for pair in part.by_vote { next_by_vote.insert(pair.0, (next_by_vote.get(pair.0) ?? 0u64).saturating_add(pair.1)) }
+    }
+    let unfiltered_dist_votes = load_live_vote_snapshots(store, votes_at, next_by_vote)
+    if store.strict_unknown {
+        for pair in eff_by_vote {
+            store.require_known(pair.0, ctx.slot, "epoch_change.stake_voter")
+        }
+        for uv in unfiltered_dist_votes {
+            store.require_known(uv.node_pubkey, ctx.slot, "epoch_change.vote_collectors")
+            store.require_known(uv.inflation_rewards_collector, ctx.slot, "epoch_change.vote_collectors")
+            store.require_known(uv.block_revenue_collector, ctx.slot, "epoch_change.vote_collectors")
+        }
+    }
+    let all_cached_vote_keys: Vec<Key> = Vec.with_capacity(unfiltered_dist_votes.len())
+    for uv in unfiltered_dist_votes { all_cached_vote_keys.push(uv.vote_pubkey) }
+
+    // Step 3: SIMD-0357 VAT filter.
+    store.require_known(RENT, ctx.slot, "epoch_change.process_new_epoch")
+    let vote_rent_min = store_rent_raw(store, VOTE_STATE_V4_SIZE)
+    let min_vat_balance = if is_alpenglow_feat {
+        vote_rent_min.saturating_add(cur_slot_params.vat_to_burn_per_epoch)
+    } else {
+        vote_rent_min
+    }
+    let filtered_dist_votes = filter_vote_accounts_for_vat(
+        unfiltered_dist_votes,
+        MAX_ALPENGLOW_VOTE_ACCOUNTS,
+        min_vat_balance,
+        block_rev,
+    )
+
+    // Step 4: `RewardEpochDelegatedStakes::set` if Alpenglow or Migration epoch.
+    store.require_known(GENESIS_CERTIFICATE_ACCOUNT, ctx.slot, "epoch_change.process_new_epoch")
+    let reds_entries: Vec<(Key, u64)> = []
+    if is_alpenglow_or_migration_epoch(store, ctx.schedule, rewarded_epoch) {
+        store.require_known(REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT, ctx.slot, "epoch_change.process_new_epoch")
+        for fv in filtered_dist_votes {
+            let place = eff_places.get(fv.vote_pubkey) ?? NO_PLACE
+            reds_entries.push((fv.vote_pubkey, if place == NO_PLACE { 0u64 } else { eff_by_vote[place].1 }))
+        }
+        let reds_tmp = RewardEpochDelegatedStakesData { epoch: rewarded_epoch, entries: move reds_entries }
+        let reds_bytes = encode_reward_epoch_delegated_stakes(reds_tmp)
+        let reds_lamports = std.num.max(1u64, store_rent_raw(store, REWARD_EPOCH_DELEGATED_STAKES_MAX_BYTES))
+        cap = store_account_and_update_cap(
+            mut store,
+            ctx.slot,
+            cap,
+            REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT,
+            Account { owner: SYSTEM, lamports: reds_lamports, data: move reds_bytes, executable: false },
+        )
+        reds_entries = move reds_tmp.entries
+    } else {
+        reds_entries = move eff_by_vote
+    }
+    let reds = RewardEpochDelegatedStakesData { epoch: rewarded_epoch, entries: move reds_entries }
+
+    // Step 5: Compute `epoch_inflation_rewards` & `calculate_epoch_rewards_pure`.
+    let ag_kind = detect_alpenglow_epoch_kind(store, ctx.schedule, rewarded_epoch)
+    let epoch_inflation_rewards: u64 = if !(ag_kind is .Tower) {
+        store.require_known(VOTE_REWARD_ACCOUNT_ADDR, ctx.slot, "epoch_change.process_new_epoch")
+        let from_acct: Option<u64> = match store.account(VOTE_REWARD_ACCOUNT_ADDR) {
+            .Some(acc) => {
+                if acc.lamports > 0 {
+                    match decode_epoch_inflation_state(acc.data) {
+                        .Some(st) => {
+                            if st.current.epoch == rewarded_epoch {
+                                .Some(st.current.max_possible_validator_reward)
+                            } else if st.prev is .Some(p) {
+                                if p.epoch == rewarded_epoch { .Some(p.max_possible_validator_reward) } else { .None }
+                            } else {
+                                .None
+                            }
+                        },
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+        match from_acct {
+            .Some(v) => v,
+            .None => calculate_epoch_inflation_rewards(
+                active,
+                inflation,
+                ctx.schedule,
+                archive,
+                current_epoch,
+                cap,
+                rewarded_epoch,
+            ),
+        }
+    } else {
+        calculate_epoch_inflation_rewards(
+            active,
+            inflation,
+            ctx.schedule,
+            archive,
+            current_epoch,
+            cap,
+            rewarded_epoch,
+        )
+    }
+
+    let snapshot_votes: Vec<EpochVoteSnapshot> = match find_epoch_stakes(ctx.epoch_stakes, rewarded_epoch) {
+        .Some(idx) => epoch_votes_copy(ctx.epoch_stakes[idx].votes),
+        .None => [],
+    }
+    let rewarded_votes: Vec<EpochVoteSnapshot> = match find_epoch_stakes(ctx.epoch_stakes, current_epoch) {
+        .Some(idx) => epoch_votes_copy(ctx.epoch_stakes[idx].votes),
+        .None => [],
+    }
+
+    // Build delayed validator commission map (`snapshot_votes -> rewarded_votes -> filtered_dist_votes`)
+    // for the rewards in a block's `BACC` record and in `POST /replay/rewards/<epoch>`.
+    let comm_bps_map: std.SecureMap<Key, u16> = std.SecureMap.with_key_and_capacity(
+        epc_sip_key(),
+        filtered_dist_votes.len() + rewarded_votes.len() + 64,
+    )
+    let comm_bps_keys: Vec<Key> = Vec.with_capacity(filtered_dist_votes.len() + rewarded_votes.len())
+    for v in filtered_dist_votes {
+        if !comm_bps_map.contains(v.vote_pubkey) { comm_bps_keys.push(v.vote_pubkey) }
+        comm_bps_map.insert(v.vote_pubkey, v.commission_bps)
+    }
+    for v in rewarded_votes {
+        if !comm_bps_map.contains(v.vote_pubkey) { comm_bps_keys.push(v.vote_pubkey) }
+        comm_bps_map.insert(v.vote_pubkey, v.commission_bps)
+    }
+    for v in snapshot_votes {
+        if !comm_bps_map.contains(v.vote_pubkey) { comm_bps_keys.push(v.vote_pubkey) }
+        comm_bps_map.insert(v.vote_pubkey, v.commission_bps)
+    }
+    let comm_bps_entries: Vec<(Key, u16)> = Vec.with_capacity(comm_bps_keys.len())
+    for vk in comm_bps_keys {
+        if comm_bps_map.get_cloned(vk) is .Some(bps) {
+            comm_bps_entries.push((vk, bps))
+        }
+    }
+
+    // With Alpenglow every stake is worked out on its own. Before it, all points have to be known first.
+    let calc = if ag_kind is .Alpenglow { .. } {
+        work.pass = .Rewards
+        work.epoch = rewarded_epoch
+        work.rewards = .Some(EpochRewardInputs {
+            rent: read_rent_sysvar_raw(store),
+            snapshot_votes: move snapshot_votes,
+            rewarded_votes: move rewarded_votes,
+            dist_votes: epoch_votes_copy(filtered_dist_votes),
+            inflation_rewards: epoch_inflation_rewards,
+            kind: ag_kind,
+            reds: RewardEpochDelegatedStakesData { epoch: reds.epoch, entries: reds.entries.clone() },
+            adjust_for_rent: relax_min_bal,
+            custom_commission_collector: custom_comm,
+            block_revenue_sharing: block_rev,
+        })
+        epoch_rewards_of(pool.epoch_pass(mut store, mut work), epoch_inflation_rewards)
+    } else {
+        let stake_delegations: Vec<LiveStakeDelegation> = []
+        for piece in work.stakes { for sd in piece { stake_delegations.push(sd) } }
+        calculate_epoch_rewards_pure(
+            stake_delegations,
+            read_rent_sysvar_raw(store),
+            work.history,
+            snapshot_votes,
+            rewarded_votes,
+            filtered_dist_votes,
+            rewarded_epoch,
+            epoch_inflation_rewards,
+            ag_kind,
+            reds,
+            new_rate_epoch,
+            relax_min_bal,
+            custom_comm,
+            block_rev,
+            remove_inert,
+        )
+    }
+    let stake_history = move work.history
+
+    // Step 6: `update_epoch_stakes` + `maybe_burn_vat_from_staked_accounts`.
+    let leader_schedule_epoch = ctx.schedule.get_leader_schedule_epoch(ctx.slot)
+    let (vat_burned, vat_incin) = if find_epoch_stakes(ctx.epoch_stakes, leader_schedule_epoch) is .None {
+        burn_vat_from_staked_accounts(
+            mut store,
+            ctx.slot,
+            is_alpenglow_feat,
+            filtered_dist_votes,
+            cur_slot_params.vat_to_burn_per_epoch,
+        )
+    } else {
+        (0u64, false)
+    }
+
+    // Step 7: `begin_partitioned_rewards` (immediate vote commissions, SIMD-0123 sweep, SysvarEpochRewards).
+    let (rt_state, total_epoch_rewards, cap_after_per, per_incin) = begin_partitioned_rewards(
+        mut store,
+        ctx.slot,
+        ctx.block_height,
+        current_epoch,
+        ctx.schedule,
+        ctx.parent_blockhash,
+        cur_slot_params.stores_per_block,
+        calc,
+        reds,
+        all_cached_vote_keys,
+        custom_comm,
+        block_rev,
+        relax_min_bal,
+        cap,
+    )
+    cap = cap_after_per
+
+    // Step 8: `EpochInflationAccountState::new_epoch_update_account` (when `alpenglow` is active).
+    if is_alpenglow_feat {
+        store.require_known(VOTE_REWARD_ACCOUNT_ADDR, ctx.slot, "epoch_change.process_new_epoch")
+        let prev_state: Option<EpochInflationState> = match store.account(VOTE_REWARD_ACCOUNT_ADDR) {
+            .Some(acc) => {
+                if acc.lamports > 0 {
+                    match decode_epoch_inflation_state(acc.data) {
+                        .Some(s) => .Some(s.current),
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+        let next_cap_basis = ctx.parent_capitalization.saturating_add(total_epoch_rewards)
+        let max_val_reward = calculate_epoch_inflation_rewards(
+            active,
+            inflation,
+            ctx.schedule,
+            archive,
+            current_epoch,
+            next_cap_basis,
+            current_epoch,
+        )
+        let next_infl_acct = EpochInflationAccountState {
+            current: EpochInflationState {
+                max_possible_validator_reward: max_val_reward,
+                slots_per_epoch: ctx.schedule.slots_per_epoch,
+                epoch: current_epoch,
+            },
+            prev: prev_state,
+        }
+        let infl_bytes = encode_epoch_inflation_state(next_infl_acct)
+        let infl_lamports = std.num.max(1u64, store_rent_raw(store, infl_bytes.len()))
+        cap = store_account_and_update_cap(
+            mut store,
+            ctx.slot,
+            cap,
+            VOTE_REWARD_ACCOUNT_ADDR,
+            Account { owner: SYSTEM, lamports: infl_lamports, data: move infl_bytes, executable: false },
+        )
+    }
+
+    EpochChangeOutcome {
+        capitalization: cap,
+        active_features: move active,
+        newly_activated_features: move newly_activated,
+        inflation,
+        burn_percent,
+        slot_params: cur_slot_params,
+        stake_history: move stake_history,
+        filtered_distribution_votes: move filtered_dist_votes,
+        leader_schedule_epoch,
+        rewards_state: move rt_state,
+        total_epoch_rewards,
+        total_vat_burned: vat_burned,
+        incinerator_touched: vat_incin || per_incin,
+        evicted_inert_stakes: move inert_evicted,
+        commissions: move calc.commissions,
+        comm_bps_entries: move comm_bps_entries,
+    }
+}
+
+/// Input context for same-epoch / snapshot-restored partitioned rewards distribution.
+pub struct EpochRewardsDistributionContext {
+    slot: u64
+    block_height: u64
+    capitalization: u64
+    schedule: EpochSchedule
+    active_features: Vec<FeatureActivation>
+    epoch_stakes: Vec<EpochStakesEntry>
+    pre_evicted_inert_stakes: Vec<Key>
+}
+
+/// Output of `prepare_and_distribute_epoch_rewards`.
+pub struct EpochRewardsDistributionOutcome {
+    capitalization: u64
+    rewards_state: EpochRewardsRuntimeState
+    did_run: bool
+    comm_bps_entries: Vec<(Key, u16)> = []
+}
+
+/// Recalculates active partitioned rewards (from `SysvarEpochRewards`) and distributes the current
+/// block's partition if `block_height >= distribution_starting_block_height`.
+/// Used on same-epoch blocks after snapshot restore or conformance fixture boot.
+pub fn prepare_and_distribute_epoch_rewards(
+    mut store: Store,
+    ctx: EpochRewardsDistributionContext,
+) -> EpochRewardsDistributionOutcome {
+    store.require_known(REWARDS, ctx.slot, "epoch_change.prepare_and_distribute_epoch_rewards")
+    let er_active = match store.account(REWARDS) {
+        .Some(a) => match decode_epoch_rewards_sysvar(a.data) {
+            .Some(er) => a.lamports > 0 && er.active,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !er_active {
+        return EpochRewardsDistributionOutcome {
+            capitalization: ctx.capitalization,
+            rewards_state: EpochRewardsRuntimeState.inactive(),
+            did_run: false,
+        }
+    }
+
+    let current_epoch = ctx.schedule.get_epoch(ctx.slot)
+    let rewarded_epoch = current_epoch.saturating_sub(1)
+    let lse = ctx.schedule.get_leader_schedule_epoch(ctx.slot)
+    let new_rate_epoch = feature_new_warmup_cooldown_rate_epoch(ctx.active_features, ctx.schedule)
+    let adjust_for_rent = feature_is_active(ctx.active_features, FEAT_RELAX_POST_EXEC_MIN_BALANCE)
+    let custom_comm = feature_is_active(ctx.active_features, FEAT_CUSTOM_COMMISSION_COLLECTOR)
+    let block_rev = feature_is_active(ctx.active_features, FEAT_BLOCK_REVENUE_SHARING)
+    let remove_inert = feature_is_active(ctx.active_features, FEAT_REMOVE_INACTIVE_STAKES)
+
+    store.require_known(STAKE_HISTORY, ctx.slot, "epoch_change.prepare_and_distribute_epoch_rewards")
+    store.require_known(GENESIS_CERTIFICATE_ACCOUNT, ctx.slot, "epoch_change.prepare_and_distribute_epoch_rewards")
+    store.require_known(REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT, ctx.slot, "epoch_change.prepare_and_distribute_epoch_rewards")
+    store.require_known(RENT, ctx.slot, "epoch_change.prepare_and_distribute_epoch_rewards")
+    let stake_history = match store.sysvar(STAKE_HISTORY) {
+        .Some(raw) => decode_stake_history(raw),
+        .None => StakeHistoryData.empty(),
+    }
+    let pre_evict_set: std.SecureMap<Key, bool> = std.SecureMap.with_key(epc_sip_key())
+    for ek in ctx.pre_evicted_inert_stakes { pre_evict_set.insert(ek, true) }
+
+    let stake_delegations: Vec<LiveStakeDelegation> = []
+    for i in 0..store.kept.len() {
+        let acc: view Account = store.kept[i].account
+        if acc.lamports == 0 || acc.owner != STAKE_PROGRAM_ID { continue }
+        let k = store.kept[i].key
+        if store.place(k) != i || pre_evict_set.contains(k) { continue }
+        if decode_stake_account_delegation(acc.data) is .Some(del) {
+            stake_delegations.push(LiveStakeDelegation {
+                stake_pubkey: k,
+                lamports: acc.lamports,
+                data_len: acc.data.len(),
+                delegation: del,
+            })
+        }
+    }
+
+    let snapshot_votes: Vec<EpochVoteSnapshot> = match find_epoch_stakes(ctx.epoch_stakes, rewarded_epoch) {
+        .Some(idx) => {
+            let v: Vec<EpochVoteSnapshot> = Vec.with_capacity(ctx.epoch_stakes[idx].votes.len())
+            for item in ctx.epoch_stakes[idx].votes { v.push(item.clone_snap()) }
+            move v
+        },
+        .None => [],
+    }
+    let rewarded_votes: Vec<EpochVoteSnapshot> = match find_epoch_stakes(ctx.epoch_stakes, current_epoch) {
+        .Some(idx) => {
+            let v: Vec<EpochVoteSnapshot> = Vec.with_capacity(ctx.epoch_stakes[idx].votes.len())
+            for item in ctx.epoch_stakes[idx].votes { v.push(item.clone_snap()) }
+            move v
+        },
+        .None => [],
+    }
+    let dist_votes: Vec<EpochVoteSnapshot> = match find_epoch_stakes(ctx.epoch_stakes, lse) {
+        .Some(idx) => {
+            let v: Vec<EpochVoteSnapshot> = Vec.with_capacity(ctx.epoch_stakes[idx].votes.len())
+            for item in ctx.epoch_stakes[idx].votes { v.push(item.clone_snap()) }
+            move v
+        },
+        .None => [],
+    }
+
+    let comm_bps_map: std.SecureMap<Key, u16> = std.SecureMap.with_key_and_capacity(
+        epc_sip_key(),
+        dist_votes.len() + rewarded_votes.len() + 64,
+    )
+    let comm_bps_keys: Vec<Key> = Vec.with_capacity(dist_votes.len() + rewarded_votes.len())
+    for v in dist_votes {
+        if !comm_bps_map.contains(v.vote_pubkey) { comm_bps_keys.push(v.vote_pubkey) }
+        comm_bps_map.insert(v.vote_pubkey, v.commission_bps)
+    }
+    for v in rewarded_votes {
+        if !comm_bps_map.contains(v.vote_pubkey) { comm_bps_keys.push(v.vote_pubkey) }
+        comm_bps_map.insert(v.vote_pubkey, v.commission_bps)
+    }
+    for v in snapshot_votes {
+        if !comm_bps_map.contains(v.vote_pubkey) { comm_bps_keys.push(v.vote_pubkey) }
+        comm_bps_map.insert(v.vote_pubkey, v.commission_bps)
+    }
+    let comm_bps_entries: Vec<(Key, u16)> = Vec.with_capacity(comm_bps_keys.len())
+    for vk in comm_bps_keys {
+        if comm_bps_map.get_cloned(vk) is .Some(bps) {
+            comm_bps_entries.push((vk, bps))
+        }
+    }
+
+    let rt_state = recalculate_partitioned_rewards_if_active(
+        store,
+        current_epoch,
+        ctx.schedule,
+        stake_delegations,
+        stake_history,
+        snapshot_votes,
+        rewarded_votes,
+        dist_votes,
+        new_rate_epoch,
+        adjust_for_rent,
+        custom_comm,
+        block_rev,
+        remove_inert,
+    )
+
+    let next_cap = distribute_partitioned_epoch_rewards(
+        mut store,
+        ctx.slot,
+        ctx.block_height,
+        current_epoch,
+        adjust_for_rent,
+        block_rev,
+        mut rt_state,
+        ctx.capitalization,
+    )
+
+    EpochRewardsDistributionOutcome {
+        capitalization: next_cap,
+        rewards_state: move rt_state,
+        did_run: true,
+        comm_bps_entries: move comm_bps_entries,
+    }
+}

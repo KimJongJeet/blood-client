@@ -1,0 +1,2053 @@
+/// Native Solana Vote Program (`Vote111111111111111111111111111111111111111`), Agave v4.5.2 parity.
+///
+/// Implements all 20 `VoteInstruction` variants (`0..=19`), `VoteStateV4` (SIMD-0185) serialization and
+/// auto-conversion from `V1_14_11` / `V3` with rent-checked realloc to 3,762 bytes, Tower & Timely Vote
+/// Credits consensus accounting, SIMD-0232 custom commission collectors, SIMD-0291 basis-point commissions,
+/// SIMD-0387 BLS12-381 proof-of-possession verification (RFC 9380 `BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`),
+/// and SIMD-0464 `InitializeAccountV2`.
+namespace svm
+
+// ============================================================================
+// Public Constants, Feature Gates & Data Types
+// ============================================================================
+
+/// Exact on-chain byte size of `VoteStateV4` (and `VoteStateV3`).
+pub const VOTE_STATE_V4_SIZE: u64 = 3762
+
+/// Base compute units charged on every Vote Program invocation.
+pub const VOTE_DEFAULT_CU: u64 = 2100
+
+/// Additional compute units charged before BLS12-381 proof-of-possession verification (SIMD-0387).
+pub const VOTE_BLS_POP_CU: u64 = 34_500
+
+/// Sentinel marker for Alpenglow migration / compact `None` root slot (`u64::MAX`).
+pub const VOTE_AG_MIGRATION_MARKER: u64 = std.u64.MAX
+
+/// Feature-gate configuration governing Vote Program behavior (Agave v4.5.2).
+@derive(Copy, Eq, Show)
+pub struct VoteFeatures {
+    deprecate_legacy_vote_ixs: bool = false
+    alpenglow_migration_succeeded: bool = false
+    bls_pubkey_management: bool = true
+    custom_commission_collector: bool = true
+    block_revenue_sharing: bool = false
+    vote_account_initialize_v2: bool = false
+}
+
+/// One landed tower vote with its vote latency, voted slot, and confirmation count.
+@derive(Copy, Eq, Show)
+pub struct VoteLanded {
+    latency: u8
+    slot: u64
+    conf: u32
+}
+
+/// One entry in `VoteStateV4.epoch_credits`: `(epoch, credits, prev_credits)`.
+@derive(Copy, Eq, Show)
+pub struct VoteEpochCredit {
+    epoch: u64
+    credits: u64
+    prev_credits: u64
+}
+
+/// One entry in `VoteStateV4.authorized_voters` (stored strictly ascending by unique `epoch`).
+@derive(Copy, Eq)
+pub struct VoteAuthorizedVoter {
+    epoch: u64
+    pubkey: Key
+}
+
+/// Most recent timestamp submitted with a vote (`BlockTimestamp`).
+@derive(Copy, Eq, Show)
+pub struct VoteBlockTimestamp {
+    slot: u64
+    timestamp: i64
+}
+
+/// In-memory representation of Agave v4.5.2 `VoteStateV4` (discriminant tag `3`).
+pub struct VoteStateV4 {
+    node_pubkey: Key
+    authorized_withdrawer: Key
+    inflation_rewards_collector: Key
+    block_revenue_collector: Key
+    inflation_rewards_commission_bps: u16
+    block_revenue_commission_bps: u16
+    pending_delegator_rewards: u64
+    bls_pubkey_compressed: Option<[u8; 48]>
+    votes: Vec<VoteLanded>
+    root_slot: Option<u64>
+    authorized_voters: Vec<VoteAuthorizedVoter>
+    epoch_credits: Vec<VoteEpochCredit>
+    last_timestamp: VoteBlockTimestamp
+}
+
+// ============================================================================
+// Private Constants & Error Codes
+// ============================================================================
+
+priv const VOTE_PACKET_LIMIT: u64 = 1232
+priv const VOTE_MAX_LOCKOUT_HISTORY: u64 = 31
+priv const VOTE_MAX_EPOCH_CREDITS_HISTORY: u64 = 64
+priv const VOTE_CREDITS_GRACE_SLOTS: u8 = 2
+priv const VOTE_CREDITS_MAX_PER_SLOT: u8 = 16
+priv const VOTE_PRIOR_VOTERS_ITEMS: u64 = 32
+priv const VOTE_PRIOR_VOTERS_BUF_BYTES: u64 = 32 * 48
+
+/// First-8-byte LE `u64` feature IDs matching Agave v4.5.2 / `protosol` conformance fixtures.
+priv const VOTE_FEAT_ALPENGLOW: u64 = 0xb251_3619_e40f_ef85
+priv const VOTE_FEAT_DEPRECATE_LEGACY_IXS: u64 = 0xc392_2fa7_69a2_e83c
+priv const VOTE_FEAT_BLS_PUBKEY_MGMT: u64 = 0xe249_9006_4fed_4a91
+priv const VOTE_FEAT_CUSTOM_COLLECTOR: u64 = 0x1dd8_741c_cebe_f821
+priv const VOTE_FEAT_BLOCK_REV_SHARING: u64 = 0x4adf_a8e9_0824_109b
+priv const VOTE_FEAT_INIT_V2: u64 = 0x3519_33dc_2048_6107
+
+/// Builtin `InstructionError` numbers not already named in `wrong.blood`.
+priv const VOTE_ALREADY_INITIALIZED: Wrong = Wrong { number: 8, code: 0 }
+priv const VOTE_UNINITIALIZED: Wrong = Wrong { number: 9, code: 0 }
+priv const VOTE_NOT_RENT_EXEMPT: Wrong = Wrong { number: 43, code: 0 }
+
+/// Exact `VoteError` custom error codes (`InstructionError::Custom(0..=20)`).
+priv const VOTE_ERR_TOO_OLD: Wrong = custom(0)
+priv const VOTE_ERR_SLOTS_MISMATCH: Wrong = custom(1)
+priv const VOTE_ERR_SLOT_HASH_MISMATCH: Wrong = custom(2)
+priv const VOTE_ERR_EMPTY_SLOTS: Wrong = custom(3)
+priv const VOTE_ERR_TIMESTAMP_TOO_OLD: Wrong = custom(4)
+priv const VOTE_ERR_TOO_SOON_REAUTH: Wrong = custom(5)
+priv const VOTE_ERR_LOCKOUT_CONFLICT: Wrong = custom(6)
+priv const VOTE_ERR_NEW_LOCKOUT_MISMATCH: Wrong = custom(7)
+priv const VOTE_ERR_SLOTS_NOT_ORDERED: Wrong = custom(8)
+priv const VOTE_ERR_CONFS_NOT_ORDERED: Wrong = custom(9)
+priv const VOTE_ERR_ZERO_CONFS: Wrong = custom(10)
+priv const VOTE_ERR_CONF_TOO_LARGE: Wrong = custom(11)
+priv const VOTE_ERR_ROOT_ROLLBACK: Wrong = custom(12)
+priv const VOTE_ERR_CONF_ROLLBACK: Wrong = custom(13)
+priv const VOTE_ERR_SLOT_SMALLER_ROOT: Wrong = custom(14)
+priv const VOTE_ERR_TOO_MANY_VOTES: Wrong = custom(15)
+priv const VOTE_ERR_ALL_FILTERED: Wrong = custom(16)
+priv const VOTE_ERR_ROOT_DIFF_FORK: Wrong = custom(17)
+priv const VOTE_ERR_ACTIVE_CLOSE: Wrong = custom(18)
+priv const VOTE_ERR_ASSERTION_FAILED: Wrong = custom(20)
+
+/// Builds a `VoteFeatures` struct from an explicit list of active first-8-byte LE feature IDs.
+/// Starts with all feature gates disabled and enables only those present in `features`.
+pub fn vote_features_from_list(features: [u64]) -> VoteFeatures {
+    let f = VoteFeatures {
+        deprecate_legacy_vote_ixs: false,
+        alpenglow_migration_succeeded: false,
+        bls_pubkey_management: false,
+        custom_commission_collector: false,
+        block_revenue_sharing: false,
+        vote_account_initialize_v2: false,
+    }
+    for id in features {
+        if id == VOTE_FEAT_ALPENGLOW { f.alpenglow_migration_succeeded = true }
+        else if id == VOTE_FEAT_DEPRECATE_LEGACY_IXS { f.deprecate_legacy_vote_ixs = true }
+        else if id == VOTE_FEAT_BLS_PUBKEY_MGMT { f.bls_pubkey_management = true }
+        else if id == VOTE_FEAT_CUSTOM_COLLECTOR { f.custom_commission_collector = true }
+        else if id == VOTE_FEAT_BLOCK_REV_SHARING { f.block_revenue_sharing = true }
+        else if id == VOTE_FEAT_INIT_V2 { f.vote_account_initialize_v2 = true }
+    }
+    f
+}
+
+/// Returns the Agave v4.5.2 mainnet default `VoteFeatures` snapshot.
+pub fn vote_features_mainnet() -> VoteFeatures {
+    VoteFeatures {
+        deprecate_legacy_vote_ixs: false,
+        alpenglow_migration_succeeded: false,
+        bls_pubkey_management: true,
+        custom_commission_collector: true,
+        block_revenue_sharing: false,
+        vote_account_initialize_v2: false,
+    }
+}
+
+// ============================================================================
+// BLS12-381 Proof-of-Possession Verification (RFC 9380 G2 SSWU_RO + blst parity)
+// ============================================================================
+
+/// Domain separation tag for BLS12-381 G2 Proof-of-Possession (`solana-bls-signatures`).
+priv const VOTE_BLS_POP_DST: str = "BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_"
+
+/// BLS12-381 G1 generator `(x, y)` in plain (non-Montgomery) 6-limb LE form.
+priv const VOTE_BLS_G1_GEN_X: [u64; 6] = [
+    0xfb3af00adb22c6bb, 0x6c55e83ff97a1aef, 0xa14e3a3f171bac58,
+    0xc3688c4f9774b905, 0x2695638c4fa9ac0f, 0x17f1d3a73197d794,
+]
+priv const VOTE_BLS_G1_GEN_Y: [u64; 6] = [
+    0x0caa232946c5e7e1, 0xd03cc744a2888ae4, 0x00db18cb2c04b3ed,
+    0xfcf5e095d5d00af6, 0xa09e30ed741d8ae4, 0x08b3f481e3aaa0f1,
+]
+
+/// Isogenous curve E2': `y^2 = x^3 + A'*x + B'` where `A' = 240*i`, `B' = 1012*(1 + i)` (Montgomery form).
+priv const VOTE_BLS_APRIME_E2: BlsFp2 = BlsFp2 {
+    c0: BLS_ZERO,
+    c1: [0xe53a000003135242, 0x01080c0fdef80285, 0xe7889edbe340f6bd, 0x0b51375126310601, 0x02d6985717c744ab, 0x1220b4e979ea5467],
+}
+priv const VOTE_BLS_MINUS_APRIME_E2: BlsFp2 = BlsFp2 {
+    c0: BLS_ZERO,
+    c1: [0xd4c4fffffcec5869, 0x1da3f3eed25bfd79, 0x7fa833c5136fff67, 0x59261433cd540cbd, 0x48450f5f2b84682c, 0x07e05d00bf959233],
+}
+priv const VOTE_BLS_BPRIME_E2: BlsFp2 = BlsFp2 {
+    c0: [0x22ea00000cf89db2, 0x6ec832df71380aa4, 0x6e1b94403db5a66e, 0x75bf3c53a79473ba, 0x3dd3a569412c0a34, 0x125cdb5e74dc4fd1],
+    c1: [0x22ea00000cf89db2, 0x6ec832df71380aa4, 0x6e1b94403db5a66e, 0x75bf3c53a79473ba, 0x3dd3a569412c0a34, 0x125cdb5e74dc4fd1],
+}
+/// SSWU non-square parameter `Z = -2 - i` in Montgomery form.
+priv const VOTE_BLS_SSWU_Z: BlsFp2 = BlsFp2 {
+    c0: [0x87ebfffffff9555c, 0x656fffe5da8ffffa, 0x0fd0749345d33ad2, 0xd951e663066576f4, 0xde291a3d41e980d3, 0x0815664c7dfe040d],
+    c1: [0x43f5fffffffcaaae, 0x32b7fff2ed47fffd, 0x07e83a49a2e99d69, 0xeca8f3318332bb7a, 0xef148d1ea0f4c069, 0x040ab3263eff0206],
+}
+/// `Z * A' = 240 - 480*i` in Montgomery form.
+priv const VOTE_BLS_SSWU_ZXA: BlsFp2 = BlsFp2 {
+    c0: [0xe53a000003135242, 0x01080c0fdef80285, 0xe7889edbe340f6bd, 0x0b51375126310601, 0x02d6985717c744ab, 0x1220b4e979ea5467],
+    c1: [0xa989fffff9d8b0d2, 0x3b47e7dda4b7faf3, 0xff50678a26dffece, 0xb24c28679aa8197a, 0x908a1ebe5708d058, 0x0fc0ba017f2b2466],
+}
+
+/// 3-isogeny map coefficients from E2' to E2 in Montgomery form (exact `blst/src/map_to_g2.c` constants).
+priv const VOTE_BLS_ISO_X_NUM: [BlsFp2; 4] = [
+    BlsFp2 {
+        c0: [0x47f671c71ce05e62, 0x06dd57071206393e, 0x7c80cd2af3fd71a2, 0x048103ea9e6cd062, 0xc54516acc8d037f6, 0x13808f550920ea41],
+        c1: [0x47f671c71ce05e62, 0x06dd57071206393e, 0x7c80cd2af3fd71a2, 0x048103ea9e6cd062, 0xc54516acc8d037f6, 0x13808f550920ea41],
+    },
+    BlsFp2 {
+        c0: BLS_ZERO,
+        c1: [0x5fe55555554c71d0, 0x873fffdd236aaaa3, 0x6a6b4619b26ef918, 0x21c2888408874945, 0x2836cda7028cabc5, 0x0ac73310a7fd5abd],
+    },
+    BlsFp2 {
+        c0: [0x0a0c5555555971c3, 0xdb0c00101f9eaaae, 0xb1fb2f941d797997, 0xd3960742ef416e1c, 0xb70040e2c20556f4, 0x149d7861e581393b],
+        c1: [0xaff2aaaaaaa638e8, 0x439fffee91b55551, 0xb535a30cd9377c8c, 0x90e144420443a4a2, 0x941b66d3814655e2, 0x0563998853fead5e],
+    },
+    BlsFp2 {
+        c0: [0x40aac71c71c725ed, 0x190955557a84e38e, 0xd817050a8f41abc3, 0xd86485d4c87f6fb1, 0x696eb479f885d059, 0x198e1a74328002d2],
+        c1: BLS_ZERO,
+    },
+]
+priv const VOTE_BLS_ISO_X_DEN: [BlsFp2; 2] = [
+    BlsFp2 {
+        c0: BLS_ZERO,
+        c1: [0x1f3affffff13ab97, 0xf25bfc611da3ff3e, 0xca3757cb3819b208, 0x3e6427366f8cec18, 0x03977bc86095b089, 0x04f69db13f39a952],
+    },
+    BlsFp2 {
+        c0: [0x447600000027552e, 0xdcb8009a43480020, 0x6f7ee9ce4a6e8b59, 0xb10330b7c0a95bc6, 0x6140b1fcfb1e54b7, 0x0381be097f0bb4e1],
+        c1: [0x7588ffffffd8557d, 0x41f3ff646e0bffdf, 0xf7b1e8d2ac426aca, 0xb3741acd32dbb6f8, 0xe9daf5b9482d581f, 0x167f53e0ba7431b8],
+    },
+]
+priv const VOTE_BLS_ISO_Y_NUM: [BlsFp2; 4] = [
+    BlsFp2 {
+        c0: [0x96d8f684bdfc77be, 0xb530e4f43b66d0e2, 0x184a88ff379652fd, 0x57cb23ecfae804e1, 0x0fd2e39eada3eba9, 0x08c8055e31c5d5c3],
+        c1: [0x96d8f684bdfc77be, 0xb530e4f43b66d0e2, 0x184a88ff379652fd, 0x57cb23ecfae804e1, 0x0fd2e39eada3eba9, 0x08c8055e31c5d5c3],
+    },
+    BlsFp2 {
+        c0: BLS_ZERO,
+        c1: [0xbf0a71c71c91b406, 0x4d6d55d28b7638fd, 0x9d82f98e5f205aee, 0xa27aa27b1d1a18d5, 0x02c3b2b2d2938e86, 0x0c7d13420b09807f],
+    },
+    BlsFp2 {
+        c0: [0xd7f9555555531c74, 0x21cffff748daaaa8, 0x5a9ad1866c9bbe46, 0x4870a2210221d251, 0x4a0db369c0a32af1, 0x02b1ccc429ff56af],
+        c1: [0xe205aaaaaaac8e37, 0xfcdc000768795556, 0x0c96011a8a1537dd, 0x1c06a963f163406e, 0x010df44c82a881e6, 0x174f45260f808feb],
+    },
+    BlsFp2 {
+        c0: [0xa470bda12f67f35c, 0xc0fe38e23327b425, 0xc9d3d0f2c6f0678d, 0x1c55c9935b5a982e, 0x27f6c0e2f0746764, 0x117c5e6e28aa9054],
+        c1: BLS_ZERO,
+    },
+]
+priv const VOTE_BLS_ISO_Y_DEN: [BlsFp2; 3] = [
+    BlsFp2 {
+        c0: [0x0162fffffa765adf, 0x8f7bea480083fb75, 0x561b3c2259e93611, 0x11e19fc1a9c875d5, 0xca713efc00367660, 0x03c6a03d41da1151],
+        c1: [0x0162fffffa765adf, 0x8f7bea480083fb75, 0x561b3c2259e93611, 0x11e19fc1a9c875d5, 0xca713efc00367660, 0x03c6a03d41da1151],
+    },
+    BlsFp2 {
+        c0: BLS_ZERO,
+        c1: [0x5db0fffffd3b02c5, 0xd713f52358ebfdba, 0x5ea60761a84d161a, 0xbb2c75a34ea6c44a, 0x0ac6735921c1119b, 0x0ee3d913bdacfbf6],
+    },
+    BlsFp2 {
+        c0: [0x66b10000003affc5, 0xcb1400e764ec0030, 0xa73e5eb56fa5d106, 0x8984c913a0fe09a9, 0x11e10afb78ad7f13, 0x05429d0e3e918f52],
+        c1: [0x534dffffffc4aae6, 0x5397ff174c67ffcf, 0xbff273eb870b251d, 0xdaf2827152870915, 0x393a9cbaca9e2dc3, 0x14be74dbfaee5748],
+    },
+]
+
+priv fn vote_bls_g1_generator() -> BlsG1 {
+    BlsG1 { x: bls_enter(VOTE_BLS_G1_GEN_X), y: bls_enter(VOTE_BLS_G1_GEN_Y), z: BLS_ONE }
+}
+
+/// RFC 9380 `expand_message_xmd` (SHA-256) for `len_in_bytes = 256` (8 x 32-byte blocks).
+priv fn vote_bls_expand_xmd_256(msg: [u8], dst: [u8]) -> [u8; 256] {
+    let dst_prime: Vec<u8> = Vec.with_capacity_u8(64)
+    if dst.len() > 255 {
+        let ov = Vec.with_capacity_u8(17 + dst.len())
+        ov.push_str("H2C-OVERSIZE-DST-")
+        ov.push_bytes(dst)
+        let h = std.crypto.sha256(ov)
+        dst_prime.push_bytes(h)
+        dst_prime.push(32u8)
+    } else {
+        dst_prime.push_bytes(dst)
+        dst_prime.push(dst.len().to_u8())
+    }
+
+    // b_0 = SHA256(Z_pad(64) || msg || I2OSP(256, 2) || I2OSP(0, 1) || DST_prime)
+    let m0 = Vec.with_capacity_u8(64 + msg.len() + 3 + dst_prime.len())
+    m0.resize_u8(64, 0u8)
+    m0.push_bytes(msg)
+    m0.push(1u8) // 256 >> 8
+    m0.push(0u8) // 256 & 0xff
+    m0.push(0u8) // I2OSP(0, 1)
+    m0.push_bytes(dst_prime)
+    let b0 = std.crypto.sha256(m0)
+
+    let out: [u8; 256] = [0u8; 256]
+    let block_buf = Vec.with_capacity_u8(33 + dst_prime.len())
+    block_buf.resize_u8(33, 0u8)
+    block_buf.push_bytes(dst_prime)
+
+    // b_1 = SHA256(b_0 || 1 || DST_prime)
+    for j in 0..32 { block_buf[j] = b0[j] }
+    block_buf[32] = 1u8
+    let prev = std.crypto.sha256(block_buf)
+    for j in 0..32 { out[j] = prev[j] }
+
+    // b_i = SHA256((b_0 XOR b_{i-1}) || i || DST_prime) for i = 2..=8
+    for i in 2u64..9 {
+        for j in 0..32 { block_buf[j] = b0[j] ^ prev[j] }
+        block_buf[32] = i.to_u8()
+        prev = std.crypto.sha256(block_buf)
+        let off = (i - 1) * 32
+        for j in 0..32 { out[off + j] = prev[j] }
+    }
+    out
+}
+
+/// Converts a 64-byte big-endian unsigned integer into an `Fp` element in Montgomery form (`x * 2^384 mod p`).
+priv fn vote_bls_fp_from_be64(bytes: [u8], at: u64) -> [u64; 6] {
+    let low: [u64; 6] = [
+        std.bytes.load_u64_be(bytes, at + 56),
+        std.bytes.load_u64_be(bytes, at + 48),
+        std.bytes.load_u64_be(bytes, at + 40),
+        std.bytes.load_u64_be(bytes, at + 32),
+        std.bytes.load_u64_be(bytes, at + 24),
+        std.bytes.load_u64_be(bytes, at + 16),
+    ]
+    let high: [u64; 6] = [
+        std.bytes.load_u64_be(bytes, at + 8),
+        std.bytes.load_u64_be(bytes, at),
+        0, 0, 0, 0,
+    ]
+    // `bls_reduce` divides by R=2^384 mod p; two `bls_enter` calls multiply by R^2 to yield `x * R mod p`.
+    let t = bls_reduce(BlsWide { low, high })
+    bls_enter(bls_enter(t))
+}
+
+/// RFC 9380 Section 4.1 `sgn0` for `Fp2` (parity of `c0` if non-zero, else parity of `c1`, in plain form).
+priv fn vote_bls2_sgn0(a: BlsFp2) -> u64 {
+    let c0 = bls_leave(a.c0)
+    if !bls_is_zero(c0) { return c0[0] & 1 }
+    let c1 = bls_leave(a.c1)
+    c1[0] & 1
+}
+
+/// Simplified SWU map from `u in Fp2` onto the isogenous curve `E2': y^2 = x^3 + 240i*x + 1012(1+i)`.
+priv fn vote_bls_map_to_isogenous_e2(u: BlsFp2) -> BlsG2 {
+    let uu = bls2_square(u)
+    let zuu = bls2_mul(VOTE_BLS_SSWU_Z, uu)
+    let tv2 = bls2_add(bls2_square(zuu), zuu)
+    let x1n = bls2_mul(bls2_add(tv2, BLS2_ONE), VOTE_BLS_BPRIME_E2)
+    let x2n = bls2_mul(zuu, x1n)
+
+    let xd = bls2_mul(VOTE_BLS_MINUS_APRIME_E2, tv2)
+    if bls2_is_zero(xd) { xd = VOTE_BLS_SSWU_ZXA }
+
+    let xd2 = bls2_square(xd)
+    let gxd = bls2_mul(xd, xd2)
+    let gx1 = bls2_add(
+        bls2_mul(bls2_add(bls2_square(x1n), bls2_mul(VOTE_BLS_APRIME_E2, xd2)), x1n),
+        bls2_mul(VOTE_BLS_BPRIME_E2, gxd),
+    )
+
+    let inv_gxd = bls2_inverse(gxd)
+    let gx1_over_gxd = bls2_mul(gx1, inv_gxd)
+
+    let xn = x1n
+    let y = BLS2_ZERO
+    match bls2_root(gx1_over_gxd) {
+        .Some(y1) => {
+            xn = x1n
+            y = y1
+        },
+        .None => {
+            // gx2 / gxd = Z^3 * u^6 * (gx1 / gxd) = (Z*u^2)^3 * (gx1 / gxd) is guaranteed to be a square.
+            let zuu3 = bls2_mul(bls2_square(zuu), zuu)
+            let gx2_over_gxd = bls2_mul(zuu3, gx1_over_gxd)
+            xn = x2n
+            y = bls2_root(gx2_over_gxd) ?? BLS2_ZERO
+        },
+    }
+
+    if vote_bls2_sgn0(u) != vote_bls2_sgn0(y) {
+        y = bls2_neg(y)
+    }
+
+    // Convert affine `(xn/xd, y)` to Jacobian `(xn*xd, y*xd^3, xd)`.
+    BlsG2 {
+        x: bls2_mul(xn, xd),
+        y: bls2_mul(y, gxd),
+        z: xd,
+    }
+}
+
+/// Complete Jacobian point addition on isogenous curve `E2'` (`a4 = Aprime_E2 = 240i != 0`).
+priv fn vote_bls_e2prime_add(p1: BlsG2, p2: BlsG2) -> BlsG2 {
+    if bls2_is_zero(p1.z) { return p2.clone() }
+    if bls2_is_zero(p2.z) { return p1.clone() }
+
+    let z1z1 = bls2_square(p1.z)
+    let z2z2 = bls2_square(p2.z)
+    let u1 = bls2_mul(p1.x, z2z2)
+    let u2 = bls2_mul(p2.x, z1z1)
+    let s1 = bls2_mul(p1.y, bls2_mul(p2.z, z2z2))
+    let s2 = bls2_mul(p2.y, bls2_mul(p1.z, z1z1))
+    let h = bls2_sub(u2, u1)
+    let r = bls2_sub(s2, s1)
+
+    if bls2_is_zero(h) {
+        if !bls2_is_zero(r) { return BLS_G2_NOTHING }
+        // Doubling on y^2 = x^3 + A'*x + B': R = 3*X1^2 + A'*Z1^4, H = 2*Y1.
+        let xx = bls2_square(p1.x)
+        let r_dbl = bls2_add(bls2_add(bls2_add(xx, xx), xx), bls2_mul(VOTE_BLS_APRIME_E2, bls2_square(z1z1)))
+        let h_dbl = bls2_add(p1.y, p1.y)
+        let hh = bls2_square(h_dbl)
+        let hhh = bls2_mul(hh, h_dbl)
+        let sx = bls2_add(p1.x, p1.x)
+        let x3 = bls2_sub(bls2_square(r_dbl), bls2_mul(hh, sx))
+        let y3 = bls2_sub(bls2_mul(r_dbl, bls2_sub(bls2_mul(hh, p1.x), x3)), bls2_mul(hhh, p1.y))
+        let z3 = bls2_mul(p1.z, h_dbl)
+        return BlsG2 { x: x3, y: y3, z: z3 }
+    }
+
+    let hh = bls2_square(h)
+    let hhh = bls2_mul(hh, h)
+    let sx = bls2_add(u1, u2)
+    let x3 = bls2_sub(bls2_square(r), bls2_mul(hh, sx))
+    let y3 = bls2_sub(bls2_mul(r, bls2_sub(bls2_mul(hh, u1), x3)), bls2_mul(hhh, s1))
+    let z3 = bls2_mul(bls2_mul(p1.z, p2.z), h)
+    BlsG2 { x: x3, y: y3, z: z3 }
+}
+
+/// Evaluates the 3-isogeny map from Jacobian point on `E2'` to Jacobian point on `E2`.
+priv fn vote_bls_isogeny_to_e2(p: BlsG2) -> BlsG2 {
+    if bls2_is_zero(p.z) { return BLS_G2_NOTHING }
+    let zz1 = bls2_square(p.z)
+    let zz2 = bls2_square(zz1)
+    let zz3 = bls2_mul(zz1, zz2)
+
+    // xn = k1_3*X^3 + k1_2*X^2*Z^2 + k1_1*X*Z^4 + k1_0*Z^6
+    let xn = bls2_add(bls2_mul(p.x, VOTE_BLS_ISO_X_NUM[3]), bls2_mul(VOTE_BLS_ISO_X_NUM[2], zz1))
+    xn = bls2_add(bls2_mul(xn, p.x), bls2_mul(VOTE_BLS_ISO_X_NUM[1], zz2))
+    xn = bls2_add(bls2_mul(xn, p.x), bls2_mul(VOTE_BLS_ISO_X_NUM[0], zz3))
+
+    // xd = (X^2 + k2_1*X*Z^2 + k2_0*Z^4) * Z^2
+    let xd = bls2_add(p.x, bls2_mul(VOTE_BLS_ISO_X_DEN[1], zz1))
+    xd = bls2_add(bls2_mul(xd, p.x), bls2_mul(VOTE_BLS_ISO_X_DEN[0], zz2))
+    xd = bls2_mul(xd, zz1)
+
+    // yn = (k3_3*X^3 + k3_2*X^2*Z^2 + k3_1*X*Z^4 + k3_0*Z^6) * Y
+    let yn = bls2_add(bls2_mul(p.x, VOTE_BLS_ISO_Y_NUM[3]), bls2_mul(VOTE_BLS_ISO_Y_NUM[2], zz1))
+    yn = bls2_add(bls2_mul(yn, p.x), bls2_mul(VOTE_BLS_ISO_Y_NUM[1], zz2))
+    yn = bls2_add(bls2_mul(yn, p.x), bls2_mul(VOTE_BLS_ISO_Y_NUM[0], zz3))
+    yn = bls2_mul(yn, p.y)
+
+    // yd = (X^3 + k4_2*X^2*Z^2 + k4_1*X*Z^4 + k4_0*Z^6) * Z^3
+    let yd = bls2_add(p.x, bls2_mul(VOTE_BLS_ISO_Y_DEN[2], zz1))
+    yd = bls2_add(bls2_mul(yd, p.x), bls2_mul(VOTE_BLS_ISO_Y_DEN[1], zz2))
+    yd = bls2_add(bls2_mul(yd, p.x), bls2_mul(VOTE_BLS_ISO_Y_DEN[0], zz3))
+    yd = bls2_mul(yd, bls2_mul(zz1, p.z))
+
+    // Convert (xn/xd, yn/yd) to Jacobian: Z = xd*yd, X = xn*yd*Z, Y = yn*xd*Z^2
+    let z = bls2_mul(xd, yd)
+    let x = bls2_mul(bls2_mul(xn, yd), z)
+    let y = bls2_mul(bls2_mul(bls2_square(z), xd), yn)
+    BlsG2 { x, y, z }
+}
+
+/// Untwist-Frobenius-twist endomorphism `Psi(P)` on `E2`.
+priv fn vote_bls_psi(p: BlsG2) -> BlsG2 {
+    BlsG2 {
+        x: bls2_mul(bls2_flip(p.x), BLS_PSI_X),
+        y: bls2_mul(bls2_flip(p.y), BLS_PSI_Y),
+        z: bls2_flip(p.z),
+    }
+}
+
+/// Budroni-Pintore fast cofactor clearing on BLS12-381 `E2` (exact `blst` formula).
+priv fn vote_bls_clear_cofactor_g2(p: BlsG2) -> BlsG2 {
+    let out = vote_bls_psi(vote_bls_psi(bls_g2_double(p)))
+    let neg_p = bls_g2_neg(p)
+    let neg_psi_p = vote_bls_psi(neg_p)
+    out = bls_g2_add(out, neg_p)
+    out = bls_g2_add(out, neg_psi_p)
+    let t0 = bls_g2_times(p, [BLS_Z])
+    t0 = bls_g2_add(t0, p)
+    t0 = bls_g2_add(t0, neg_psi_p)
+    let t1 = bls_g2_times(t0, [BLS_Z])
+    bls_g2_add(out, t1)
+}
+
+/// RFC 9380 `hash_to_curve` onto BLS12-381 G2 (`SSWU_RO`, SHA-256 XMD), returning an affine `BlsG2` point.
+priv fn vote_bls_hash_to_g2(msg: [u8], dst: [u8]) -> BlsG2 {
+    let uniform = vote_bls_expand_xmd_256(msg, dst)
+    let u0 = BlsFp2 {
+        c0: vote_bls_fp_from_be64(uniform, 0),
+        c1: vote_bls_fp_from_be64(uniform, 64),
+    }
+    let u1 = BlsFp2 {
+        c0: vote_bls_fp_from_be64(uniform, 128),
+        c1: vote_bls_fp_from_be64(uniform, 192),
+    }
+    let q0 = vote_bls_map_to_isogenous_e2(u0)
+    let q1 = vote_bls_map_to_isogenous_e2(u1)
+    let r = vote_bls_e2prime_add(q0, q1)
+    let e2 = vote_bls_isogeny_to_e2(r)
+    bls_g2_plain(vote_bls_clear_cofactor_g2(e2))
+}
+
+priv fn vote_bls12_is_one(f: BlsFp12) -> bool {
+    f.c0.c0 == BLS2_ONE
+        && f.c0.c1 == BLS2_ZERO
+        && f.c0.c2 == BLS2_ZERO
+        && f.c1.c0 == BLS2_ZERO
+        && f.c1.c1 == BLS2_ZERO
+        && f.c1.c2 == BLS2_ZERO
+}
+
+/// Verifies an Alpenglow BLS12-381 Proof-of-Possession binding `bls_pubkey` (48B compressed G1)
+/// to `vote_pubkey` (32B) with `bls_pop` (96B compressed G2) under `POP_DST`:
+///   `payload = b"ALPENGLOW" || vote_pubkey`
+///   `H = hash_to_g2(payload || bls_pubkey, b"BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_")`
+///   `e(bls_pubkey, H) == e(G1_gen, bls_pop)`
+pub fn vote_verify_bls_pop(vote_pubkey: Key, bls_pubkey: [u8; 48], bls_pop: [u8; 96]) -> bool {
+    let .Some(pk) = bls_g1_unpack(bls_pubkey, false) else { return false }
+    // Identity pubkey is explicitly rejected by `solana-bls-signatures`.
+    if bls_is_zero(pk.z) || !bls_g1_belongs(pk) { return false }
+    let .Some(pop) = bls_g2_unpack(bls_pop, false) else { return false }
+    if !bls_g2_belongs(pop) { return false }
+
+    // msg = b"ALPENGLOW" (9B) || vote_pubkey (32B) || bls_pubkey (48B) = 89B
+    let msg: Vec<u8> = Vec.with_capacity_u8(89)
+    msg.push_str("ALPENGLOW")
+    msg.push_bytes(vote_pubkey.bytes)
+    msg.push_bytes(bls_pubkey)
+    let h = vote_bls_hash_to_g2(msg, std.bytes.of_str(VOTE_BLS_POP_DST))
+
+    // e(pk, H) == e(G1_gen, pop)  <=>  e(pk, H) * e(-G1_gen, pop) == 1
+    let g1_neg = bls_g1_neg(vote_bls_g1_generator())
+    let f = bls_final_power(bls_miller([pk, g1_neg], [h, pop]))
+    vote_bls12_is_one(f)
+}
+
+// ============================================================================
+// VoteStateV4 / V3 / V1_14_11 Codec & AuthorizedVoters Operations
+// ============================================================================
+
+/// Inserts `(epoch, pubkey)` into a sorted unique `Vec<VoteAuthorizedVoter>` (BTreeMap semantics).
+priv fn vote_auth_voters_insert(mut voters: Vec<VoteAuthorizedVoter>, epoch: u64, pubkey: Key) {
+    let i: u64 = 0
+    while i < voters.len() {
+        if voters[i].epoch == epoch {
+            voters[i].pubkey = pubkey
+            return
+        }
+        if voters[i].epoch > epoch { break }
+        i += 1
+    }
+    voters.push(VoteAuthorizedVoter { epoch, pubkey })
+    let j = voters.len() - 1
+    while j > i {
+        voters[j] = voters[j - 1]
+        j -= 1
+    }
+    voters[i] = VoteAuthorizedVoter { epoch, pubkey }
+}
+
+priv fn vote_auth_voters_contains(voters: [VoteAuthorizedVoter], epoch: u64) -> bool {
+    for v in voters {
+        if v.epoch == epoch { return true }
+        if v.epoch > epoch { return false }
+    }
+    false
+}
+
+/// Returns `(pubkey, exact_hit)` using carry-forward semantics (highest entry `<= epoch`).
+priv fn vote_auth_voters_lookup(voters: [VoteAuthorizedVoter], epoch: u64) -> Option<(Key, bool)> {
+    let found: Option<(Key, bool)> = .None
+    for v in voters {
+        if v.epoch == epoch { return .Some((v.pubkey, true)) }
+        if v.epoch > epoch { break }
+        found = .Some((v.pubkey, false))
+    }
+    found
+}
+
+/// Carry-forward lookup with caching and V4 purge (retains epochs `>= current_epoch.saturating_sub(1)`).
+priv fn vote_get_and_update_authorized_voter(mut state: VoteStateV4, current_epoch: u64) -> Key fails { Wrong } {
+    let .Some((pubkey, existed)) = vote_auth_voters_lookup(state.authorized_voters, current_epoch) else {
+        fail INVALID_ACCOUNT
+    }
+    if !existed {
+        vote_auth_voters_insert(mut state.authorized_voters, current_epoch, pubkey)
+    }
+    let cutoff = current_epoch.saturating_sub(1)
+    let kept: Vec<VoteAuthorizedVoter> = Vec.with_capacity(state.authorized_voters.len())
+    for v in state.authorized_voters {
+        if v.epoch >= cutoff { kept.push(v) }
+    }
+    state.authorized_voters = move kept
+    pubkey
+}
+
+priv fn vote_read_opt_u64(mut it: std.bytes.Reader) -> Option<Option<u64>> {
+    let tag = it.u8()?
+    if tag == 0 { return .Some(.None) }
+    if tag == 1 { return .Some(.Some(it.u64_le()?)) }
+    .None
+}
+
+priv fn vote_read_opt_i64(mut it: std.bytes.Reader) -> Option<Option<i64>> {
+    let tag = it.u8()?
+    if tag == 0 { return .Some(.None) }
+    if tag == 1 { return .Some(.Some(it.u64_le()?.cast_signed())) }
+    .None
+}
+
+priv fn vote_read_opt_bls48(mut it: std.bytes.Reader) -> Option<Option<[u8; 48]>> {
+    let tag = it.u8()?
+    if tag == 0 { return .Some(.None) }
+    if tag == 1 {
+        let slice = it.take(48)?
+        let arr: [u8; 48] = [0u8; 48]
+        for i in 0..48 { arr[i] = slice[i] }
+        return .Some(.Some(arr))
+    }
+    .None
+}
+
+priv fn vote_read_key(mut it: std.bytes.Reader) -> Option<Key> {
+    .Some(key_at(it.take(32)?, 0))
+}
+
+priv fn vote_read_landed_votes(mut it: std.bytes.Reader, has_latency: bool) -> Option<Vec<VoteLanded>> {
+    let count = it.u64_le()?
+    let elem_size: u64 = if has_latency { 13 } else { 12 }
+    if count > it.remaining() / elem_size { return .None }
+    let out: Vec<VoteLanded> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let latency = if has_latency { it.u8()? } else { 0u8 }
+        let slot = it.u64_le()?
+        let conf = it.u32_le()?
+        out.push(VoteLanded { latency, slot, conf })
+    }
+    .Some(out)
+}
+
+priv fn vote_read_auth_voters(mut it: std.bytes.Reader) -> Option<Vec<VoteAuthorizedVoter>> {
+    let count = it.u64_le()?
+    if count > it.remaining() / 40 { return .None }
+    let out: Vec<VoteAuthorizedVoter> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let epoch = it.u64_le()?
+        let pubkey = vote_read_key(mut it)?
+        vote_auth_voters_insert(mut out, epoch, pubkey)
+    }
+    .Some(out)
+}
+
+priv fn vote_skip_prior_voters(mut it: std.bytes.Reader) -> Option<()> {
+    // CircBuf<(Pubkey, Epoch, Epoch)>: 32 * 48B + idx (u64, 8B) + is_empty (bool, 1B in {0, 1})
+    let _ = it.take(VOTE_PRIOR_VOTERS_BUF_BYTES)?
+    let _ = it.u64_le()?
+    let is_empty = it.u8()?
+    if is_empty > 1 { return .None }
+    .Some(())
+}
+
+priv fn vote_read_epoch_credits(mut it: std.bytes.Reader) -> Option<Vec<VoteEpochCredit>> {
+    let count = it.u64_le()?
+    if count > it.remaining() / 24 { return .None }
+    let out: Vec<VoteEpochCredit> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let epoch = it.u64_le()?
+        let credits = it.u64_le()?
+        let prev_credits = it.u64_le()?
+        out.push(VoteEpochCredit { epoch, credits, prev_credits })
+    }
+    .Some(out)
+}
+
+priv fn vote_read_last_timestamp(mut it: std.bytes.Reader) -> Option<VoteBlockTimestamp> {
+    let slot = it.u64_le()?
+    let timestamp = it.u64_le()?.cast_signed()
+    .Some(VoteBlockTimestamp { slot, timestamp })
+}
+
+/// Decodes a `VoteStateV4` strictly from tag `3` (rejecting tags `0`, `1`, `2`, and invalid data).
+pub fn decode_vote_state_v4(data: [u8]) -> Option<VoteStateV4> {
+    let it = std.bytes.Reader.new(data)
+    let tag = it.u32_le()?
+    if tag != 3 { return .None }
+    vote_decode_v4_body(mut it)
+}
+
+priv fn vote_decode_v4_body(mut it: std.bytes.Reader) -> Option<VoteStateV4> {
+    let node_pubkey = vote_read_key(mut it)?
+    let authorized_withdrawer = vote_read_key(mut it)?
+    let inflation_rewards_collector = vote_read_key(mut it)?
+    let block_revenue_collector = vote_read_key(mut it)?
+    let inflation_rewards_commission_bps = it.u16_le()?
+    let block_revenue_commission_bps = it.u16_le()?
+    let pending_delegator_rewards = it.u64_le()?
+    let bls_pubkey_compressed = vote_read_opt_bls48(mut it)?
+    let votes = vote_read_landed_votes(mut it, true)?
+    let root_slot = vote_read_opt_u64(mut it)?
+    let authorized_voters = vote_read_auth_voters(mut it)?
+    let epoch_credits = vote_read_epoch_credits(mut it)?
+    let last_timestamp = vote_read_last_timestamp(mut it)?
+    .Some(VoteStateV4 {
+        node_pubkey,
+        authorized_withdrawer,
+        inflation_rewards_collector,
+        block_revenue_collector,
+        inflation_rewards_commission_bps,
+        block_revenue_commission_bps,
+        pending_delegator_rewards,
+        bls_pubkey_compressed,
+        votes: move votes,
+        root_slot,
+        authorized_voters: move authorized_voters,
+        epoch_credits: move epoch_credits,
+        last_timestamp,
+    })
+}
+
+priv fn vote_decode_legacy_to_v4(mut it: std.bytes.Reader, vote_pubkey: Key, has_latency: bool) -> Option<VoteStateV4> {
+    let node_pubkey = vote_read_key(mut it)?
+    let authorized_withdrawer = vote_read_key(mut it)?
+    let commission = it.u8()?
+    let votes = vote_read_landed_votes(mut it, has_latency)?
+    let root_slot = vote_read_opt_u64(mut it)?
+    let authorized_voters = vote_read_auth_voters(mut it)?
+    vote_skip_prior_voters(mut it)?
+    let epoch_credits = vote_read_epoch_credits(mut it)?
+    let last_timestamp = vote_read_last_timestamp(mut it)?
+    .Some(VoteStateV4 {
+        node_pubkey,
+        authorized_withdrawer,
+        inflation_rewards_collector: vote_pubkey,
+        block_revenue_collector: node_pubkey,
+        inflation_rewards_commission_bps: commission.to_u16().saturating_mul(100),
+        block_revenue_commission_bps: 10_000u16,
+        pending_delegator_rewards: 0u64,
+        bls_pubkey_compressed: .None,
+        votes: move votes,
+        root_slot,
+        authorized_voters: move authorized_voters,
+        epoch_credits: move epoch_credits,
+        last_timestamp,
+    })
+}
+
+/// Decodes `V1_14_11` (tag `1`), `V3` (tag `2`), or `V4` (tag `3`), auto-converting `V1_14_11`/`V3`
+/// into `VoteStateV4` per Agave `handler.rs:695-733`. Rejects `Uninitialized` (tag `0`).
+pub fn decode_vote_state_any(vote_pubkey: Key, data: [u8]) -> Option<VoteStateV4> {
+    let it = std.bytes.Reader.new(data)
+    let tag = it.u32_le()?
+    match tag {
+        1 => vote_decode_legacy_to_v4(mut it, vote_pubkey, false),
+        2 => vote_decode_legacy_to_v4(mut it, vote_pubkey, true),
+        3 => vote_decode_v4_body(mut it),
+        _ => .None,
+    }
+}
+
+/// Checks whether raw vote account data represents an uninitialized `VoteStateVersionsInline`.
+/// Returns `.Some(true)` for tag `0` or tag `1`/`2` with empty `authorized_voters`, `.Some(false)`
+/// for initialized `1`/`2` or any valid `V4` (tag `3`), and `.None` if corrupt.
+pub fn is_vote_state_uninitialized(data: [u8]) -> Option<bool> {
+    let it = std.bytes.Reader.new(data)
+    let tag = it.u32_le()?
+    match tag {
+        0 => .Some(true),
+        1 => {
+            let st = vote_decode_legacy_to_v4(mut it, SYSTEM, false)?
+            .Some(st.authorized_voters.len() == 0)
+        },
+        2 => {
+            let st = vote_decode_legacy_to_v4(mut it, SYSTEM, true)?
+            .Some(st.authorized_voters.len() == 0)
+        },
+        3 => {
+            let _ = vote_decode_v4_body(mut it)?
+            .Some(false)
+        },
+        _ => .None,
+    }
+}
+
+/// Serializes `VoteStateV4` with leading discriminant tag `3` (exact wincode/bincode layout).
+priv fn vote_serialize_v4_raw(state: VoteStateV4) -> Vec<u8> {
+    let bls_len: u64 = if state.bls_pubkey_compressed is .Some(_) { 49 } else { 1 }
+    let root_len: u64 = if state.root_slot is .Some(_) { 9 } else { 1 }
+    let cap = 144 + bls_len + 8 + state.votes.len() * 13 + root_len + 8 + state.authorized_voters.len() * 40 + 8 + state.epoch_credits.len() * 24 + 16
+    let out = Vec.with_capacity_u8(cap)
+    out.push_u32_le(3)
+    out.push_bytes(state.node_pubkey.bytes)
+    out.push_bytes(state.authorized_withdrawer.bytes)
+    out.push_bytes(state.inflation_rewards_collector.bytes)
+    out.push_bytes(state.block_revenue_collector.bytes)
+    out.push_u16_le(state.inflation_rewards_commission_bps)
+    out.push_u16_le(state.block_revenue_commission_bps)
+    out.push_u64_le(state.pending_delegator_rewards)
+    match state.bls_pubkey_compressed {
+        .None => { out.push(0u8) },
+        .Some(pk) => {
+            out.push(1u8)
+            out.push_bytes(pk)
+        },
+    }
+    out.push_u64_le(state.votes.len())
+    for v in state.votes {
+        out.push(v.latency)
+        out.push_u64_le(v.slot)
+        out.push_u32_le(v.conf)
+    }
+    match state.root_slot {
+        .None => { out.push(0u8) },
+        .Some(root) => {
+            out.push(1u8)
+            out.push_u64_le(root)
+        },
+    }
+    out.push_u64_le(state.authorized_voters.len())
+    for av in state.authorized_voters {
+        out.push_u64_le(av.epoch)
+        out.push_bytes(av.pubkey.bytes)
+    }
+    out.push_u64_le(state.epoch_credits.len())
+    for ec in state.epoch_credits {
+        out.push_u64_le(ec.epoch)
+        out.push_u64_le(ec.credits)
+        out.push_u64_le(ec.prev_credits)
+    }
+    out.push_u64_le(state.last_timestamp.slot)
+    out.push_u64_le(state.last_timestamp.timestamp.cast_unsigned())
+    out
+}
+
+/// Encodes `VoteStateV4` (tag `3`) into a zero-padded buffer of length `target_len`, returning `.None`
+/// if the serialized bytes exceed `target_len`.
+pub fn encode_vote_state_v4(state: VoteStateV4, target_len: u64) -> Option<Vec<u8>> {
+    let raw = vote_serialize_v4_raw(state)
+    if raw.len() > target_len { return .None }
+    raw.resize_u8(target_len, 0u8)
+    .Some(raw)
+}
+
+/// Loads an initialized vote state into `VoteStateV4`, matching Agave `get_vote_state_handler_checked`:
+/// - Tag `0` (`Uninitialized`) or corrupt data -> `INVALID_ACCOUNT`
+/// - Tag `1`/`2` with empty `authorized_voters` -> `VOTE_UNINITIALIZED` (`Wrong 9`)
+/// - Tag `1`/`2` initialized -> auto-converted to `VoteStateV4`
+/// - Tag `3` (`V4`) -> always initialized
+priv fn vote_load_checked(vote_pubkey: Key, data: [u8]) -> VoteStateV4 fails { Wrong } {
+    let it = std.bytes.Reader.new(data)
+    let tag = it.u32_le() ?? fail INVALID_ACCOUNT
+    match tag {
+        1 => {
+            let st = vote_decode_legacy_to_v4(mut it, vote_pubkey, false) ?? fail INVALID_ACCOUNT
+            if st.authorized_voters.len() == 0 { fail VOTE_UNINITIALIZED }
+            st
+        },
+        2 => {
+            let st = vote_decode_legacy_to_v4(mut it, vote_pubkey, true) ?? fail INVALID_ACCOUNT
+            if st.authorized_voters.len() == 0 { fail VOTE_UNINITIALIZED }
+            st
+        },
+        3 => {
+            vote_decode_v4_body(mut it) ?? fail INVALID_ACCOUNT
+        },
+        _ => { fail INVALID_ACCOUNT },
+    }
+}
+
+/// Writes `VoteStateV4` back into vote account `[vote_idx]`, performing Agave's exact rent-checked
+/// realloc to `VOTE_STATE_V4_SIZE` (3,762 bytes) when `data.len() < 3762`, and overwriting only the
+/// serialized prefix bytes (preserving any trailing bytes, matching `BorrowedInstructionAccount::set_state`).
+priv fn Run.vote_write_state(mut r: Run, store: Store, frame: Frame, vote_idx: u64, state: VoteStateV4) fails { Wrong } {
+    let role = frame.roles[vote_idx]
+    let old_len = r.held[role.index].data.len()
+    let grown = false
+    if old_len < VOTE_STATE_V4_SIZE {
+        let min_bal = vote_rent_for_realloc(store, VOTE_STATE_V4_SIZE)
+        if r.held[role.index].lamports < min_bal {
+            fail VOTE_NOT_RENT_EXEMPT
+        }
+        let ok: bool = try {
+            r.check_length(VOTE, role, old_len, VOTE_STATE_V4_SIZE)?
+            true
+        } catch {
+            Wrong { .. } => false,
+        }
+        if !ok { fail VOTE_NOT_RENT_EXEMPT }
+        grown = true
+    }
+
+    r.check_change(VOTE, role)?
+    let encoded = vote_serialize_v4_raw(state)
+    let target_len = if grown { VOTE_STATE_V4_SIZE } else { old_len }
+    if encoded.len() > target_len { fail DATA_TOO_SMALL }
+    let next = r.held[role.index].data.clone()
+    if grown { next.resize_u8(VOTE_STATE_V4_SIZE, 0u8) }
+    Vec.copy_from_slice(mut next, 0, encoded, 0, encoded.len())
+    r.set_data(role.index, move next)
+}
+
+// ============================================================================
+// Sysvar & Instruction Account Helpers
+// ============================================================================
+
+priv fn vote_need(frame: Frame, count: u64) fails { Wrong } {
+    if frame.roles.len() < count { fail MISSING_ACCOUNT }
+}
+
+priv fn vote_key_of(r: Run, frame: Frame, idx: u64) -> Key fails { Wrong } {
+    if idx >= frame.roles.len() { fail MISSING_ACCOUNT }
+    r.held[frame.roles[idx].index].key
+}
+
+priv fn vote_is_signer_at(r: Run, frame: Frame, idx: u64) -> bool fails { Wrong } {
+    if idx >= frame.roles.len() { fail MISSING_ACCOUNT }
+    let key = r.held[frame.roles[idx].index].key
+    for role in frame.roles {
+        if role.signer && r.held[role.index].key == key { return true }
+    }
+    false
+}
+
+priv fn vote_all_signers(r: Run, frame: Frame) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for role in frame.roles {
+        if role.signer {
+            let k = r.held[role.index].key
+            let seen = false
+            for s in out { if s == k { seen = true; break } }
+            if !seen { out.push(k) }
+        }
+    }
+    out
+}
+
+priv fn vote_has_signer(signers: [Key], target: Key) -> bool {
+    for s in signers { if s == target { return true } }
+    false
+}
+
+priv fn vote_verify_signer(signers: [Key], authorized: Key) fails { Wrong } {
+    if !vote_has_signer(signers, authorized) { fail MISSING_SIGNATURE }
+}
+
+priv fn vote_is_writable_at(frame: Frame, idx: u64) -> bool {
+    let target = frame.roles[idx].index
+    for role in frame.roles {
+        if role.index == target && role.writable { return true }
+    }
+    false
+}
+
+priv fn vote_sysvar_bytes(store: Store, key: Key) -> Option<[u8]> {
+    let place = store.place(key)
+    if place != NO_PLACE && store.kept[place].account.lamports == 0 { return .None }
+    store.sysvar(key)
+}
+
+priv fn vote_get_rent_sysvar(store: Store) -> RentSysvar fails { Wrong } {
+    let .Some(raw) = vote_sysvar_bytes(store, RENT) else { fail UNSUPPORTED_SYSVAR }
+    if raw.len() < RENT_BYTES { fail UNSUPPORTED_SYSVAR }
+    RentSysvar {
+        lamports_per_byte_year: std.bytes.load_u64_le(raw, 0),
+        exemption_threshold_bits: std.bytes.load_u64_le(raw, 8),
+        burn_percent: raw[16],
+    }
+}
+
+/// Bank-level `Rent::minimum_balance` used for `is_rent_exempt_at_data_length` during V4 realloc
+/// (matches Agave `transaction_context.rent`, falling back to `Rent::default()` if Rent sysvar is absent).
+priv fn vote_rent_for_realloc(store: Store, data_len: u64) -> u64 {
+    if vote_sysvar_bytes(store, RENT) is .Some(raw) {
+        if raw.len() >= RENT_BYTES {
+            let r = RentSysvar {
+                lamports_per_byte_year: std.bytes.load_u64_le(raw, 0),
+                exemption_threshold_bits: std.bytes.load_u64_le(raw, 8),
+                burn_percent: raw[16],
+            }
+            return r.minimum_balance(data_len)
+        }
+    }
+    RentSysvar.mainnet().minimum_balance(data_len)
+}
+
+priv fn vote_get_clock_sysvar(store: Store) -> ClockSysvar fails { Wrong } {
+    let .Some(raw) = vote_sysvar_bytes(store, CLOCK) else { fail UNSUPPORTED_SYSVAR }
+    decode_clock(raw) ?? fail UNSUPPORTED_SYSVAR
+}
+
+@derive(Copy, Eq)
+priv struct VoteSlotHash { slot: u64, hash: Key }
+
+priv fn vote_get_slot_hashes(store: Store) -> Vec<VoteSlotHash> fails { Wrong } {
+    let .Some(raw) = vote_sysvar_bytes(store, SLOT_HASHES) else { fail UNSUPPORTED_SYSVAR }
+    if raw.len() < 8 { fail UNSUPPORTED_SYSVAR }
+    let count = std.bytes.load_u64_le(raw, 0)
+    if count > (raw.len() - 8) / 40 { fail UNSUPPORTED_SYSVAR }
+    let out: Vec<VoteSlotHash> = Vec.with_capacity(count)
+    for i in 0..count {
+        let off = 8 + i * 40
+        let slot = std.bytes.load_u64_le(raw, off)
+        let hash = key_at(raw, off + 8)
+        out.push(VoteSlotHash { slot, hash })
+    }
+    out
+}
+
+priv fn vote_check_sysvar_account(r: Run, frame: Frame, idx: u64, expected: Key) fails { Wrong } {
+    let k = vote_key_of(r, frame, idx)?
+    if k != expected { fail INVALID_ARGUMENT }
+}
+
+priv fn vote_get_rent_checked(r: Run, store: Store, frame: Frame, idx: u64) -> RentSysvar fails { Wrong } {
+    vote_check_sysvar_account(r, frame, idx, RENT)?
+    vote_get_rent_sysvar(store)?
+}
+
+priv fn vote_get_clock_checked(r: Run, store: Store, frame: Frame, idx: u64) -> ClockSysvar fails { Wrong } {
+    vote_check_sysvar_account(r, frame, idx, CLOCK)?
+    vote_get_clock_sysvar(store)?
+}
+
+priv fn vote_get_slot_hashes_checked(r: Run, store: Store, frame: Frame, idx: u64) -> Vec<VoteSlotHash> fails { Wrong } {
+    vote_check_sysvar_account(r, frame, idx, SLOT_HASHES)?
+    vote_get_slot_hashes(store)?
+}
+
+/// Derives `Pubkey::create_with_seed(base, seed, owner)` with Agave's exact `PubkeyError as u64` -> `Custom` quirk:
+/// - `seed.len() > 32` -> `Custom(0)` (`MaxSeedLengthExceeded`)
+/// - `owner` ends with `"ProgramDerivedAddress"` -> `Custom(2)` (`IllegalOwner`)
+priv fn vote_create_with_seed(base: Key, seed: [u8], owner: Key) -> Key fails { Wrong } {
+    if seed.len() > 32 { fail custom(0) }
+    if std.bytes.eq(owner.bytes[11..32], b"ProgramDerivedAddress") { fail custom(2) }
+    let buf = Vec.with_capacity_u8(64 + seed.len())
+    buf.push_bytes(base.bytes)
+    buf.push_bytes(seed)
+    buf.push_bytes(owner.bytes)
+    Key { bytes: std.crypto.sha256(buf) }
+}
+
+/// Validates a commission collector account per SIMD-0232 / SIMD-0464:
+/// - If `collector_key == vote_key`, allowed unconditionally.
+/// - Otherwise: (1) owner == `SYSTEM` (`INVALID_OWNER`), (2) rent-exempt (`INSUFFICIENT_FUNDS`),
+///   (3) writable (`INVALID_ARGUMENT`).
+priv fn vote_validate_collector(r: Run, frame: Frame, vote_key: Key, collector_idx: u64, rent: RentSysvar) -> Key fails { Wrong } {
+    let collector_key = vote_key_of(r, frame, collector_idx)?
+    if collector_key == vote_key { return vote_key }
+    let role = frame.roles[collector_idx]
+    let acc: view Held = r.held[role.index]
+    if acc.owner != SYSTEM { fail INVALID_OWNER }
+    if acc.lamports < rent.minimum_balance(acc.data.len()) { fail INSUFFICIENT_FUNDS }
+    if !vote_is_writable_at(frame, collector_idx) { fail INVALID_ARGUMENT }
+    collector_key
+}
+
+/// Consumes `VOTE_BLS_POP_CU` (34,500) CUs FIRST, then verifies BLS12-381 PoP (mapping failure to `INVALID_ARGUMENT`).
+priv fn Run.vote_charge_and_verify_pop(mut r: Run, vote_key: Key, bls_pubkey: [u8; 48], bls_pop: [u8; 96]) fails { Wrong } {
+    if r.left < VOTE_BLS_POP_CU {
+        r.left = 0
+        fail NO_UNITS
+    }
+    r.left -= VOTE_BLS_POP_CU
+    if !vote_verify_bls_pop(vote_key, bls_pubkey, bls_pop) {
+        fail INVALID_ARGUMENT
+    }
+}
+
+// ============================================================================
+// Instruction Payload Deserializers (Wincode / Bincode, 1232B Packet Limit)
+// ============================================================================
+
+@derive(Copy)
+priv struct VoteInitArgs {
+    node_pubkey: Key
+    authorized_voter: Key
+    authorized_withdrawer: Key
+    commission: u8
+}
+
+@derive(Copy)
+priv struct VoteInitV2Args {
+    node_pubkey: Key
+    authorized_voter: Key
+    bls_pubkey: [u8; 48]
+    bls_pop: [u8; 96]
+    authorized_withdrawer: Key
+    inflation_rewards_commission_bps: u16
+    block_revenue_commission_bps: u16
+}
+
+@derive(Copy)
+priv enum VoteAuthKind {
+    Voter
+    Withdrawer
+    VoterWithBLS { bls_pubkey: [u8; 48], bls_pop: [u8; 96] }
+}
+
+priv struct VoteLegacyData {
+    slots: Vec<u64>
+    hash: Key
+    timestamp: Option<i64>
+}
+
+priv struct VoteStateUpdateData {
+    lockouts: Vec<VoteLanded>
+    root: Option<u64>
+    hash: Key
+    timestamp: Option<i64>
+}
+
+priv fn vote_read_fixed_48(mut it: std.bytes.Reader) -> Option<[u8; 48]> {
+    let s = it.take(48)?
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0..48 { out[i] = s[i] }
+    .Some(out)
+}
+
+priv fn vote_read_fixed_96(mut it: std.bytes.Reader) -> Option<[u8; 96]> {
+    let s = it.take(96)?
+    let out: [u8; 96] = [0u8; 96]
+    for i in 0..96 { out[i] = s[i] }
+    .Some(out)
+}
+
+priv fn vote_read_string(mut it: std.bytes.Reader) -> Option<Vec<u8>> {
+    let len = it.u64_le()?
+    if len > it.remaining() { return .None }
+    let bytes = it.take(len)?
+    if !std.bytes.is_valid_utf8(bytes) { return .None }
+    .Some(bytes.to_vec())
+}
+
+priv fn vote_read_auth_kind(mut it: std.bytes.Reader) -> Option<VoteAuthKind> {
+    let tag = it.u32_le()?
+    match tag {
+        0 => .Some(.Voter),
+        1 => .Some(.Withdrawer),
+        2 => {
+            let bls_pubkey = vote_read_fixed_48(mut it)?
+            let bls_pop = vote_read_fixed_96(mut it)?
+            .Some(.VoterWithBLS { bls_pubkey, bls_pop })
+        },
+        _ => .None,
+    }
+}
+
+priv fn vote_read_commission_kind(mut it: std.bytes.Reader) -> Option<u32> {
+    let k = it.u32_le()?
+    if k <= 1 { .Some(k) } else { .None }
+}
+
+priv fn vote_read_legacy_vote(mut it: std.bytes.Reader) -> Option<VoteLegacyData> {
+    let count = it.u64_le()?
+    if count > it.remaining() / 8 { return .None }
+    let slots: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0..count { slots.push(it.u64_le()?) }
+    let hash = vote_read_key(mut it)?
+    let timestamp = vote_read_opt_i64(mut it)?
+    .Some(VoteLegacyData { slots: move slots, hash, timestamp })
+}
+
+priv fn vote_read_vote_state_update(mut it: std.bytes.Reader) -> Option<VoteStateUpdateData> {
+    let count = it.u64_le()?
+    if count > it.remaining() / 12 { return .None }
+    let lockouts: Vec<VoteLanded> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let slot = it.u64_le()?
+        let conf = it.u32_le()?
+        lockouts.push(VoteLanded { latency: 0, slot, conf })
+    }
+    let root = vote_read_opt_u64(mut it)?
+    let hash = vote_read_key(mut it)?
+    let timestamp = vote_read_opt_i64(mut it)?
+    .Some(VoteStateUpdateData { lockouts: move lockouts, root, hash, timestamp })
+}
+
+/// Exact `solana-short-vec` `ShortU16` decoder (1..=3 bytes, rejects alias/overflow/byte-3-continues).
+priv fn vote_read_short_u16(mut it: std.bytes.Reader) -> Option<u64> {
+    let val: u64 = 0
+    for nth in 0u64..3 {
+        let b = it.u8()?
+        if b == 0 && nth != 0 { return .None }
+        let cont = (b & 0x80) != 0
+        if nth == 2 && cont { return .None }
+        val = val | ((b & 0x7f).to_u64() << (7 * nth))
+        if val > 65535 { return .None }
+        if !cont { return .Some(val) }
+    }
+    .None
+}
+
+/// Exact `solana-wincode-varint` `Leb128Int<u64>` decoder (rejects trailing zeros, truncation, shift overflow).
+priv fn vote_read_leb128_u64(mut it: std.bytes.Reader) -> Option<u64> {
+    let out: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        let b = it.u8()?
+        out = out | ((b & 0x7f).to_u64() << shift)
+        if (b & 0x80) == 0 {
+            if ((out >> shift) & 0xff).to_u8() != b { return .None }
+            if b == 0 && (shift != 0 || out != 0) { return .None }
+            return .Some(out)
+        }
+        shift += 7
+    }
+    .None
+}
+
+priv fn vote_read_compact_vsu(mut it: std.bytes.Reader, with_block_id: bool) -> Option<VoteStateUpdateData> {
+    let raw_root = it.u64_le()?
+    let root: Option<u64> = if raw_root == VOTE_AG_MIGRATION_MARKER { .None } else { .Some(raw_root) }
+    let count = vote_read_short_u16(mut it)?
+    if count > it.remaining() / 2 { return .None }
+    let lockouts: Vec<VoteLanded> = Vec.with_capacity(count)
+    let cur_slot = match root { .Some(r) => r, .None => 0u64 }
+    for _ in 0..count {
+        let offset = vote_read_leb128_u64(mut it)?
+        let conf = it.u8()?.to_u32()
+        if offset > std.u64.MAX - cur_slot { return .None }
+        cur_slot += offset
+        lockouts.push(VoteLanded { latency: 0, slot: cur_slot, conf })
+    }
+    let hash = vote_read_key(mut it)?
+    let timestamp = vote_read_opt_i64(mut it)?
+    if with_block_id {
+        let _block_id = vote_read_key(mut it)?
+    }
+    .Some(VoteStateUpdateData { lockouts: move lockouts, root, hash, timestamp })
+}
+
+// ============================================================================
+// Tower Consensus, Lockouts & Timely Vote Credits
+// ============================================================================
+
+priv fn vote_lockout_len(conf: u32) -> u64 {
+    let c = if conf > 31 { 31u64 } else { conf.to_u64() }
+    1u64 << c
+}
+
+priv fn vote_last_locked_out_slot(slot: u64, conf: u32) -> u64 {
+    slot.saturating_add(vote_lockout_len(conf))
+}
+
+priv fn vote_compute_latency(voted_for_slot: u64, current_slot: u64) -> u8 {
+    let diff = current_slot.saturating_sub(voted_for_slot)
+    if diff > 255 { 255u8 } else { diff.to_u8() }
+}
+
+/// Timely Vote Credits formula (`VOTE_CREDITS_GRACE_SLOTS = 2`, `VOTE_CREDITS_MAX_PER_SLOT = 16`).
+priv fn vote_credits_for_latency(latency: u8) -> u64 {
+    if latency == 0 { return 1 }
+    if latency <= VOTE_CREDITS_GRACE_SLOTS { return VOTE_CREDITS_MAX_PER_SLOT.to_u64() }
+    let diff = latency - VOTE_CREDITS_GRACE_SLOTS
+    if diff >= VOTE_CREDITS_MAX_PER_SLOT { return 1 }
+    (VOTE_CREDITS_MAX_PER_SLOT - diff).to_u64()
+}
+
+priv fn vote_state_contains_slot(state: VoteStateV4, target: u64) -> bool {
+    let lo: u64 = 0
+    let hi = state.votes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let s = state.votes[mid].slot
+        if s == target { return true }
+        if s < target { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+priv fn vote_increment_credits(mut state: VoteStateV4, epoch: u64, credits: u64) {
+    if state.epoch_credits.len() == 0 {
+        state.epoch_credits.push(VoteEpochCredit { epoch, credits: 0, prev_credits: 0 })
+    } else {
+        let last_idx = state.epoch_credits.len() - 1
+        let last = state.epoch_credits[last_idx]
+        if epoch != last.epoch {
+            if last.credits != last.prev_credits {
+                state.epoch_credits.push(VoteEpochCredit { epoch, credits: last.credits, prev_credits: last.credits })
+            } else {
+                state.epoch_credits[last_idx].epoch = epoch
+            }
+            if state.epoch_credits.len() > VOTE_MAX_EPOCH_CREDITS_HISTORY {
+                // Remove oldest entry at index 0.
+                let trimmed: Vec<VoteEpochCredit> = Vec.with_capacity(state.epoch_credits.len() - 1)
+                for i in 1..state.epoch_credits.len() { trimmed.push(state.epoch_credits[i]) }
+                state.epoch_credits = move trimmed
+            }
+        }
+    }
+    let last_idx = state.epoch_credits.len() - 1
+    state.epoch_credits[last_idx].credits = state.epoch_credits[last_idx].credits.saturating_add(credits)
+}
+
+priv fn vote_process_timestamp(mut state: VoteStateV4, slot: u64, ts: i64) fails { Wrong } {
+    let last = state.last_timestamp
+    if slot < last.slot || ts < last.timestamp || (slot == last.slot && ts != last.timestamp && last.slot != 0) {
+        fail VOTE_ERR_TIMESTAMP_TOO_OLD
+    }
+    state.last_timestamp = VoteBlockTimestamp { slot, timestamp: ts }
+}
+
+priv fn vote_pop_expired(mut state: VoteStateV4, next_vote_slot: u64) {
+    while state.votes.len() > 0 {
+        let last = state.votes[state.votes.len() - 1]
+        if vote_last_locked_out_slot(last.slot, last.conf) < next_vote_slot {
+            let _ = state.votes.try_pop()
+        } else {
+            break
+        }
+    }
+}
+
+priv fn vote_double_lockouts(mut state: VoteStateV4) {
+    let depth = state.votes.len()
+    for i in 0..depth {
+        if depth > i + state.votes[i].conf.to_u64() {
+            state.votes[i].conf = state.votes[i].conf.saturating_add(1)
+        }
+    }
+}
+
+priv fn vote_process_next_slot(mut state: VoteStateV4, next_vote_slot: u64, epoch: u64, current_slot: u64) {
+    if state.votes.len() > 0 && next_vote_slot <= state.votes[state.votes.len() - 1].slot {
+        return
+    }
+    vote_pop_expired(mut state, next_vote_slot)
+    let landed = VoteLanded {
+        latency: vote_compute_latency(next_vote_slot, current_slot),
+        slot: next_vote_slot,
+        conf: 1u32,
+    }
+    if state.votes.len() == VOTE_MAX_LOCKOUT_HISTORY {
+        let oldest = state.votes[0]
+        let credits = vote_credits_for_latency(oldest.latency)
+        let shifted: Vec<VoteLanded> = Vec.with_capacity(VOTE_MAX_LOCKOUT_HISTORY)
+        for i in 1..state.votes.len() { shifted.push(state.votes[i]) }
+        state.votes = move shifted
+        state.root_slot = .Some(oldest.slot)
+        vote_increment_credits(mut state, epoch, credits)
+    }
+    state.votes.push(landed)
+    vote_double_lockouts(mut state)
+}
+
+priv fn vote_check_slots_valid(state: VoteStateV4, vote_slots: [u64], vote_hash: Key, slot_hashes: [VoteSlotHash]) fails { Wrong } {
+    let i: u64 = 0
+    let j = slot_hashes.len()
+    let has_last = state.votes.len() > 0
+    let last_voted = if has_last { state.votes[state.votes.len() - 1].slot } else { 0u64 }
+
+    while i < vote_slots.len() && j > 0 {
+        if has_last && vote_slots[i] <= last_voted {
+            i += 1
+            continue
+        }
+        if vote_slots[i] != slot_hashes[j - 1].slot {
+            j -= 1
+            continue
+        }
+        i += 1
+        j -= 1
+    }
+
+    if j == slot_hashes.len() { fail VOTE_ERR_TOO_OLD }
+    if i != vote_slots.len() { fail VOTE_ERR_SLOTS_MISMATCH }
+    if slot_hashes[j].hash != vote_hash { fail VOTE_ERR_SLOT_HASH_MISMATCH }
+}
+
+priv fn vote_process_legacy_vote(mut state: VoteStateV4, vote: VoteLegacyData, slot_hashes: [VoteSlotHash], epoch: u64, current_slot: u64) fails { Wrong } {
+    if vote.slots.len() == 0 { fail VOTE_ERR_EMPTY_SLOTS }
+    let earliest: u64 = if slot_hashes.len() > 0 { slot_hashes[slot_hashes.len() - 1].slot } else { 0u64 }
+    let filtered: Vec<u64> = Vec.with_capacity(vote.slots.len())
+    for s in vote.slots {
+        if s >= earliest { filtered.push(s) }
+    }
+    if filtered.len() == 0 { fail VOTE_ERR_ALL_FILTERED }
+    vote_check_slots_valid(state, filtered, vote.hash, slot_hashes)?
+    for s in filtered {
+        vote_process_next_slot(mut state, s, epoch, current_slot)
+    }
+    if vote.timestamp is .Some(ts) {
+        let max_slot = vote.slots[0]
+        for s in vote.slots {
+            if s > max_slot { max_slot = s }
+        }
+        vote_process_timestamp(mut state, max_slot, ts)?
+    }
+}
+
+priv fn vote_check_and_filter_proposed(
+    state: VoteStateV4,
+    mut proposed_lockouts: Vec<VoteLanded>,
+    proposed_root_in: Option<u64>,
+    proposed_hash: Key,
+    slot_hashes: [VoteSlotHash],
+) -> Option<u64> fails { Wrong } {
+    if proposed_lockouts.len() == 0 { fail VOTE_ERR_EMPTY_SLOTS }
+    let last_proposed_slot = proposed_lockouts[proposed_lockouts.len() - 1].slot
+    if state.votes.len() > 0 && last_proposed_slot <= state.votes[state.votes.len() - 1].slot {
+        fail VOTE_ERR_TOO_OLD
+    }
+    if slot_hashes.len() == 0 { fail VOTE_ERR_SLOTS_MISMATCH }
+    let earliest = slot_hashes[slot_hashes.len() - 1].slot
+    if last_proposed_slot < earliest { fail VOTE_ERR_TOO_OLD }
+
+    let proposed_root = proposed_root_in
+    if proposed_root is .Some(root) {
+        if root < earliest {
+            proposed_root = state.root_slot
+            let k = state.votes.len()
+            while k > 0 {
+                k -= 1
+                if state.votes[k].slot <= root {
+                    proposed_root = .Some(state.votes[k].slot)
+                    break
+                }
+            }
+        }
+    }
+
+    let root_to_check = proposed_root
+    let prop_idx: u64 = 0
+    let sh_idx = slot_hashes.len()
+    let filter_indices: Vec<u64> = []
+
+    while prop_idx < proposed_lockouts.len() && sh_idx > 0 {
+        let proposed_vote_slot = match root_to_check {
+            .Some(r) => r,
+            .None => proposed_lockouts[prop_idx].slot,
+        }
+        if root_to_check is .None && prop_idx > 0 && proposed_vote_slot <= proposed_lockouts[prop_idx - 1].slot {
+            fail VOTE_ERR_SLOTS_NOT_ORDERED
+        }
+        let ancestor_slot = slot_hashes[sh_idx - 1].slot
+        if proposed_vote_slot < ancestor_slot {
+            if sh_idx == slot_hashes.len() {
+                if proposed_vote_slot >= earliest { fail VOTE_ERR_ASSERTION_FAILED }
+                if !vote_state_contains_slot(state, proposed_vote_slot) && root_to_check is .None {
+                    filter_indices.push(prop_idx)
+                }
+                if root_to_check is .Some(new_root) {
+                    if new_root >= earliest { fail VOTE_ERR_ASSERTION_FAILED }
+                    root_to_check = .None
+                } else {
+                    prop_idx += 1
+                }
+            } else {
+                if root_to_check is .Some(_) { fail VOTE_ERR_ROOT_DIFF_FORK }
+                fail VOTE_ERR_SLOTS_MISMATCH
+            }
+        } else if proposed_vote_slot > ancestor_slot {
+            sh_idx -= 1
+        } else {
+            if root_to_check is .Some(_) {
+                root_to_check = .None
+            } else {
+                prop_idx += 1
+                sh_idx -= 1
+            }
+        }
+    }
+
+    if prop_idx != proposed_lockouts.len() { fail VOTE_ERR_SLOTS_MISMATCH }
+    if sh_idx >= slot_hashes.len() { fail VOTE_ERR_ASSERTION_FAILED }
+    if slot_hashes[sh_idx].hash != proposed_hash { fail VOTE_ERR_SLOT_HASH_MISMATCH }
+
+    if filter_indices.len() > 0 {
+        let retained: Vec<VoteLanded> = Vec.with_capacity(proposed_lockouts.len() - filter_indices.len())
+        let fi: u64 = 0
+        for idx in 0..proposed_lockouts.len() {
+            if fi < filter_indices.len() && idx == filter_indices[fi] {
+                fi += 1
+            } else {
+                retained.push(proposed_lockouts[idx])
+            }
+        }
+        proposed_lockouts = move retained
+    }
+
+    proposed_root
+}
+
+priv fn vote_process_new_state(
+    mut state: VoteStateV4,
+    move new_state: Vec<VoteLanded>,
+    new_root: Option<u64>,
+    timestamp: Option<i64>,
+    epoch: u64,
+    current_slot: u64,
+) fails { Wrong } {
+    if new_state.len() == 0 { fail VOTE_ERR_EMPTY_SLOTS }
+    if new_state.len() > VOTE_MAX_LOCKOUT_HISTORY { fail VOTE_ERR_TOO_MANY_VOTES }
+
+    match (new_root, state.root_slot) {
+        (.Some(nr), .Some(cr)) => { if nr < cr { fail VOTE_ERR_ROOT_ROLLBACK } },
+        (.None, .Some(_)) => { fail VOTE_ERR_ROOT_ROLLBACK },
+        _ => {},
+    }
+
+    for i in 0..new_state.len() {
+        let v = new_state[i]
+        if v.conf == 0 { fail VOTE_ERR_ZERO_CONFS }
+        if v.conf > VOTE_MAX_LOCKOUT_HISTORY.to_u32() { fail VOTE_ERR_CONF_TOO_LARGE }
+        if new_root is .Some(nr) {
+            if nr != 0 && v.slot <= nr { fail VOTE_ERR_SLOT_SMALLER_ROOT }
+        }
+        if i > 0 {
+            let prev = new_state[i - 1]
+            if prev.slot >= v.slot { fail VOTE_ERR_SLOTS_NOT_ORDERED }
+            if prev.conf <= v.conf { fail VOTE_ERR_CONFS_NOT_ORDERED }
+            if v.slot > vote_last_locked_out_slot(prev.slot, prev.conf) { fail VOTE_ERR_NEW_LOCKOUT_MISMATCH }
+        }
+    }
+
+    let cur_idx: u64 = 0
+    let new_idx: u64 = 0
+    let earned_credits: u64 = 0
+
+    if new_root is .Some(nr) {
+        while cur_idx < state.votes.len() {
+            if state.votes[cur_idx].slot <= nr {
+                earned_credits = earned_credits.saturating_add(vote_credits_for_latency(state.votes[cur_idx].latency))
+                cur_idx += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    while cur_idx < state.votes.len() && new_idx < new_state.len() {
+        let cur_v = state.votes[cur_idx]
+        let new_v = new_state[new_idx]
+        if cur_v.slot < new_v.slot {
+            if vote_last_locked_out_slot(cur_v.slot, cur_v.conf) >= new_v.slot {
+                fail VOTE_ERR_LOCKOUT_CONFLICT
+            }
+            cur_idx += 1
+        } else if cur_v.slot == new_v.slot {
+            if new_v.conf < cur_v.conf { fail VOTE_ERR_CONF_ROLLBACK }
+            new_state[new_idx].latency = cur_v.latency
+            cur_idx += 1
+            new_idx += 1
+        } else {
+            new_idx += 1
+        }
+    }
+
+    for i in 0..new_state.len() {
+        if new_state[i].latency == 0 {
+            new_state[i].latency = vote_compute_latency(new_state[i].slot, current_slot)
+        }
+    }
+
+    if state.root_slot != new_root {
+        vote_increment_credits(mut state, epoch, earned_credits)
+    }
+    if timestamp is .Some(ts) {
+        let last_slot = new_state[new_state.len() - 1].slot
+        vote_process_timestamp(mut state, last_slot, ts)?
+    }
+    state.root_slot = new_root
+    state.votes = move new_state
+}
+
+// ============================================================================
+// Instruction Handlers
+// ============================================================================
+
+priv fn Run.vote_ix_init(mut r: Run, store: Store, frame: Frame, init: VoteInitArgs, signers: [Key]) fails { Wrong } {
+    let rent = vote_get_rent_checked(r, store, frame, 1)?
+    let vote_role = frame.roles[0]
+    let vote_len = r.held[vote_role.index].data.len()
+    if r.held[vote_role.index].lamports < rent.minimum_balance(vote_len) {
+        fail INSUFFICIENT_FUNDS
+    }
+    let clock = vote_get_clock_checked(r, store, frame, 2)?
+    if vote_len != VOTE_STATE_V4_SIZE { fail INVALID_ACCOUNT }
+    let uninit = is_vote_state_uninitialized(r.held[vote_role.index].data) ?? fail INVALID_ACCOUNT
+    if !uninit { fail VOTE_ALREADY_INITIALIZED }
+    vote_verify_signer(signers, init.node_pubkey)?
+
+    let vote_key = r.held[vote_role.index].key
+    let state = VoteStateV4 {
+        node_pubkey: init.node_pubkey,
+        authorized_withdrawer: init.authorized_withdrawer,
+        inflation_rewards_collector: vote_key,
+        block_revenue_collector: init.node_pubkey,
+        inflation_rewards_commission_bps: init.commission.to_u16().saturating_mul(100),
+        block_revenue_commission_bps: 10_000u16,
+        pending_delegator_rewards: 0u64,
+        bls_pubkey_compressed: .None,
+        votes: [],
+        root_slot: .None,
+        authorized_voters: [VoteAuthorizedVoter { epoch: clock.epoch, pubkey: init.authorized_voter }],
+        epoch_credits: [],
+        last_timestamp: VoteBlockTimestamp { slot: 0, timestamp: 0 },
+    }
+    r.vote_write_state(store, frame, 0, state)?
+}
+
+priv fn Run.vote_ix_init_v2(mut r: Run, store: Store, frame: Frame, init: VoteInitV2Args, signers: [Key], feats: VoteFeatures) fails { Wrong } {
+    if !(feats.bls_pubkey_management && feats.custom_commission_collector && feats.block_revenue_sharing && feats.vote_account_initialize_v2) {
+        fail INVALID_INSTRUCTION
+    }
+    vote_need(frame, 4)?
+    let clock = vote_get_clock_sysvar(store)?
+    let rent = vote_get_rent_sysvar(store)?
+
+    let vote_role = frame.roles[0]
+    let vote_key = r.held[vote_role.index].key
+    if r.held[vote_role.index].data.len() != VOTE_STATE_V4_SIZE { fail INVALID_ACCOUNT }
+    let uninit = is_vote_state_uninitialized(r.held[vote_role.index].data) ?? fail INVALID_ACCOUNT
+    if !uninit { fail VOTE_ALREADY_INITIALIZED }
+    vote_verify_signer(signers, init.node_pubkey)?
+
+    let inflation_collector = vote_validate_collector(r, frame, vote_key, 2, rent)?
+    let block_rev_collector = vote_validate_collector(r, frame, vote_key, 3, rent)?
+
+    r.vote_charge_and_verify_pop(vote_key, init.bls_pubkey, init.bls_pop)?
+
+    let state = VoteStateV4 {
+        node_pubkey: init.node_pubkey,
+        authorized_withdrawer: init.authorized_withdrawer,
+        inflation_rewards_collector: inflation_collector,
+        block_revenue_collector: block_rev_collector,
+        inflation_rewards_commission_bps: init.inflation_rewards_commission_bps,
+        block_revenue_commission_bps: init.block_revenue_commission_bps,
+        pending_delegator_rewards: 0u64,
+        bls_pubkey_compressed: .Some(init.bls_pubkey),
+        votes: [],
+        root_slot: .None,
+        authorized_voters: [VoteAuthorizedVoter { epoch: clock.epoch, pubkey: init.authorized_voter }],
+        epoch_credits: [],
+        last_timestamp: VoteBlockTimestamp { slot: 0, timestamp: 0 },
+    }
+    r.vote_write_state(store, frame, 0, state)?
+}
+
+priv fn Run.vote_do_authorize(
+    mut r: Run,
+    store: Store,
+    frame: Frame,
+    new_auth: Key,
+    auth_kind: VoteAuthKind,
+    signers: [Key],
+    clock: ClockSysvar,
+    feats: VoteFeatures,
+) fails { Wrong } {
+    let vote_role = frame.roles[0]
+    let vote_key = r.held[vote_role.index].key
+    let state = vote_load_checked(vote_key, r.held[vote_role.index].data)?
+
+    match auth_kind {
+        .Voter => {
+            if feats.bls_pubkey_management && state.bls_pubkey_compressed is .Some(_) {
+                fail INVALID_INSTRUCTION
+            }
+            let withdrawer_signed = vote_has_signer(signers, state.authorized_withdrawer)
+            if clock.leader_schedule_epoch == std.u64.MAX { fail INVALID_ACCOUNT }
+            let target_epoch = clock.leader_schedule_epoch + 1
+            let epoch_voter = vote_get_and_update_authorized_voter(mut state, clock.epoch)?
+            if !withdrawer_signed {
+                vote_verify_signer(signers, epoch_voter)?
+            }
+            if vote_auth_voters_contains(state.authorized_voters, target_epoch) {
+                fail VOTE_ERR_TOO_SOON_REAUTH
+            }
+            vote_auth_voters_insert(mut state.authorized_voters, target_epoch, new_auth)
+        },
+        .Withdrawer => {
+            vote_verify_signer(signers, state.authorized_withdrawer)?
+            state.authorized_withdrawer = new_auth
+        },
+        .VoterWithBLS { bls_pubkey, bls_pop } => {
+            if !feats.bls_pubkey_management { fail INVALID_INSTRUCTION }
+            let withdrawer_signed = vote_has_signer(signers, state.authorized_withdrawer)
+            // Agave order: BLS PoP verification (and its 34,500 CU charge) runs BEFORE voter signer/epoch checks.
+            r.vote_charge_and_verify_pop(vote_key, bls_pubkey, bls_pop)?
+            if clock.leader_schedule_epoch == std.u64.MAX { fail INVALID_ACCOUNT }
+            let target_epoch = clock.leader_schedule_epoch + 1
+            let epoch_voter = vote_get_and_update_authorized_voter(mut state, clock.epoch)?
+            if !withdrawer_signed {
+                vote_verify_signer(signers, epoch_voter)?
+            }
+            if vote_auth_voters_contains(state.authorized_voters, target_epoch) {
+                fail VOTE_ERR_TOO_SOON_REAUTH
+            }
+            vote_auth_voters_insert(mut state.authorized_voters, target_epoch, new_auth)
+            state.bls_pubkey_compressed = .Some(bls_pubkey)
+        },
+    }
+
+    r.vote_write_state(store, frame, 0, state)?
+}
+
+priv fn Run.vote_ix_authorize_with_seed(
+    mut r: Run,
+    store: Store,
+    frame: Frame,
+    new_auth: Key,
+    auth_kind: VoteAuthKind,
+    owner: Key,
+    seed: [u8],
+    feats: VoteFeatures,
+) fails { Wrong } {
+    let clock = vote_get_clock_checked(r, store, frame, 1)?
+    let expected: Vec<Key> = []
+    if vote_is_signer_at(r, frame, 2)? {
+        let base_key = vote_key_of(r, frame, 2)?
+        let derived = vote_create_with_seed(base_key, seed, owner)?
+        expected.push(derived)
+    }
+    r.vote_do_authorize(store, frame, new_auth, auth_kind, expected, clock, feats)?
+}
+
+priv fn Run.vote_ix_withdraw(mut r: Run, store: Store, frame: Frame, lamports: u64, signers: [Key]) fails { Wrong } {
+    vote_need(frame, 2)?
+    let rent = vote_get_rent_sysvar(store)?
+    let clock = vote_get_clock_sysvar(store)?
+
+    let vote_role = frame.roles[0]
+    let vote_key = r.held[vote_role.index].key
+    let state = vote_load_checked(vote_key, r.held[vote_role.index].data)?
+    vote_verify_signer(signers, state.authorized_withdrawer)?
+
+    let vote_lamports = r.held[vote_role.index].lamports
+    if lamports > vote_lamports { fail INSUFFICIENT_FUNDS }
+    let remaining = vote_lamports - lamports
+    let pending = state.pending_delegator_rewards
+
+    if remaining == 0 {
+        if pending > 0 { fail INSUFFICIENT_FUNDS }
+        if state.epoch_credits.len() > 0 {
+            let last_epoch = state.epoch_credits[state.epoch_credits.len() - 1].epoch
+            if clock.epoch.saturating_sub(last_epoch) < 2 {
+                fail VOTE_ERR_ACTIVE_CLOSE
+            }
+        }
+        // Deinitialize vote account state: zero entire buffer, keeping length unchanged.
+        r.check_change(VOTE, vote_role)?
+        let data_len = r.held[vote_role.index].data.len()
+        r.set_data(vote_role.index, Vec.zeroed_u8(data_len))
+    } else {
+        let min_rent = rent.minimum_balance(r.held[vote_role.index].data.len())
+        if pending > std.u64.MAX - min_rent { fail OVERFLOW }
+        let min_balance = min_rent + pending
+        if remaining < min_balance { fail INSUFFICIENT_FUNDS }
+    }
+
+    r.set_lamports(VOTE, vote_role, remaining)?
+    let to_role = frame.roles[1]
+    let to_have = r.held[to_role.index].lamports
+    if lamports > std.u64.MAX - to_have { fail OVERFLOW }
+    r.set_lamports(VOTE, to_role, to_have + lamports)?
+}
+
+priv fn Run.vote_ix_update_validator_identity(mut r: Run, store: Store, frame: Frame, signers: [Key], feats: VoteFeatures) fails { Wrong } {
+    vote_need(frame, 2)?
+    let node_key = vote_key_of(r, frame, 1)?
+    let vote_role = frame.roles[0]
+    let vote_key = r.held[vote_role.index].key
+    let state = vote_load_checked(vote_key, r.held[vote_role.index].data)?
+
+    vote_verify_signer(signers, state.authorized_withdrawer)?
+    vote_verify_signer(signers, node_key)?
+
+    state.node_pubkey = node_key
+    if !feats.custom_commission_collector {
+        state.block_revenue_collector = node_key
+    }
+    r.vote_write_state(store, frame, 0, state)?
+}
+
+priv fn Run.vote_ix_update_commission(mut r: Run, store: Store, frame: Frame, commission: u8, signers: [Key]) fails { Wrong } {
+    let vote_role = frame.roles[0]
+    let vote_key = r.held[vote_role.index].key
+    let state = vote_load_checked(vote_key, r.held[vote_role.index].data)?
+    vote_verify_signer(signers, state.authorized_withdrawer)?
+    state.inflation_rewards_commission_bps = commission.to_u16().saturating_mul(100)
+    r.vote_write_state(store, frame, 0, state)?
+}
+
+priv fn Run.vote_ix_update_commission_bps(
+    mut r: Run,
+    store: Store,
+    frame: Frame,
+    commission_bps: u16,
+    kind: u32,
+    signers: [Key],
+    feats: VoteFeatures,
+) fails { Wrong } {
+    if kind == 1 && !feats.block_revenue_sharing { fail INVALID_INSTRUCTION }
+    let vote_role = frame.roles[0]
+    let vote_key = r.held[vote_role.index].key
+    let state = vote_load_checked(vote_key, r.held[vote_role.index].data)?
+    vote_verify_signer(signers, state.authorized_withdrawer)?
+    if kind == 0 {
+        state.inflation_rewards_commission_bps = commission_bps
+    } else {
+        state.block_revenue_commission_bps = commission_bps
+    }
+    r.vote_write_state(store, frame, 0, state)?
+}
+
+priv fn Run.vote_ix_update_commission_collector(
+    mut r: Run,
+    store: Store,
+    frame: Frame,
+    kind: u32,
+    signers: [Key],
+    feats: VoteFeatures,
+) fails { Wrong } {
+    if !feats.custom_commission_collector { fail INVALID_INSTRUCTION }
+    vote_need(frame, 3)?
+    let rent = vote_get_rent_sysvar(store)?
+    let vote_role = frame.roles[0]
+    let vote_key = r.held[vote_role.index].key
+    let state = vote_load_checked(vote_key, r.held[vote_role.index].data)?
+    vote_verify_signer(signers, state.authorized_withdrawer)?
+    let new_collector = vote_validate_collector(r, frame, vote_key, 1, rent)?
+    if kind == 0 {
+        state.inflation_rewards_collector = new_collector
+    } else {
+        state.block_revenue_collector = new_collector
+    }
+    r.vote_write_state(store, frame, 0, state)?
+}
+
+priv fn Run.vote_ix_process_vsu(
+    mut r: Run,
+    store: Store,
+    frame: Frame,
+    move vsu: VoteStateUpdateData,
+    signers: [Key],
+) fails { Wrong } {
+    let slot_hashes = vote_get_slot_hashes(store)?
+    let clock = vote_get_clock_sysvar(store)?
+    let vote_role = frame.roles[0]
+    let vote_key = r.held[vote_role.index].key
+    let state = vote_load_checked(vote_key, r.held[vote_role.index].data)?
+
+    let authorized_voter = vote_get_and_update_authorized_voter(mut state, clock.epoch)?
+    vote_verify_signer(signers, authorized_voter)?
+
+    let lockouts = move vsu.lockouts
+    let final_root = vote_check_and_filter_proposed(state, mut lockouts, vsu.root, vsu.hash, slot_hashes)?
+    vote_process_new_state(mut state, move lockouts, final_root, vsu.timestamp, clock.epoch, clock.slot)?
+    r.vote_write_state(store, frame, 0, state)?
+}
+
+// ============================================================================
+// Public Entrypoints
+// ============================================================================
+
+/// Executes a native Solana Vote Program instruction using Agave v4.5.2 mainnet default features.
+pub fn Run.vote_program(mut r: Run, store: Store, frame: Frame, data: [u8]) fails { Wrong } {
+    r.vote_program_with(store, frame, data, vote_features_mainnet())?
+}
+
+/// Executes a native Solana Vote Program instruction with explicit `VoteFeatures` feature gates.
+pub fn Run.vote_program_with(mut r: Run, store: Store, frame: Frame, data: [u8], feats: VoteFeatures) fails { Wrong } {
+    // 1. Charge base 2,100 CUs before account/data checks (exact Agave entrypoint semantics).
+    if r.left < VOTE_DEFAULT_CU {
+        r.left = 0
+        fail NO_UNITS
+    }
+    r.left -= VOTE_DEFAULT_CU
+
+    // 2. Borrow account 0 and verify it is owned by the Vote Program.
+    vote_need(frame, 1)?
+    let vote_role = frame.roles[0]
+    if r.held[vote_role.index].owner != VOTE { fail INVALID_OWNER }
+
+    let signers = vote_all_signers(r, frame)
+
+    // 3. Deserialize VoteInstruction with 1,232-byte packet limit (trailing bytes accepted).
+    let limit = if data.len() < VOTE_PACKET_LIMIT { data.len() } else { VOTE_PACKET_LIMIT }
+    let it = std.bytes.Reader.new(data[0..limit])
+    let disc = it.u32_le() ?? fail INVALID_INSTRUCTION
+    let reject_legacy = feats.deprecate_legacy_vote_ixs || feats.alpenglow_migration_succeeded
+
+    match disc {
+        // 0: InitializeAccount(VoteInit)
+        0 => {
+            let node_pubkey = vote_read_key(mut it) ?? fail INVALID_INSTRUCTION
+            let authorized_voter = vote_read_key(mut it) ?? fail INVALID_INSTRUCTION
+            let authorized_withdrawer = vote_read_key(mut it) ?? fail INVALID_INSTRUCTION
+            let commission = it.u8() ?? fail INVALID_INSTRUCTION
+            let init = VoteInitArgs { node_pubkey, authorized_voter, authorized_withdrawer, commission }
+            r.vote_ix_init(store, frame, init, signers)?
+        },
+        // 1: Authorize(Pubkey, VoteAuthorize)
+        1 => {
+            let new_auth = vote_read_key(mut it) ?? fail INVALID_INSTRUCTION
+            let auth_kind = vote_read_auth_kind(mut it) ?? fail INVALID_INSTRUCTION
+            let clock = vote_get_clock_checked(r, store, frame, 1)?
+            r.vote_do_authorize(store, frame, new_auth, auth_kind, signers, clock, feats)?
+        },
+        // 2: Vote(Vote)
+        2 => {
+            let vote = vote_read_legacy_vote(mut it) ?? fail INVALID_INSTRUCTION
+            if reject_legacy { fail INVALID_INSTRUCTION }
+            let slot_hashes = vote_get_slot_hashes_checked(r, store, frame, 1)?
+            let clock = vote_get_clock_checked(r, store, frame, 2)?
+            let vote_key = r.held[vote_role.index].key
+            let state = vote_load_checked(vote_key, r.held[vote_role.index].data)?
+            let authorized_voter = vote_get_and_update_authorized_voter(mut state, clock.epoch)?
+            vote_verify_signer(signers, authorized_voter)?
+            vote_process_legacy_vote(mut state, vote, slot_hashes, clock.epoch, clock.slot)?
+            r.vote_write_state(store, frame, 0, state)?
+        },
+        // 3: Withdraw(u64)
+        3 => {
+            let lamports = it.u64_le() ?? fail INVALID_INSTRUCTION
+            r.vote_ix_withdraw(store, frame, lamports, signers)?
+        },
+        // 4: UpdateValidatorIdentity
+        4 => {
+            r.vote_ix_update_validator_identity(store, frame, signers, feats)?
+        },
+        // 5: UpdateCommission(u8)
+        5 => {
+            let commission = it.u8() ?? fail INVALID_INSTRUCTION
+            r.vote_ix_update_commission(store, frame, commission, signers)?
+        },
+        // 6: VoteSwitch(Vote, Hash)
+        6 => {
+            let vote = vote_read_legacy_vote(mut it) ?? fail INVALID_INSTRUCTION
+            let _switch_hash = vote_read_key(mut it) ?? fail INVALID_INSTRUCTION
+            if reject_legacy { fail INVALID_INSTRUCTION }
+            let slot_hashes = vote_get_slot_hashes_checked(r, store, frame, 1)?
+            let clock = vote_get_clock_checked(r, store, frame, 2)?
+            let vote_key = r.held[vote_role.index].key
+            let state = vote_load_checked(vote_key, r.held[vote_role.index].data)?
+            let authorized_voter = vote_get_and_update_authorized_voter(mut state, clock.epoch)?
+            vote_verify_signer(signers, authorized_voter)?
+            vote_process_legacy_vote(mut state, vote, slot_hashes, clock.epoch, clock.slot)?
+            r.vote_write_state(store, frame, 0, state)?
+        },
+        // 7: AuthorizeChecked(VoteAuthorize)
+        7 => {
+            let auth_kind = vote_read_auth_kind(mut it) ?? fail INVALID_INSTRUCTION
+            vote_need(frame, 4)?
+            let new_auth = vote_key_of(r, frame, 3)?
+            if !vote_is_signer_at(r, frame, 3)? { fail MISSING_SIGNATURE }
+            let clock = vote_get_clock_checked(r, store, frame, 1)?
+            r.vote_do_authorize(store, frame, new_auth, auth_kind, signers, clock, feats)?
+        },
+        // 8: UpdateVoteState(VoteStateUpdate)
+        8 => {
+            let vsu = vote_read_vote_state_update(mut it) ?? fail INVALID_INSTRUCTION
+            if reject_legacy { fail INVALID_INSTRUCTION }
+            r.vote_ix_process_vsu(store, frame, move vsu, signers)?
+        },
+        // 9: UpdateVoteStateSwitch(VoteStateUpdate, Hash)
+        9 => {
+            let vsu = vote_read_vote_state_update(mut it) ?? fail INVALID_INSTRUCTION
+            let _switch_hash = vote_read_key(mut it) ?? fail INVALID_INSTRUCTION
+            if reject_legacy { fail INVALID_INSTRUCTION }
+            r.vote_ix_process_vsu(store, frame, move vsu, signers)?
+        },
+        // 10: AuthorizeWithSeed(VoteAuthorizeWithSeedArgs)
+        10 => {
+            let auth_kind = vote_read_auth_kind(mut it) ?? fail INVALID_INSTRUCTION
+            let owner = vote_read_key(mut it) ?? fail INVALID_INSTRUCTION
+            let seed = vote_read_string(mut it) ?? fail INVALID_INSTRUCTION
+            let new_auth = vote_read_key(mut it) ?? fail INVALID_INSTRUCTION
+            vote_need(frame, 3)?
+            r.vote_ix_authorize_with_seed(store, frame, new_auth, auth_kind, owner, seed, feats)?
+        },
+        // 11: AuthorizeCheckedWithSeed(VoteAuthorizeCheckedWithSeedArgs)
+        11 => {
+            let auth_kind = vote_read_auth_kind(mut it) ?? fail INVALID_INSTRUCTION
+            let owner = vote_read_key(mut it) ?? fail INVALID_INSTRUCTION
+            let seed = vote_read_string(mut it) ?? fail INVALID_INSTRUCTION
+            vote_need(frame, 4)?
+            let new_auth = vote_key_of(r, frame, 3)?
+            if !vote_is_signer_at(r, frame, 3)? { fail MISSING_SIGNATURE }
+            r.vote_ix_authorize_with_seed(store, frame, new_auth, auth_kind, owner, seed, feats)?
+        },
+        // 12: CompactUpdateVoteState(CompactVoteStateUpdate)
+        12 => {
+            let vsu = vote_read_compact_vsu(mut it, false) ?? fail INVALID_INSTRUCTION
+            if reject_legacy { fail INVALID_INSTRUCTION }
+            r.vote_ix_process_vsu(store, frame, move vsu, signers)?
+        },
+        // 13: CompactUpdateVoteStateSwitch(CompactVoteStateUpdate, Hash)
+        13 => {
+            let vsu = vote_read_compact_vsu(mut it, false) ?? fail INVALID_INSTRUCTION
+            let _switch_hash = vote_read_key(mut it) ?? fail INVALID_INSTRUCTION
+            if reject_legacy { fail INVALID_INSTRUCTION }
+            r.vote_ix_process_vsu(store, frame, move vsu, signers)?
+        },
+        // 14: TowerSync(CompactTowerSync)
+        14 => {
+            let vsu = vote_read_compact_vsu(mut it, true) ?? fail INVALID_INSTRUCTION
+            if feats.alpenglow_migration_succeeded { fail INVALID_INSTRUCTION }
+            r.vote_ix_process_vsu(store, frame, move vsu, signers)?
+        },
+        // 15: TowerSyncSwitch(CompactTowerSync, Hash)
+        15 => {
+            let vsu = vote_read_compact_vsu(mut it, true) ?? fail INVALID_INSTRUCTION
+            let _switch_hash = vote_read_key(mut it) ?? fail INVALID_INSTRUCTION
+            if feats.alpenglow_migration_succeeded { fail INVALID_INSTRUCTION }
+            r.vote_ix_process_vsu(store, frame, move vsu, signers)?
+        },
+        // 16: InitializeAccountV2(VoteInitV2)
+        16 => {
+            let node_pubkey = vote_read_key(mut it) ?? fail INVALID_INSTRUCTION
+            let authorized_voter = vote_read_key(mut it) ?? fail INVALID_INSTRUCTION
+            let bls_pubkey = vote_read_fixed_48(mut it) ?? fail INVALID_INSTRUCTION
+            let bls_pop = vote_read_fixed_96(mut it) ?? fail INVALID_INSTRUCTION
+            let authorized_withdrawer = vote_read_key(mut it) ?? fail INVALID_INSTRUCTION
+            let inflation_rewards_commission_bps = it.u16_le() ?? fail INVALID_INSTRUCTION
+            let block_revenue_commission_bps = it.u16_le() ?? fail INVALID_INSTRUCTION
+            let init = VoteInitV2Args {
+                node_pubkey,
+                authorized_voter,
+                bls_pubkey,
+                bls_pop,
+                authorized_withdrawer,
+                inflation_rewards_commission_bps,
+                block_revenue_commission_bps,
+            }
+            r.vote_ix_init_v2(store, frame, init, signers, feats)?
+        },
+        // 17: UpdateCommissionCollector(CommissionKind)
+        17 => {
+            let kind = vote_read_commission_kind(mut it) ?? fail INVALID_INSTRUCTION
+            r.vote_ix_update_commission_collector(store, frame, kind, signers, feats)?
+        },
+        // 18: UpdateCommissionBps { commission_bps, kind }
+        18 => {
+            let commission_bps = it.u16_le() ?? fail INVALID_INSTRUCTION
+            let kind = vote_read_commission_kind(mut it) ?? fail INVALID_INSTRUCTION
+            r.vote_ix_update_commission_bps(store, frame, commission_bps, kind, signers, feats)?
+        },
+        // 19: DepositDelegatorRewards { deposit } (disabled in Agave 4.5.2)
+        19 => {
+            let _deposit = it.u64_le() ?? fail INVALID_INSTRUCTION
+            fail INVALID_INSTRUCTION
+        },
+        _ => { fail INVALID_INSTRUCTION },
+    }
+}

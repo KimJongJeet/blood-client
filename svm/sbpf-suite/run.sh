@@ -26,7 +26,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SVM="$(dirname "$HERE")"
 WORK="${SBPF_SUITE_WORK:-$HOME/.cache/blood-sbpf-suite}"
 LOG="$WORK/log"
-export PATH="$HOME/.blood/bin:$HOME/.cargo/bin:$PATH" CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$WORK/target"
+export PATH="${BLOOD_BIN:-$HOME/.blood/bin}:$HOME/.cargo/bin:$PATH" CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$WORK/target"
 # Every test on a thread of its own, also on a machine with one processor: the threads have the names of the tests.
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-$(($(nproc) > 1 ? $(nproc) : 2))}"
 unset SBPF_JIT_BACKEND SBPF_JIT_COUNTS BLOOD_SVM_LIB

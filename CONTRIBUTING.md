@@ -31,7 +31,7 @@ A test in the same folder. Tests of the node stand beside the code in `*_tests.b
 | `amm/` | `npm run amm test`, `npm run amm check`, `npm run amm lint` |
 | `web/` | `npm --prefix web test`, `npm --prefix web run build` |
 
-The [README](README.md#tests) has the tests of the other folders. All 9,531 of Firedancer's vectors for system calls and for the loader agree, and `official.mjs` ends with an error as soon as one does not.
+The [README](README.md#tests) has the tests of the other folders. All 64,768 of Firedancer's vectors for the loader, system calls, instructions, transactions and blocks agree, and `official.mjs` ends with an error as soon as one does not.
 
 The formulas of the AMM exist twice, in `amm/curve.blood` and in `web/src/lib/curve.ts`. Change both. If you touch something that the docs on the site quote, `node web/src/lib/docs/check.mjs` tells you.
 
@@ -54,6 +54,6 @@ A change must not break these:
 - **Alpenglow's certificates, sooner.** The node checks the votes that a leader writes into his block for an older one ([`finality.blood`](node/finality.blood)). The validators send each other certificates before that, and nothing takes those in yet.
 - **Other platforms.** So far the node is built and run on Linux on x86-64. Blood itself also supports Linux on arm64 and macOS on Apple silicon.
 
-A program that runs every block in full and gets the chain's bank hash is there already, only its source is not: [how far it is](README.md#every-block-in-full). So please do not begin another one.
+A program that runs every block in full and gets the chain's bank hash is there already: [how far it is](README.md#every-block-in-full), and [how it runs](svm/README.md#every-block-in-full). So please do not begin another one.
 
 These are large, so open an issue first and say which part you want to start with. A security problem does not belong in an issue: [SECURITY.md](SECURITY.md) says where to send it.

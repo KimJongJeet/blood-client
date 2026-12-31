@@ -1,0 +1,1618 @@
+/// Agave 4.5.2 BPF Loaders v1, v2, v3 (`BPFLoaderUpgradeable`), and v4 (`LoaderV4`),
+/// together with feature-gate decoding, deployment-slot delay (`DelayVisibility`),
+/// and multi-loader program ELF resolution.
+namespace svm
+
+// ============================================================================
+// Constants & Error Codes (private, `LDR_`-prefixed to avoid collisions)
+// ============================================================================
+
+/// Management entrypoint compute unit budgets (Agave 4.5.2).
+priv const LDR_V1_CU: u64 = 1_140
+priv const LDR_V2_CU: u64 = 570
+priv const LDR_V3_CU: u64 = 2_370
+priv const LDR_V4_CU: u64 = 2_000
+
+/// Packet/instruction data cap (`PACKET_DATA_SIZE`) unless `unbound_loader_v3_instruction_data` is active.
+priv const LDR_PACKET_SIZE: u64 = 1_232
+/// Write instruction header size (`u32` tag + `u32` offset + `u64` byte length).
+priv const LDR_V3_WRITE_HEADER_LEN: u64 = 16
+
+/// `UpgradeableLoaderState` discriminants (`u32` LE).
+priv const LDR_V3_STATE_UNINITIALIZED: u32 = 0
+priv const LDR_V3_STATE_BUFFER: u32 = 1
+priv const LDR_V3_STATE_PROGRAM: u32 = 2
+priv const LDR_V3_STATE_PROGRAMDATA: u32 = 3
+
+/// `UpgradeableLoaderState` fixed/metadata sizes.
+priv const LDR_V3_UNINIT_SIZE: u64 = 4
+priv const LDR_V3_PROGRAM_SIZE: u64 = 36
+priv const LDR_V3_BUFFER_META: u64 = 37
+priv const LDR_V3_PROGRAMDATA_META: u64 = 45
+
+/// SIMD-0431 minimum extend size (`10 KiB`).
+priv const LDR_V3_MIN_EXTEND: u64 = 10_240
+
+/// `LoaderV4State` layout (`#[repr(C)]`, 48 bytes: `slot: u64`, `authority: Pubkey`, `status: u64`).
+priv const LDR_V4_META: u64 = 48
+priv const LDR_V4_RETRACTED: u64 = 0
+priv const LDR_V4_DEPLOYED: u64 = 1
+priv const LDR_V4_FINALIZED: u64 = 2
+priv const LDR_V4_COOLDOWN_SLOTS: u64 = 1
+
+/// ELF magic bytes (`\x7fELF` as `u32` LE).
+priv const LDR_ELF_MAGIC: u32 = 0x464c457f
+
+/// Historical Loader v3 -> v4 migration authority (`3Scf35jMNk2xXBD6areNjgMtXgp5ZspDhms8vdcbzC42`).
+priv const LDR_MIGRATION_AUTHORITY: Key = key("3Scf35jMNk2xXBD6areNjgMtXgp5ZspDhms8vdcbzC42")
+
+/// Solana `InstructionError` numbers not exposed as named constants in `wrong.blood`.
+priv const LDR_ERR_INCORRECT_PROGRAM_ID: Wrong = Wrong { number: 6, code: 0 }
+priv const LDR_ERR_ALREADY_INITIALIZED: Wrong = Wrong { number: 8, code: 0 }
+priv const LDR_ERR_EXEC_MODIFIED: Wrong = Wrong { number: 17, code: 0 }
+priv const LDR_ERR_NOT_EXECUTABLE: Wrong = Wrong { number: 21, code: 0 }
+priv const LDR_ERR_BORROWED: Wrong = Wrong { number: 22, code: 0 }
+priv const LDR_ERR_EXEC_DATA_MODIFIED: Wrong = Wrong { number: 26, code: 0 }
+priv const LDR_ERR_EXEC_NOT_RENT_EXEMPT: Wrong = Wrong { number: 28, code: 0 }
+priv const LDR_ERR_IMMUTABLE: Wrong = Wrong { number: 41, code: 0 }
+priv const LDR_ERR_INCORRECT_AUTHORITY: Wrong = Wrong { number: 42, code: 0 }
+
+/// Agave feature gate IDs (`u64::from_le_bytes(pubkey[0..8])`).
+priv const LDR_FEAT_SET_AUTHORITY_CHECKED: u64 = 0x9f4323f726178849
+priv const LDR_FEAT_SET_PROGRAM_DATA_TO_ELF_LEN: u64 = 0x0aa7b29de47f96cb
+priv const LDR_FEAT_MIN_EXTEND_SIZE: u64 = 0xbe56a012b91e1808
+priv const LDR_FEAT_ALLOW_PREFUNDED_PD: u64 = 0x7b0bfb11986ce7bf
+priv const LDR_FEAT_REMOVE_EXTEND: u64 = 0xc2d9bb293769154b
+priv const LDR_FEAT_UNBOUND_IX_DATA: u64 = 0xac343a421f9cca30
+priv const LDR_FEAT_DISABLE_SBPF_V0_V1_V2_DEPLOY: u64 = 0xb0399cb49a7f7396
+priv const LDR_FEAT_ENABLE_SBPF_V1: u64 = 0xefc2cb9c2b40f3ff
+priv const LDR_FEAT_ENABLE_SBPF_V2: u64 = 0x408e6a8a269a6ad1
+priv const LDR_FEAT_ENABLE_SBPF_V3: u64 = 0x0f1fc5fdd7907244
+priv const LDR_FEAT_REMOVE_EXEC_CHECKS: u64 = 0x7864cf278798ebd7
+priv const LDR_FEAT_ENABLE_LOADER_V4: u64 = 0x22f4515111b41205
+priv const LDR_FEAT_ENABLE_EXTEND_CHECKED: u64 = 0x5425f53cee4679cf
+
+// ============================================================================
+// Feature Configuration
+// ============================================================================
+
+/// Feature-gate set governing BPF Loaders v1/v2/v3/v4 and program loading behavior.
+@derive(Copy, Eq)
+pub struct LoaderFeatures {
+    enable_set_authority_checked: bool = true
+    loader_v3_set_program_data_to_elf_length: bool = true
+    loader_v3_minimum_extend_program_size: bool = true
+    loader_v3_allow_prefunded_programdata: bool = false
+    loader_v3_remove_extend_program: bool = false
+    unbound_loader_v3_instruction_data: bool = false
+    disable_sbpf_v0_v1_v2_deployment: bool = true
+    enable_sbpf_v1: bool = true
+    enable_sbpf_v2: bool = true
+    enable_sbpf_v3: bool = true
+    remove_accounts_executable_flag_checks: bool = true
+    enable_loader_v4: bool = false
+    enable_extend_program_checked: bool = false
+}
+
+priv fn ldr_has_feat(features: [u64], id: u64) -> bool {
+    for f in features { if f == id { return true } }
+    false
+}
+
+/// Decodes a `LoaderFeatures` snapshot from a list of active 64-bit feature IDs
+/// (`u64::from_le_bytes(feature_pubkey[0..8])`, matching Firedancer `protosol` `FeatureSet`).
+pub fn loader_features_from_list(features: [u64]) -> LoaderFeatures {
+    LoaderFeatures {
+        enable_set_authority_checked: ldr_has_feat(features, LDR_FEAT_SET_AUTHORITY_CHECKED),
+        loader_v3_set_program_data_to_elf_length: ldr_has_feat(features, LDR_FEAT_SET_PROGRAM_DATA_TO_ELF_LEN),
+        loader_v3_minimum_extend_program_size: ldr_has_feat(features, LDR_FEAT_MIN_EXTEND_SIZE),
+        loader_v3_allow_prefunded_programdata: ldr_has_feat(features, LDR_FEAT_ALLOW_PREFUNDED_PD),
+        loader_v3_remove_extend_program: ldr_has_feat(features, LDR_FEAT_REMOVE_EXTEND),
+        unbound_loader_v3_instruction_data: ldr_has_feat(features, LDR_FEAT_UNBOUND_IX_DATA),
+        disable_sbpf_v0_v1_v2_deployment: ldr_has_feat(features, LDR_FEAT_DISABLE_SBPF_V0_V1_V2_DEPLOY),
+        enable_sbpf_v1: ldr_has_feat(features, LDR_FEAT_ENABLE_SBPF_V1),
+        enable_sbpf_v2: ldr_has_feat(features, LDR_FEAT_ENABLE_SBPF_V2),
+        enable_sbpf_v3: ldr_has_feat(features, LDR_FEAT_ENABLE_SBPF_V3),
+        remove_accounts_executable_flag_checks: ldr_has_feat(features, LDR_FEAT_REMOVE_EXEC_CHECKS),
+        enable_loader_v4: ldr_has_feat(features, LDR_FEAT_ENABLE_LOADER_V4),
+        enable_extend_program_checked: ldr_has_feat(features, LDR_FEAT_ENABLE_EXTEND_CHECKED),
+    }
+}
+
+/// Returns the Agave 4.5.2 mainnet feature configuration (epoch 1112+, slot >= 480,384,000).
+pub fn loader_features_mainnet() -> LoaderFeatures {
+    LoaderFeatures {
+        enable_set_authority_checked: true,
+        loader_v3_set_program_data_to_elf_length: true,
+        loader_v3_minimum_extend_program_size: true,
+        loader_v3_allow_prefunded_programdata: false,
+        loader_v3_remove_extend_program: false,
+        unbound_loader_v3_instruction_data: false,
+        disable_sbpf_v0_v1_v2_deployment: true,
+        enable_sbpf_v1: true,
+        enable_sbpf_v2: true,
+        enable_sbpf_v3: true,
+        remove_accounts_executable_flag_checks: true,
+        enable_loader_v4: false,
+        enable_extend_program_checked: false,
+    }
+}
+
+// ============================================================================
+// Internal Shared Helpers
+// ============================================================================
+
+priv fn ldr_charge(mut r: Run, cost: u64) fails { Wrong } {
+    if r.left < cost {
+        r.left = 0
+        fail NO_UNITS
+    }
+    r.left -= cost
+}
+
+priv fn ldr_need(frame: Frame, count: u64) fails { Wrong } {
+    if frame.roles.len() < count { fail MISSING_ACCOUNT }
+}
+
+priv fn Run.ldr_key_of(r: Run, frame: Frame, i: u64) -> Key {
+    r.held[frame.roles[i].index].key
+}
+
+priv fn Run.ldr_signed(r: Run, frame: Frame, i: u64) -> bool {
+    let target = r.held[frame.roles[i].index].key
+    for role in frame.roles {
+        if role.signer && r.held[role.index].key == target { return true }
+    }
+    false
+}
+
+/// Checks `InstructionAccount` at `idx` matches `sysvar_id` and reads `SysvarRent` from `store`.
+priv fn ldr_check_rent_sysvar(r: Run, store: Store, frame: Frame, idx: u64) -> RentSysvar fails { Wrong } {
+    ldr_need(frame, idx + 1)?
+    if r.ldr_key_of(frame, idx) != RENT { fail INVALID_ARGUMENT }
+    ldr_sysvar_rent_struct(store)?
+}
+
+/// Checks `InstructionAccount` at `idx` matches `CLOCK` and returns `Clock.slot` from `store`.
+priv fn ldr_check_clock_sysvar(r: Run, store: Store, frame: Frame, idx: u64) -> u64 fails { Wrong } {
+    ldr_need(frame, idx + 1)?
+    if r.ldr_key_of(frame, idx) != CLOCK { fail INVALID_ARGUMENT }
+    ldr_sysvar_clock(store)?
+}
+
+priv fn ldr_sysvar_clock(store: Store) -> u64 fails { Wrong } {
+    let .Some(raw) = store.sysvar(CLOCK) else { fail UNSUPPORTED_SYSVAR }
+    if raw.len() < 8 { fail UNSUPPORTED_SYSVAR }
+    std.bytes.load_u64_le(raw, 0)
+}
+
+priv fn ldr_sysvar_rent_struct(store: Store) -> RentSysvar fails { Wrong } {
+    let .Some(raw) = store.sysvar(RENT) else { fail UNSUPPORTED_SYSVAR }
+    if raw.len() >= RENT_BYTES {
+        if decode_rent(raw) is .Some(rv) { return rv }
+    }
+    if raw.len() >= 16 {
+        return RentSysvar {
+            lamports_per_byte_year: std.bytes.load_u64_le(raw, 0),
+            exemption_threshold_bits: std.bytes.load_u64_le(raw, 8),
+            burn_percent: DEFAULT_BURN_PERCENT,
+        }
+    }
+    fail UNSUPPORTED_SYSVAR
+}
+
+priv fn ldr_sysvar_rent_min(store: Store, data_len: u64) -> u64 fails { Wrong } {
+    let rv = ldr_sysvar_rent_struct(store)?
+    rv.minimum_balance(data_len)
+}
+
+/// Agave `BorrowedInstructionAccount::can_data_be_changed` parity.
+priv fn Run.ldr_can_change_data(r: Run, owner: Key, role: Role, feats: LoaderFeatures) fails { Wrong } {
+    if !feats.remove_accounts_executable_flag_checks && r.held[role.index].executable {
+        fail LDR_ERR_EXEC_DATA_MODIFIED
+    }
+    r.check_change(owner, role)?
+}
+
+/// Agave `BorrowedInstructionAccount::set_data_length` parity: validates resize limits and write/owner
+/// permissions BEFORE the no-op early return when `old_len == new_len`.
+priv fn Run.ldr_set_data_length(mut r: Run, owner: Key, role: Role, new_len: u64, feats: LoaderFeatures) fails { Wrong } {
+    let old_len = r.held[role.index].data.len()
+    if new_len > LARGEST_ACCOUNT { fail INVALID_REALLOC }
+    if new_len > old_len && r.growth + (new_len - old_len) > LARGEST_GROWTH { fail TOO_MUCH_GROWTH }
+    r.ldr_can_change_data(owner, role, feats)?
+    if new_len == old_len { return }
+    if new_len > old_len {
+        r.growth += new_len - old_len
+    } else {
+        r.growth = r.growth - less(r.growth, old_len - new_len)
+    }
+    let next = r.held[role.index].data.clone()
+    next.resize_u8(new_len, 0)
+    r.set_data(role.index, move next)
+}
+
+/// Agave `BorrowedInstructionAccount::checked_add_lamports` parity.
+priv fn Run.ldr_add_lamports(mut r: Run, program: Key, role: Role, amount: u64) fails { Wrong } {
+    let have = r.held[role.index].lamports
+    if amount > std.u64.MAX - have { fail OVERFLOW }
+    r.set_lamports(program, role, have + amount)?
+}
+
+/// Agave `BorrowedInstructionAccount::checked_sub_lamports` parity.
+priv fn Run.ldr_sub_lamports(mut r: Run, program: Key, role: Role, amount: u64) fails { Wrong } {
+    let have = r.held[role.index].lamports
+    if amount > have { fail OVERFLOW }
+    r.set_lamports(program, role, have - amount)?
+}
+
+/// Agave `BorrowedInstructionAccount::set_executable` parity.
+priv fn Run.ldr_set_executable(mut r: Run, store: Store, owner: Key, role: Role, is_exec: bool) fails { Wrong } {
+    let min_bal = store.rent(r.held[role.index].data.len())
+    if r.held[role.index].lamports < min_bal { fail LDR_ERR_EXEC_NOT_RENT_EXEMPT }
+    if r.held[role.index].owner != owner || !role.writable { fail LDR_ERR_EXEC_MODIFIED }
+    r.held[role.index].executable = is_exec
+}
+
+/// Invokes the System program via CPI from a loader instruction, with PDA signing on `made` (or `NO_PLACE`).
+/// Handles duplicate account indices in `asked` identically to `Run.find_roles`.
+priv fn Run.ldr_cpi_system(mut r: Run, store: Store, frame: Frame, asked: [(u64, bool)], made: u64, move order: Vec<u8>) fails { Wrong } {
+    let system = r.find(SYSTEM)
+    if system == NO_PLACE {
+        r.say_key("Unknown program ", SYSTEM, "")
+        fail MISSING_ACCOUNT
+    }
+    let roles = Vec.with_capacity<Role>(asked.len())
+    for i in 0..asked.len() {
+        let (at, signer) = asked[i]
+        if at >= frame.roles.len() { fail MISSING_ACCOUNT }
+        if !frame.roles[at].writable {
+            r.say_key("", r.ldr_key_of(frame, at), "'s writable privilege escalated")
+            fail ESCALATION
+        }
+        if signer && at != made && !r.ldr_signed(frame, at) {
+            r.say_key("", r.ldr_key_of(frame, at), "'s signer privilege escalated")
+            fail ESCALATION
+        }
+        let idx = frame.roles[at].index
+        let first = i
+        for k in 0..i {
+            if roles[k].index == idx {
+                first = k
+                break
+            }
+        }
+        if first < i {
+            roles[first].signer = roles[first].signer || signer
+            roles[first].writable = true
+        }
+        roles.push(Role { index: idx, signer, writable: true, first })
+    }
+    for i in 0..roles.len() {
+        let f = roles[i].first
+        if f != i {
+            roles[i].signer = roles[f].signer
+            roles[i].writable = roles[f].writable
+        }
+    }
+    if r.step(store, system, move roles, move order, frame.place) is .Some(why) { fail why }
+}
+
+/// Reads the sBPF version from the ELF64 header `e_flags` field at bytes `[48..52]`,
+/// matching `solana_sbpf::elf::get_sbpf_version`. Returns `None` when `elf.len() < 52`.
+priv fn ldr_get_sbpf_version(elf: [u8]) -> Option<u64> {
+    if elf.len() < 52 { return .None }
+    .Some(std.bytes.load_u32_le(elf, 48).to_u64())
+}
+
+/// Feature-aware deployment/extend ELF parser & bytecode verifier (`deploy_program!` parity).
+/// When `is_extend` is `true`, `disable_sbpf_v0_v1_v2_deployment` is bypassed (matching Agave 4.5.2).
+priv fn ldr_verify_elf(mut r: Run, elf: [u8], feats: LoaderFeatures, is_extend: bool) fails { Wrong } {
+    if elf.len() == 0 {
+        r.say(b"ELF error: Empty program bytecode")
+        fail INVALID_ACCOUNT
+    }
+    let parsed_ver: Option<u64> = try { .Some(read_new_program(elf)?.version) } catch {
+        BadProgram.Unreadable { .. } => .None,
+        BadProgram.Version => .None,
+        BadProgram.Text { .. } => .None,
+    }
+    let .Some(ver) = parsed_ver else {
+        r.say(b"ELF error: Failed to parse or verify program")
+        fail INVALID_ACCOUNT
+    }
+    let min_ver: u64 = if !is_extend && feats.disable_sbpf_v0_v1_v2_deployment { 3 } else { 0 }
+    let allowed = ver >= min_ver && match ver {
+        0 => true,
+        1 => feats.enable_sbpf_v1,
+        2 => feats.enable_sbpf_v2,
+        3 => feats.enable_sbpf_v3,
+        _ => false,
+    }
+    if !allowed {
+        r.say(b"ELF error: Unsupported SBPF version")
+        fail INVALID_ACCOUNT
+    }
+}
+
+// ============================================================================
+// Loaders v1 & v2 (Disabled in Agave 4.5.2)
+// ============================================================================
+
+/// BPF Loader v1 (Deprecated, `BPFLoader1111111111111111111111111111111111`):
+/// Consumes `1,140` compute units and fails with `UnsupportedProgramId` (Agave 4.5.2 parity).
+pub fn Run.loader_v1(mut r: Run, store: Store, frame: Frame, data: [u8]) fails { Wrong } {
+    ldr_charge(mut r, LDR_V1_CU)?
+    r.say(b"Deprecated loader is no longer supported")
+    fail UNSUPPORTED_PROGRAM
+}
+
+/// BPF Loader v2 (Default, `BPFLoader2111111111111111111111111111111111`):
+/// Consumes `570` compute units and fails with `UnsupportedProgramId` (Agave 4.5.2 parity).
+pub fn Run.loader_v2(mut r: Run, store: Store, frame: Frame, data: [u8]) fails { Wrong } {
+    ldr_charge(mut r, LDR_V2_CU)?
+    r.say(b"BPF loader management instructions are no longer supported")
+    fail UNSUPPORTED_PROGRAM
+}
+
+// ============================================================================
+// Loader v3 (`BPFLoaderUpgradeab1e11111111111111111111111`)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum LdrV3State {
+    Uninitialized
+    Buffer { authority: Option<Key> }
+    Program { programdata: Key }
+    ProgramData { slot: u64, authority: Option<Key> }
+}
+
+/// Exact bincode/wincode deserializer for `UpgradeableLoaderState`.
+priv fn ldr_v3_get_state(data: [u8]) -> LdrV3State fails { Wrong } {
+    if data.len() < 4 { fail INVALID_ACCOUNT }
+    let disc = std.bytes.load_u32_le(data, 0)
+    match disc {
+        0 => .Uninitialized,
+        1 => {
+            if data.len() < 5 { fail INVALID_ACCOUNT }
+            let tag = data[4]
+            if tag == 0 { .Buffer { authority: .None } }
+            else if tag == 1 {
+                if data.len() < 37 { fail INVALID_ACCOUNT }
+                .Buffer { authority: .Some(key_at(data, 5)) }
+            } else { fail INVALID_ACCOUNT }
+        },
+        2 => {
+            if data.len() < 36 { fail INVALID_ACCOUNT }
+            .Program { programdata: key_at(data, 4) }
+        },
+        3 => {
+            if data.len() < 13 { fail INVALID_ACCOUNT }
+            let slot = std.bytes.load_u64_le(data, 4)
+            let tag = data[12]
+            if tag == 0 { .ProgramData { slot, authority: .None } }
+            else if tag == 1 {
+                if data.len() < 45 { fail INVALID_ACCOUNT }
+                .ProgramData { slot, authority: .Some(key_at(data, 13)) }
+            } else { fail INVALID_ACCOUNT }
+        },
+        _ => fail INVALID_ACCOUNT,
+    }
+}
+
+/// Exact Agave `BorrowedInstructionAccount::set_state(&UpgradeableLoaderState)` parity:
+/// checks `can_data_be_changed`, checks `serialized_size <= data.len()` (`AccountDataTooSmall`),
+/// and writes ONLY `serialized_size` bytes at the front (preserving trailing bytes — critically,
+/// bytes `[13..45]` remain untouched when serializing `ProgramData { authority: None }`).
+priv fn Run.ldr_v3_set_state(mut r: Run, role: Role, state: LdrV3State, feats: LoaderFeatures) fails { Wrong } {
+    r.ldr_can_change_data(THIRD_LOADER, role, feats)?
+    let need_len: u64 = match state {
+        .Uninitialized => 4,
+        .Buffer { authority } => if authority is .Some(_) { 37 } else { 5 },
+        .Program { .. } => 36,
+        .ProgramData { authority, .. } => if authority is .Some(_) { 45 } else { 13 },
+    }
+    if need_len > r.held[role.index].data.len() { fail DATA_TOO_SMALL }
+    let next = r.held[role.index].data.clone()
+    match state {
+        .Uninitialized => {
+            next.put_u32_le(0, LDR_V3_STATE_UNINITIALIZED)
+        },
+        .Buffer { authority } => {
+            next.put_u32_le(0, LDR_V3_STATE_BUFFER)
+            match authority {
+                .Some(k) => {
+                    next[4] = 1u8
+                    Vec.copy_from_slice(mut next, 5, k.bytes, 0, 32)
+                },
+                .None => {
+                    next[4] = 0u8
+                },
+            }
+        },
+        .Program { programdata } => {
+            next.put_u32_le(0, LDR_V3_STATE_PROGRAM)
+            Vec.copy_from_slice(mut next, 4, programdata.bytes, 0, 32)
+        },
+        .ProgramData { slot, authority } => {
+            next.put_u32_le(0, LDR_V3_STATE_PROGRAMDATA)
+            next.put_u64_le(4, slot)
+            match authority {
+                .Some(k) => {
+                    next[12] = 1u8
+                    Vec.copy_from_slice(mut next, 13, k.bytes, 0, 32)
+                },
+                .None => {
+                    next[12] = 0u8
+                },
+            }
+        },
+    }
+    r.set_data(role.index, move next)
+}
+
+/// Full-parity BPF Loader v3 (`BPFLoaderUpgradeable`) entrypoint.
+/// Consumes `2,370` compute units and executes instructions `0..=7` (plus historical `8`/`9` when feature-enabled).
+pub fn Run.loader_v3(mut r: Run, store: Store, frame: Frame, data: [u8], feats: LoaderFeatures) fails { Wrong } {
+    ldr_charge(mut r, LDR_V3_CU)?
+    if data.len() < 4 { fail INVALID_INSTRUCTION }
+    let tag = std.bytes.load_u32_le(data, 0)
+
+    if tag == 1 {
+        // `Write` is parsed in-place with explicit 1232B cap unless `unbound_loader_v3_instruction_data` is ON.
+        if data.len() < LDR_V3_WRITE_HEADER_LEN { fail INVALID_INSTRUCTION }
+        let offset = std.bytes.load_u32_le(data, 4).to_u64()
+        let bytes_len = std.bytes.load_u64_le(data, 8)
+        if bytes_len > data.len() - LDR_V3_WRITE_HEADER_LEN { fail INVALID_INSTRUCTION }
+        if !feats.unbound_loader_v3_instruction_data
+            && bytes_len > LDR_PACKET_SIZE - LDR_V3_WRITE_HEADER_LEN
+        {
+            fail INVALID_INSTRUCTION
+        }
+        let payload = data[LDR_V3_WRITE_HEADER_LEN..LDR_V3_WRITE_HEADER_LEN + bytes_len]
+        r.ldr_v3_write(frame, offset, payload, feats)?
+        return
+    }
+
+    if !feats.unbound_loader_v3_instruction_data && data.len() > LDR_PACKET_SIZE {
+        fail INVALID_INSTRUCTION
+    }
+
+    match tag {
+        0 => r.ldr_v3_init_buffer(frame, feats)?,
+        2 => {
+            if data.len() < 12 { fail INVALID_INSTRUCTION }
+            let max_data_len = std.bytes.load_u64_le(data, 4)
+            r.ldr_v3_deploy(store, frame, max_data_len, feats)?
+        },
+        3 => r.ldr_v3_upgrade(store, frame, feats)?,
+        4 => r.ldr_v3_set_authority(frame, false, feats)?,
+        5 => r.ldr_v3_close(store, frame, feats)?,
+        6 => {
+            if data.len() < 8 { fail INVALID_INSTRUCTION }
+            let additional_bytes = std.bytes.load_u32_le(data, 4).to_u64()
+            if feats.loader_v3_remove_extend_program {
+                r.say(b"ExtendProgram has been disabled")
+                fail INVALID_INSTRUCTION
+            }
+            r.ldr_v3_extend(store, frame, additional_bytes, false, feats)?
+        },
+        7 => r.ldr_v3_set_authority(frame, true, feats)?,
+        8 => {
+            if !feats.enable_loader_v4 { fail INVALID_INSTRUCTION }
+            r.ldr_v3_migrate(store, frame, feats)?
+        },
+        9 => {
+            if !feats.enable_extend_program_checked { fail INVALID_INSTRUCTION }
+            if data.len() < 8 { fail INVALID_INSTRUCTION }
+            let additional_bytes = std.bytes.load_u32_le(data, 4).to_u64()
+            r.ldr_v3_extend(store, frame, additional_bytes, true, feats)?
+        },
+        _ => fail INVALID_INSTRUCTION,
+    }
+}
+
+/// `InitializeBuffer (0)`: `[0]` buffer (W), `[1]` authority.
+priv fn Run.ldr_v3_init_buffer(mut r: Run, frame: Frame, feats: LoaderFeatures) fails { Wrong } {
+    ldr_need(frame, 2)?
+    let buf = frame.roles[0]
+    let state = ldr_v3_get_state(r.held[buf.index].data)?
+    if state != .Uninitialized {
+        r.say(b"Buffer account already initialized")
+        fail LDR_ERR_ALREADY_INITIALIZED
+    }
+    let auth = r.ldr_key_of(frame, 1)
+    r.ldr_v3_set_state(buf, .Buffer { authority: .Some(auth) }, feats)?
+}
+
+/// `Write (1)`: `[0]` buffer (W), `[1]` authority (S).
+priv fn Run.ldr_v3_write(mut r: Run, frame: Frame, offset: u64, payload: [u8], feats: LoaderFeatures) fails { Wrong } {
+    ldr_need(frame, 2)?
+    let buf = frame.roles[0]
+    match ldr_v3_get_state(r.held[buf.index].data)? {
+        .Buffer { authority } => {
+            if authority is .None {
+                r.say(b"Buffer is immutable")
+                fail LDR_ERR_IMMUTABLE
+            }
+            if authority != .Some(r.ldr_key_of(frame, 1)) {
+                r.say(b"Incorrect buffer authority provided")
+                fail LDR_ERR_INCORRECT_AUTHORITY
+            }
+            if !r.ldr_signed(frame, 1) {
+                r.say(b"Buffer authority did not sign")
+                fail MISSING_SIGNATURE
+            }
+        },
+        _ => {
+            r.say(b"Invalid Buffer account")
+            fail INVALID_ACCOUNT
+        },
+    }
+    r.ldr_can_change_data(THIRD_LOADER, buf, feats)?
+    if offset > std.u64.MAX - LDR_V3_BUFFER_META { fail DATA_TOO_SMALL }
+    let start = LDR_V3_BUFFER_META + offset
+    let cur_len = r.held[buf.index].data.len()
+    if start > cur_len || payload.len() > cur_len - start {
+        r.say(b"Write overflow")
+        fail DATA_TOO_SMALL
+    }
+    let next = r.held[buf.index].data.clone()
+    if payload.len() > 0 { Vec.copy_from_slice(mut next, start, payload, 0, payload.len()) }
+    r.set_data(buf.index, move next)
+}
+
+/// `DeployWithMaxDataLen (2)`:
+/// `[0]` payer (W, S), `[1]` programdata (W), `[2]` program (W), `[3]` buffer (W),
+/// `[4]` rent, `[5]` clock, `[6]` system, `[7]` upgrade authority (S).
+priv fn Run.ldr_v3_deploy(mut r: Run, store: Store, frame: Frame, max_data_len: u64, feats: LoaderFeatures) fails { Wrong } {
+    ldr_need(frame, 4)?
+    let payer_role = frame.roles[0]
+    let pd_role = frame.roles[1]
+    let pd_key = r.ldr_key_of(frame, 1)
+    let rent = ldr_check_rent_sysvar(r, store, frame, 4)?
+    let clock_slot = ldr_check_clock_sysvar(r, store, frame, 5)?
+    ldr_need(frame, 8)?
+    let prog_role = frame.roles[2]
+    let buf_role = frame.roles[3]
+    let auth_key = r.ldr_key_of(frame, 7)
+
+    // 1. Verify Program account [2]
+    if ldr_v3_get_state(r.held[prog_role.index].data)? != .Uninitialized {
+        r.say(b"Program account already initialized")
+        fail LDR_ERR_ALREADY_INITIALIZED
+    }
+    let prog_len = r.held[prog_role.index].data.len()
+    if prog_len < LDR_V3_PROGRAM_SIZE {
+        r.say(b"Program account too small")
+        fail DATA_TOO_SMALL
+    }
+    if r.held[prog_role.index].lamports < rent.minimum_balance(prog_len) {
+        r.say(b"Program account not rent-exempt")
+        fail LDR_ERR_EXEC_NOT_RENT_EXEMPT
+    }
+    let prog_key = r.ldr_key_of(frame, 2)
+
+    // 2. Verify Buffer account [3]
+    if !buf_role.writable {
+        r.say(b"Buffer account not writeable")
+        fail INVALID_ARGUMENT
+    }
+    if r.held[buf_role.index].owner != THIRD_LOADER {
+        r.say(b"Buffer account not owned by loader")
+        fail LDR_ERR_INCORRECT_PROGRAM_ID
+    }
+    match ldr_v3_get_state(r.held[buf_role.index].data)? {
+        .Buffer { authority } => {
+            if authority != .Some(auth_key) {
+                r.say(b"Buffer and upgrade authority don't match")
+                fail LDR_ERR_INCORRECT_AUTHORITY
+            }
+            if !r.ldr_signed(frame, 7) {
+                r.say(b"Upgrade authority did not sign")
+                fail MISSING_SIGNATURE
+            }
+        },
+        _ => {
+            r.say(b"Invalid Buffer account")
+            fail INVALID_ARGUMENT
+        },
+    }
+    let buf_len = r.held[buf_role.index].data.len()
+    let elf_len = buf_len.saturating_sub(LDR_V3_BUFFER_META)
+    if buf_len < LDR_V3_BUFFER_META || elf_len == 0 {
+        r.say(b"Buffer account too small")
+        fail INVALID_ACCOUNT
+    }
+    if max_data_len < elf_len {
+        r.say(b"Max data length is too small to hold Buffer data")
+        fail DATA_TOO_SMALL
+    }
+    if max_data_len > LARGEST_ACCOUNT - LDR_V3_PROGRAMDATA_META {
+        r.say(b"Max data length is too large")
+        fail INVALID_ARGUMENT
+    }
+    let pd_len = LDR_V3_PROGRAMDATA_META + max_data_len
+
+    // 3. Verify ProgramData PDA derivation
+    let derived = loader_programdata_address(prog_key) ?? fail INVALID_ARGUMENT
+    if derived != pd_key {
+        r.say(b"ProgramData address is not derived")
+        fail INVALID_ARGUMENT
+    }
+
+    // 4. Drain Buffer lamports to Payer before System CPI
+    if payer_role.index == buf_role.index { fail LDR_ERR_BORROWED }
+    let drained = r.held[buf_role.index].lamports
+    r.ldr_add_lamports(THIRD_LOADER, payer_role, drained)?
+    r.set_lamports(THIRD_LOADER, buf_role, 0)?
+
+    // 5. CPI to System program to create ProgramData account
+    if feats.loader_v3_allow_prefunded_programdata {
+        let pd_lamps = r.held[pd_role.index].lamports
+        let top_up = rent.minimum_balance(pd_len).saturating_sub(pd_lamps)
+        let order: Vec<u8> = []
+        order.push_u32_le(13)
+        order.push_u64_le(top_up)
+        order.push_u64_le(pd_len)
+        order.push_bytes(THIRD_LOADER.bytes)
+        if top_up > 0 {
+            r.ldr_cpi_system(store, frame, [(1, true), (0, true), (3, false)], 1, move order)?
+        } else {
+            r.ldr_cpi_system(store, frame, [(1, true), (3, false)], 1, move order)?
+        }
+    } else {
+        let order: Vec<u8> = []
+        order.push_u32_le(0)
+        order.push_u64_le(std.num.max(1, rent.minimum_balance(pd_len)))
+        order.push_u64_le(pd_len)
+        order.push_bytes(THIRD_LOADER.bytes)
+        r.ldr_cpi_system(store, frame, [(0, true), (1, true), (3, false)], 1, move order)?
+    }
+
+    // 6. Verify ELF from Buffer account
+    if r.held[buf_role.index].data.len() < LDR_V3_BUFFER_META { fail DATA_TOO_SMALL }
+    let elf = r.held[buf_role.index].data.view_of()[LDR_V3_BUFFER_META..].to_vec()
+    ldr_verify_elf(mut r, elf, feats, false)?
+
+    // 7. Write ProgramData header + ELF and truncate Buffer to metadata length
+    if pd_role.index == buf_role.index { fail LDR_ERR_BORROWED }
+    r.ldr_v3_set_state(pd_role, .ProgramData { slot: clock_slot, authority: .Some(auth_key) }, feats)?
+    r.ldr_can_change_data(THIRD_LOADER, pd_role, feats)?
+    let pd_cur_len = r.held[pd_role.index].data.len()
+    if pd_cur_len < LDR_V3_PROGRAMDATA_META.saturating_add(elf.len()) { fail DATA_TOO_SMALL }
+    let pd_data = r.held[pd_role.index].data.clone()
+    Vec.copy_from_slice(mut pd_data, LDR_V3_PROGRAMDATA_META, elf, 0, elf.len())
+    r.set_data(pd_role.index, move pd_data)
+    r.ldr_set_data_length(THIRD_LOADER, buf_role, LDR_V3_BUFFER_META, feats)?
+
+    // 8. Write Program account state & mark executable
+    r.ldr_v3_set_state(prog_role, .Program { programdata: pd_key }, feats)?
+    r.ldr_set_executable(store, THIRD_LOADER, prog_role, true)?
+    r.held[prog_role.index].code = .Broken
+    r.say_key("Deployed program ", prog_key, "")
+}
+
+/// `Upgrade (3)`:
+/// `[0]` programdata (W), `[1]` program (W), `[2]` buffer (W), `[3]` spill (W),
+/// `[4]` rent, `[5]` clock, `[6]` upgrade authority (S).
+priv fn Run.ldr_v3_upgrade(mut r: Run, store: Store, frame: Frame, feats: LoaderFeatures) fails { Wrong } {
+    ldr_need(frame, 3)?
+    let pd_role = frame.roles[0]
+    let pd_key = r.ldr_key_of(frame, 0)
+    let rent = ldr_check_rent_sysvar(r, store, frame, 4)?
+    let clock_slot = ldr_check_clock_sysvar(r, store, frame, 5)?
+    ldr_need(frame, 7)?
+    let prog_role = frame.roles[1]
+    let buf_role = frame.roles[2]
+    let spill_role = frame.roles[3]
+    let auth_key = r.ldr_key_of(frame, 6)
+
+    // 1. Verify Program account [1]
+    if !prog_role.writable {
+        r.say(b"Program account not writeable")
+        fail INVALID_ARGUMENT
+    }
+    if r.held[prog_role.index].owner != THIRD_LOADER {
+        r.say(b"Program account not owned by loader")
+        fail LDR_ERR_INCORRECT_PROGRAM_ID
+    }
+    match ldr_v3_get_state(r.held[prog_role.index].data)? {
+        .Program { programdata } => {
+            if programdata != pd_key {
+                r.say(b"Program and ProgramData account mismatch")
+                fail INVALID_ARGUMENT
+            }
+        },
+        _ => {
+            r.say(b"Invalid Program account")
+            fail INVALID_ACCOUNT
+        },
+    }
+    let prog_key = r.ldr_key_of(frame, 1)
+
+    // 2. Verify Buffer account [2]
+    if !buf_role.writable {
+        r.say(b"Buffer account not writeable")
+        fail INVALID_ARGUMENT
+    }
+    if r.held[buf_role.index].owner != THIRD_LOADER {
+        r.say(b"Buffer account not owned by loader")
+        fail LDR_ERR_INCORRECT_PROGRAM_ID
+    }
+    match ldr_v3_get_state(r.held[buf_role.index].data)? {
+        .Buffer { authority } => {
+            if authority != .Some(auth_key) {
+                r.say(b"Buffer and upgrade authority don't match")
+                fail LDR_ERR_INCORRECT_AUTHORITY
+            }
+            if !r.ldr_signed(frame, 6) {
+                r.say(b"Upgrade authority did not sign")
+                fail MISSING_SIGNATURE
+            }
+        },
+        _ => {
+            r.say(b"Invalid Buffer account")
+            fail INVALID_ARGUMENT
+        },
+    }
+    let buf_lamports = r.held[buf_role.index].lamports
+    let buf_len = r.held[buf_role.index].data.len()
+    let elf_len = buf_len.saturating_sub(LDR_V3_BUFFER_META)
+    if buf_len < LDR_V3_BUFFER_META || elf_len == 0 {
+        r.say(b"Buffer account too small")
+        fail INVALID_ACCOUNT
+    }
+
+    // 3. Verify ProgramData account [0] (supports both post-SIMD-0433 resize and pre-SIMD-0433 fixed size)
+    let old_pd_len = r.held[pd_role.index].data.len()
+    let (new_pd_len, req_bal) = if feats.loader_v3_set_program_data_to_elf_length {
+        let resized = LDR_V3_PROGRAMDATA_META.saturating_add(elf_len)
+        if resized > LARGEST_ACCOUNT {
+            if r.logging { r.say(std.bytes.of_str("Resized ProgramData length of $resized bytes exceeds max account data length")) }
+            fail INVALID_ACCOUNT
+        }
+        (resized, std.num.max(1, rent.minimum_balance(resized)))
+    } else {
+        if old_pd_len < LDR_V3_PROGRAMDATA_META.saturating_add(elf_len) {
+            r.say(b"ProgramData account not large enough")
+            fail DATA_TOO_SMALL
+        }
+        (old_pd_len, std.num.max(1, rent.minimum_balance(old_pd_len)))
+    }
+
+    if r.held[pd_role.index].lamports.saturating_add(buf_lamports) < req_bal {
+        r.say(b"Buffer account balance too low to fund upgrade")
+        fail INSUFFICIENT_FUNDS
+    }
+    match ldr_v3_get_state(r.held[pd_role.index].data)? {
+        .ProgramData { slot, authority } => {
+            if clock_slot == slot {
+                r.say(b"Program was deployed in this block already")
+                fail INVALID_ARGUMENT
+            }
+            if authority is .None {
+                r.say(b"Program not upgradeable")
+                fail LDR_ERR_IMMUTABLE
+            }
+            if authority != .Some(auth_key) {
+                r.say(b"Incorrect upgrade authority provided")
+                fail LDR_ERR_INCORRECT_AUTHORITY
+            }
+            if !r.ldr_signed(frame, 6) {
+                r.say(b"Upgrade authority did not sign")
+                fail MISSING_SIGNATURE
+            }
+        },
+        _ => {
+            r.say(b"Invalid ProgramData account")
+            fail INVALID_ACCOUNT
+        },
+    }
+
+    // 4. Verify ELF from Buffer
+    let elf = r.held[buf_role.index].data.view_of()[LDR_V3_BUFFER_META..].to_vec()
+    ldr_verify_elf(mut r, elf, feats, false)?
+
+    // 5. Update ProgramData data (zero-filling any slack pre-SIMD-0433)
+    if pd_role.index == buf_role.index { fail LDR_ERR_BORROWED }
+    r.ldr_set_data_length(THIRD_LOADER, pd_role, new_pd_len, feats)?
+    let next_pd = Vec.zeroed_u8(new_pd_len)
+    next_pd.put_u32_le(0, LDR_V3_STATE_PROGRAMDATA)
+    next_pd.put_u64_le(4, clock_slot)
+    next_pd[12] = 1u8
+    Vec.copy_from_slice(mut next_pd, 13, auth_key.bytes, 0, 32)
+    Vec.copy_from_slice(mut next_pd, LDR_V3_PROGRAMDATA_META, elf, 0, elf.len())
+    r.set_data(pd_role.index, move next_pd)
+
+    // 6. Fund ProgramData to rent-exemption, spill remainder, truncate Buffer
+    if pd_role.index == spill_role.index || buf_role.index == spill_role.index { fail LDR_ERR_BORROWED }
+    let spill_amt = r.held[pd_role.index].lamports.saturating_add(buf_lamports).saturating_sub(req_bal)
+    r.ldr_add_lamports(THIRD_LOADER, spill_role, spill_amt)?
+    r.set_lamports(THIRD_LOADER, buf_role, 0)?
+    r.set_lamports(THIRD_LOADER, pd_role, req_bal)?
+    r.ldr_set_data_length(THIRD_LOADER, buf_role, LDR_V3_BUFFER_META, feats)?
+    r.held[prog_role.index].code = .Broken
+    r.say_key("Upgraded program ", prog_key, "")
+}
+
+/// `SetAuthority (4)` and `SetAuthorityChecked (7)`:
+/// `[0]` buffer or programdata (W), `[1]` current authority (S), `[2]` optional new authority (S if checked).
+priv fn Run.ldr_v3_set_authority(mut r: Run, frame: Frame, checked: bool, feats: LoaderFeatures) fails { Wrong } {
+    if checked && !feats.enable_set_authority_checked { fail INVALID_INSTRUCTION }
+    ldr_need(frame, if checked { 3 } else { 2 })?
+    let acc_role = frame.roles[0]
+    let present_auth = r.ldr_key_of(frame, 1)
+    let new_auth: Option<Key> = if frame.roles.len() >= 3 { .Some(r.ldr_key_of(frame, 2)) } else { .None }
+
+    match ldr_v3_get_state(r.held[acc_role.index].data)? {
+        .Buffer { authority } => {
+            if !checked && new_auth is .None {
+                r.say(b"Buffer authority is not optional")
+                fail LDR_ERR_INCORRECT_AUTHORITY
+            }
+            if authority is .None {
+                r.say(b"Buffer is immutable")
+                fail LDR_ERR_IMMUTABLE
+            }
+            if authority != .Some(present_auth) {
+                r.say(b"Incorrect buffer authority provided")
+                fail LDR_ERR_INCORRECT_AUTHORITY
+            }
+            if !r.ldr_signed(frame, 1) {
+                r.say(b"Buffer authority did not sign")
+                fail MISSING_SIGNATURE
+            }
+            if checked && !r.ldr_signed(frame, 2) {
+                r.say(b"New authority did not sign")
+                fail MISSING_SIGNATURE
+            }
+            r.ldr_v3_set_state(acc_role, .Buffer { authority: new_auth }, feats)?
+        },
+        .ProgramData { slot, authority } => {
+            if authority is .None {
+                r.say(b"Program not upgradeable")
+                fail LDR_ERR_IMMUTABLE
+            }
+            if authority != .Some(present_auth) {
+                r.say(b"Incorrect upgrade authority provided")
+                fail LDR_ERR_INCORRECT_AUTHORITY
+            }
+            if !r.ldr_signed(frame, 1) {
+                r.say(b"Upgrade authority did not sign")
+                fail MISSING_SIGNATURE
+            }
+            if checked && !r.ldr_signed(frame, 2) {
+                r.say(b"New authority did not sign")
+                fail MISSING_SIGNATURE
+            }
+            if !checked && feats.disable_sbpf_v0_v1_v2_deployment && new_auth is .None {
+                let acc_data: view Vec<u8> = r.held[acc_role.index].data
+                if acc_data.len() >= LDR_V3_PROGRAMDATA_META {
+                    let elf_slice = acc_data.view_of()[LDR_V3_PROGRAMDATA_META..]
+                    if ldr_get_sbpf_version(elf_slice) is .Some(ver) {
+                        if ver < 3 {
+                            if r.logging { r.say(std.bytes.of_str("Program targets SBPF V$ver, but finalizing requires SBPF V3 or newer")) }
+                            fail INVALID_ACCOUNT
+                        }
+                    }
+                }
+            }
+            r.ldr_v3_set_state(acc_role, .ProgramData { slot, authority: new_auth }, feats)?
+        },
+        _ => {
+            r.say(b"Account does not support authorities")
+            fail INVALID_ARGUMENT
+        },
+    }
+}
+
+/// Shared close body (`common_close_account` in Agave 4.5.2).
+priv fn Run.ldr_v3_common_close(mut r: Run, frame: Frame, authority: Option<Key>, feats: LoaderFeatures) fails { Wrong } {
+    if authority is .None {
+        r.say(b"Account is immutable")
+        fail LDR_ERR_IMMUTABLE
+    }
+    if authority != .Some(r.ldr_key_of(frame, 2)) {
+        r.say(b"Incorrect authority provided")
+        fail LDR_ERR_INCORRECT_AUTHORITY
+    }
+    if !r.ldr_signed(frame, 2) {
+        r.say(b"Authority did not sign")
+        fail MISSING_SIGNATURE
+    }
+    let close_role = frame.roles[0]
+    let recip_role = frame.roles[1]
+    let have = r.held[close_role.index].lamports
+    r.ldr_add_lamports(THIRD_LOADER, recip_role, have)?
+    r.set_lamports(THIRD_LOADER, close_role, 0)?
+    r.ldr_set_data_length(THIRD_LOADER, close_role, LDR_V3_UNINIT_SIZE, feats)?
+    r.ldr_v3_set_state(close_role, .Uninitialized, feats)?
+}
+
+/// `Close (5)`:
+/// `[0]` account to close (W), `[1]` recipient (W), `[2]` authority (S, Buffer/ProgramData),
+/// `[3]` associated Program account (W, ProgramData).
+priv fn Run.ldr_v3_close(mut r: Run, store: Store, frame: Frame, feats: LoaderFeatures) fails { Wrong } {
+    ldr_need(frame, 2)?
+    let close_role = frame.roles[0]
+    let recip_role = frame.roles[1]
+    if close_role.index == recip_role.index {
+        r.say(b"Recipient is the same as the account being closed")
+        fail INVALID_ARGUMENT
+    }
+    let close_key = r.ldr_key_of(frame, 0)
+    match ldr_v3_get_state(r.held[close_role.index].data)? {
+        .Uninitialized => {
+            let have = r.held[close_role.index].lamports
+            r.ldr_add_lamports(THIRD_LOADER, recip_role, have)?
+            r.set_lamports(THIRD_LOADER, close_role, 0)?
+            r.ldr_set_data_length(THIRD_LOADER, close_role, LDR_V3_UNINIT_SIZE, feats)?
+            r.say_key("Closed Uninitialized ", close_key, "")
+        },
+        .Buffer { authority } => {
+            ldr_need(frame, 3)?
+            r.ldr_v3_common_close(frame, authority, feats)?
+            r.say_key("Closed Buffer ", close_key, "")
+        },
+        .ProgramData { slot, authority } => {
+            ldr_need(frame, 4)?
+            let prog_role = frame.roles[3]
+            let prog_key = r.ldr_key_of(frame, 3)
+            if !prog_role.writable {
+                r.say(b"Program account is not writable")
+                fail INVALID_ARGUMENT
+            }
+            if r.held[prog_role.index].owner != THIRD_LOADER {
+                r.say(b"Program account not owned by loader")
+                fail LDR_ERR_INCORRECT_PROGRAM_ID
+            }
+            if !feats.remove_accounts_executable_flag_checks && !r.held[prog_role.index].executable {
+                r.say(b"Program account is not executable")
+                fail INVALID_ACCOUNT
+            }
+            let clock_slot = ldr_sysvar_clock(store)?
+            if clock_slot == slot {
+                r.say(b"Program was deployed in this block already")
+                fail INVALID_ARGUMENT
+            }
+            match ldr_v3_get_state(r.held[prog_role.index].data)? {
+                .Program { programdata } => {
+                    if programdata != close_key {
+                        r.say(b"ProgramData account does not match ProgramData account")
+                        fail INVALID_ARGUMENT
+                    }
+                    r.ldr_v3_common_close(frame, authority, feats)?
+                    r.held[prog_role.index].code = .Broken
+                    r.say_key("Closed Program ", prog_key, "")
+                },
+                _ => {
+                    r.say(b"Invalid Program account")
+                    fail INVALID_ARGUMENT
+                },
+            }
+        },
+        _ => {
+            r.say(b"Account does not support closing")
+            fail INVALID_ARGUMENT
+        },
+    }
+}
+
+/// `ExtendProgram (6)` (`check_authority = false`) and `ExtendProgramChecked (9)` (`check_authority = true`):
+/// Unchecked: `[0]` programdata (W), `[1]` program (W), `[2]` system (opt), `[3]` payer (W, S, opt).
+/// Checked:   `[0]` programdata (W), `[1]` program (W), `[2]` authority (S), `[3]` system (opt), `[4]` payer (W, S, opt).
+priv fn Run.ldr_v3_extend(
+    mut r: Run,
+    store: Store,
+    frame: Frame,
+    additional_bytes: u64,
+    check_authority: bool,
+    feats: LoaderFeatures,
+) fails { Wrong } {
+    if additional_bytes == 0 {
+        r.say(b"Additional bytes must be greater than 0")
+        fail INVALID_INSTRUCTION
+    }
+    ldr_need(frame, 1)?
+    let pd_role = frame.roles[0]
+    let pd_key = r.ldr_key_of(frame, 0)
+    if r.held[pd_role.index].owner != THIRD_LOADER {
+        r.say(b"ProgramData owner is invalid")
+        fail INVALID_OWNER
+    }
+    if !pd_role.writable {
+        r.say(b"ProgramData is not writable")
+        fail INVALID_ARGUMENT
+    }
+    ldr_need(frame, 2)?
+    let prog_role = frame.roles[1]
+    if !prog_role.writable {
+        r.say(b"Program account is not writable")
+        fail INVALID_ARGUMENT
+    }
+    if r.held[prog_role.index].owner != THIRD_LOADER {
+        r.say(b"Program account not owned by loader")
+        fail INVALID_OWNER
+    }
+    match ldr_v3_get_state(r.held[prog_role.index].data)? {
+        .Program { programdata } => {
+            if programdata != pd_key {
+                r.say(b"Program account does not match ProgramData account")
+                fail INVALID_ARGUMENT
+            }
+        },
+        _ => {
+            r.say(b"Invalid Program account")
+            fail INVALID_ACCOUNT
+        },
+    }
+
+    let old_len = r.held[pd_role.index].data.len()
+    let new_len = old_len.saturating_add(additional_bytes)
+    if new_len > LARGEST_ACCOUNT {
+        if r.logging { r.say(std.bytes.of_str("Extended ProgramData length of $new_len bytes exceeds max account data length of $LARGEST_ACCOUNT bytes")) }
+        fail INVALID_REALLOC
+    }
+    if feats.loader_v3_minimum_extend_program_size {
+        let headroom = LARGEST_ACCOUNT.saturating_sub(old_len)
+        if additional_bytes < LDR_V3_MIN_EXTEND && additional_bytes != headroom {
+            if r.logging {
+                r.say(std.bytes.of_str("ExtendProgram requires a minimum of $LDR_V3_MIN_EXTEND additional bytes or to extend to maximum size, but only $additional_bytes were requested"))
+            }
+            fail INVALID_ARGUMENT
+        }
+    }
+
+    let clock_slot = ldr_sysvar_clock(store)?
+    let upgrade_authority = match ldr_v3_get_state(r.held[pd_role.index].data)? {
+        .ProgramData { slot, authority } => {
+            if clock_slot == slot {
+                r.say(b"Program was extended in this block already")
+                fail INVALID_ARGUMENT
+            }
+            if authority is .None {
+                r.say(b"Cannot extend ProgramData accounts that are not upgradeable")
+                fail LDR_ERR_IMMUTABLE
+            }
+            if check_authority {
+                ldr_need(frame, 3)?
+                if authority != .Some(r.ldr_key_of(frame, 2)) {
+                    r.say(b"Incorrect upgrade authority provided")
+                    fail LDR_ERR_INCORRECT_AUTHORITY
+                }
+                if !r.ldr_signed(frame, 2) {
+                    r.say(b"Upgrade authority did not sign")
+                    fail MISSING_SIGNATURE
+                }
+            }
+            authority
+        },
+        _ => {
+            r.say(b"ProgramData state is invalid")
+            fail INVALID_ACCOUNT
+        },
+    }
+
+    let min_bal = std.num.max(1, ldr_sysvar_rent_min(store, new_len)?)
+    let required_payment = min_bal.saturating_sub(r.held[pd_role.index].lamports)
+    if required_payment > 0 {
+        let payer_idx: u64 = if check_authority { 4 } else { 3 }
+        ldr_need(frame, payer_idx + 1)?
+        let order: Vec<u8> = []
+        order.push_u32_le(2)
+        order.push_u64_le(required_payment)
+        r.ldr_cpi_system(store, frame, [(payer_idx, true), (0, false)], NO_PLACE, move order)?
+    }
+
+    r.ldr_set_data_length(THIRD_LOADER, pd_role, new_len, feats)?
+    if r.held[pd_role.index].data.len() < LDR_V3_PROGRAMDATA_META { fail DATA_TOO_SMALL }
+    let elf = r.held[pd_role.index].data.view_of()[LDR_V3_PROGRAMDATA_META..].to_vec()
+    // Explicitly continue to allow sBPF v0/v1/v2 during extend (`is_extend = true`).
+    ldr_verify_elf(mut r, elf, feats, true)?
+    r.ldr_v3_set_state(pd_role, .ProgramData { slot: clock_slot, authority: upgrade_authority }, feats)?
+    r.held[prog_role.index].code = .Broken
+    if r.logging { r.say(std.bytes.of_str("Extended ProgramData account by $additional_bytes bytes")) }
+}
+
+/// Historical `Migrate (8)` (gated by `enable_loader_v4`):
+/// `[0]` programdata (W), `[1]` program (W), `[2]` authority (S).
+priv fn Run.ldr_v3_migrate(mut r: Run, store: Store, frame: Frame, feats: LoaderFeatures) fails { Wrong } {
+    ldr_need(frame, 3)?
+    let pd_role = frame.roles[0]
+    let prog_role = frame.roles[1]
+    if pd_role.index == prog_role.index { fail LDR_ERR_BORROWED }
+    let pd_key = r.ldr_key_of(frame, 0)
+    let prog_key = r.ldr_key_of(frame, 1)
+    let auth_key = r.ldr_key_of(frame, 2)
+
+    if !pd_role.writable || !prog_role.writable { fail INVALID_ARGUMENT }
+    if r.held[pd_role.index].owner != THIRD_LOADER || r.held[prog_role.index].owner != THIRD_LOADER {
+        fail INVALID_OWNER
+    }
+    match ldr_v3_get_state(r.held[prog_role.index].data)? {
+        .Program { programdata } => {
+            if programdata != pd_key { fail INVALID_ARGUMENT }
+        },
+        _ => fail INVALID_ACCOUNT,
+    }
+    let clock_slot = ldr_sysvar_clock(store)?
+    let (slot, authority) = match ldr_v3_get_state(r.held[pd_role.index].data)? {
+        .ProgramData { slot, authority } => (slot, authority),
+        _ => fail INVALID_ACCOUNT,
+    }
+    if clock_slot == slot { fail INVALID_ARGUMENT }
+    let expected_auth = authority ?? prog_key
+    if auth_key != expected_auth && auth_key != LDR_MIGRATION_AUTHORITY {
+        fail LDR_ERR_INCORRECT_AUTHORITY
+    }
+    if !r.ldr_signed(frame, 2) { fail MISSING_SIGNATURE }
+
+    if r.held[pd_role.index].data.len() <= LDR_V3_PROGRAMDATA_META { fail INVALID_ACCOUNT }
+    let elf = r.held[pd_role.index].data.view_of()[LDR_V3_PROGRAMDATA_META..].to_vec()
+    ldr_verify_elf(mut r, elf, feats, false)?
+
+    let new_len = LDR_V4_META.saturating_add(elf.len())
+    let req_bal = std.num.max(1, ldr_sysvar_rent_min(store, new_len)?)
+    let pd_lamps = r.held[pd_role.index].lamports
+    let total_lamps = r.held[prog_role.index].lamports.saturating_add(pd_lamps)
+    if total_lamps < req_bal { fail INSUFFICIENT_FUNDS }
+
+    r.ldr_add_lamports(THIRD_LOADER, prog_role, pd_lamps)?
+    r.set_lamports(THIRD_LOADER, pd_role, 0)?
+    r.ldr_set_data_length(THIRD_LOADER, pd_role, LDR_V3_UNINIT_SIZE, feats)?
+    r.ldr_v3_set_state(pd_role, .Uninitialized, feats)?
+
+    r.ldr_set_data_length(THIRD_LOADER, prog_role, new_len, feats)?
+    let migrated = Vec.zeroed_u8(new_len)
+    migrated.put_u64_le(0, clock_slot)
+    let v4_auth = authority ?? prog_key
+    Vec.copy_from_slice(mut migrated, 8, v4_auth.bytes, 0, 32)
+    let v4_status: u64 = if authority is .Some(_) { LDR_V4_DEPLOYED } else { LDR_V4_FINALIZED }
+    migrated.put_u64_le(40, v4_status)
+    Vec.copy_from_slice(mut migrated, LDR_V4_META, elf, 0, elf.len())
+    r.set_data(prog_role.index, move migrated)
+    r.held[prog_role.index].owner = FOURTH_LOADER
+    r.held[prog_role.index].executable = true
+    r.held[prog_role.index].code = .Broken
+    r.held[prog_role.index].version += 1
+}
+
+// ============================================================================
+// Loader v4 (`LoaderV411111111111111111111111111111111111`)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct LdrV4State {
+    slot: u64
+    authority: Key
+    status: u64
+}
+
+priv fn ldr_v4_get_state(data: [u8]) -> LdrV4State fails { Wrong } {
+    if data.len() < LDR_V4_META { fail DATA_TOO_SMALL }
+    let slot = std.bytes.load_u64_le(data, 0)
+    let authority = key_at(data, 8)
+    let status = std.bytes.load_u64_le(data, 40)
+    LdrV4State { slot, authority, status }
+}
+
+priv fn ldr_v4_write_state(mut buf: Vec<u8>, state: LdrV4State) {
+    buf.put_u64_le(0, state.slot)
+    Vec.copy_from_slice(mut buf, 8, state.authority.bytes, 0, 32)
+    buf.put_u64_le(40, state.status)
+}
+
+/// Agave `solana-loader-v4-program` `check_program_account` parity.
+priv fn Run.ldr_v4_check_program_account(mut r: Run, frame: Frame) -> LdrV4State fails { Wrong } {
+    let prog = frame.roles[0]
+    let auth_key = r.ldr_key_of(frame, 1)
+    if r.held[prog.index].owner != FOURTH_LOADER {
+        r.say(b"Program not owned by loader")
+        fail INVALID_OWNER
+    }
+    let state = ldr_v4_get_state(r.held[prog.index].data)?
+    if !prog.writable {
+        r.say(b"Program is not writeable")
+        fail INVALID_ARGUMENT
+    }
+    if !r.ldr_signed(frame, 1) {
+        r.say(b"Authority did not sign")
+        fail MISSING_SIGNATURE
+    }
+    if state.authority != auth_key {
+        r.say(b"Incorrect authority provided")
+        fail LDR_ERR_INCORRECT_AUTHORITY
+    }
+    if state.status == LDR_V4_FINALIZED {
+        r.say(b"Program is finalized")
+        fail LDR_ERR_IMMUTABLE
+    }
+    state
+}
+
+/// Full-parity Loader v4 (`LoaderV411111111111111111111111111111111111`) entrypoint.
+/// - When `feats.enable_loader_v4` is `false` (Agave 4.5.2 & all Firedancer `instr/bpf-loader-v4` fixtures):
+///   consumes **0 CUs** and immediately fails with `UnsupportedProgramId`.
+/// - When `feats.enable_loader_v4` is `true`:
+///   consumes `2,000` CUs and executes `LoaderV4Instruction` variants `0..=6`.
+pub fn Run.loader_v4(mut r: Run, store: Store, frame: Frame, data: [u8], feats: LoaderFeatures) fails { Wrong } {
+    if !feats.enable_loader_v4 {
+        fail UNSUPPORTED_PROGRAM
+    }
+    ldr_charge(mut r, LDR_V4_CU)?
+    if data.len() > LDR_PACKET_SIZE || data.len() < 4 { fail INVALID_INSTRUCTION }
+    let tag = std.bytes.load_u32_le(data, 0)
+    match tag {
+        // 0: Write { offset: u32, bytes: Vec<u8> }
+        0 => {
+            if data.len() < 16 { fail INVALID_INSTRUCTION }
+            let offset = std.bytes.load_u32_le(data, 4).to_u64()
+            let bytes_len = std.bytes.load_u64_le(data, 8)
+            if bytes_len > data.len() - 16 { fail INVALID_INSTRUCTION }
+            let payload = data[16..16 + bytes_len]
+            r.ldr_v4_write(frame, offset, payload, feats)?
+        },
+        // 1: Copy { destination_offset: u32, source_offset: u32, length: u32 }
+        1 => {
+            if data.len() < 16 { fail INVALID_INSTRUCTION }
+            let dst_off = std.bytes.load_u32_le(data, 4).to_u64()
+            let src_off = std.bytes.load_u32_le(data, 8).to_u64()
+            let length = std.bytes.load_u32_le(data, 12).to_u64()
+            r.ldr_v4_copy(frame, dst_off, src_off, length, feats)?
+        },
+        // 2: SetProgramLength { new_size: u32 }
+        2 => {
+            if data.len() < 8 { fail INVALID_INSTRUCTION }
+            let new_size = std.bytes.load_u32_le(data, 4).to_u64()
+            r.ldr_v4_set_program_length(store, frame, new_size, feats)?
+        },
+        // 3: Deploy
+        3 => r.ldr_v4_deploy(store, frame, feats)?,
+        // 4: Retract
+        4 => r.ldr_v4_retract(store, frame, feats)?,
+        // 5: TransferAuthority
+        5 => r.ldr_v4_transfer_authority(frame, feats)?,
+        // 6: Finalize
+        6 => r.ldr_v4_finalize(frame, feats)?,
+        _ => fail INVALID_INSTRUCTION,
+    }
+}
+
+/// Loader v4 `Write (0)`: `[0]` program (W), `[1]` authority (S).
+priv fn Run.ldr_v4_write(mut r: Run, frame: Frame, offset: u64, payload: [u8], feats: LoaderFeatures) fails { Wrong } {
+    ldr_need(frame, 2)?
+    let prog = frame.roles[0]
+    let state = r.ldr_v4_check_program_account(frame)?
+    if state.status != LDR_V4_RETRACTED {
+        r.say(b"Program is not retracted")
+        fail INVALID_ARGUMENT
+    }
+    r.ldr_can_change_data(FOURTH_LOADER, prog, feats)?
+    if offset > std.u64.MAX - LDR_V4_META { fail DATA_TOO_SMALL }
+    let start = LDR_V4_META + offset
+    let cur_len = r.held[prog.index].data.len()
+    if start > cur_len || payload.len() > cur_len - start {
+        r.say(b"Write out of bounds")
+        fail DATA_TOO_SMALL
+    }
+    let next = r.held[prog.index].data.clone()
+    if payload.len() > 0 { Vec.copy_from_slice(mut next, start, payload, 0, payload.len()) }
+    r.set_data(prog.index, move next)
+}
+
+/// Loader v4 `Copy (1)`: `[0]` destination program (W), `[1]` authority (S), `[2]` source program.
+priv fn Run.ldr_v4_copy(mut r: Run, frame: Frame, dst_off: u64, src_off: u64, length: u64, feats: LoaderFeatures) fails { Wrong } {
+    ldr_need(frame, 3)?
+    let dst = frame.roles[0]
+    let src = frame.roles[2]
+    if dst.index == src.index { fail LDR_ERR_BORROWED }
+    let state = r.ldr_v4_check_program_account(frame)?
+    if state.status != LDR_V4_RETRACTED {
+        r.say(b"Program is not retracted")
+        fail INVALID_ARGUMENT
+    }
+    let src_owner = r.held[src.index].owner
+    let src_meta: u64 = if src_owner == FOURTH_LOADER {
+        LDR_V4_META
+    } else if src_owner == THIRD_LOADER {
+        LDR_V3_PROGRAMDATA_META
+    } else if src_owner == FIRST_LOADER || src_owner == SECOND_LOADER {
+        0
+    } else {
+        r.say(b"Source is not a program")
+        fail INVALID_ARGUMENT
+    }
+    if src_off > std.u64.MAX - src_meta { fail DATA_TOO_SMALL }
+    let src_start = src_meta + src_off
+    let src_len = r.held[src.index].data.len()
+    if src_start > src_len || length > src_len - src_start {
+        r.say(b"Read out of bounds")
+        fail DATA_TOO_SMALL
+    }
+    r.ldr_can_change_data(FOURTH_LOADER, dst, feats)?
+    if dst_off > std.u64.MAX - LDR_V4_META { fail DATA_TOO_SMALL }
+    let dst_start = LDR_V4_META + dst_off
+    let dst_len = r.held[dst.index].data.len()
+    if dst_start > dst_len || length > dst_len - dst_start {
+        r.say(b"Write out of bounds")
+        fail DATA_TOO_SMALL
+    }
+    let chunk = r.held[src.index].data.view_of()[src_start..src_start + length].to_vec()
+    let next = r.held[dst.index].data.clone()
+    if length > 0 { Vec.copy_from_slice(mut next, dst_start, chunk, 0, length) }
+    r.set_data(dst.index, move next)
+}
+
+/// Loader v4 `SetProgramLength (2)`: `[0]` program (W), `[1]` authority (S), `[2]` optional recipient (W).
+priv fn Run.ldr_v4_set_program_length(mut r: Run, store: Store, frame: Frame, new_size: u64, feats: LoaderFeatures) fails { Wrong } {
+    ldr_need(frame, 2)?
+    let prog = frame.roles[0]
+    let auth_key = r.ldr_key_of(frame, 1)
+    let is_init = r.held[prog.index].data.len() < LDR_V4_META
+    if is_init {
+        if r.held[prog.index].owner != FOURTH_LOADER {
+            r.say(b"Program not owned by loader")
+            fail INVALID_OWNER
+        }
+        if !prog.writable {
+            r.say(b"Program is not writeable")
+            fail INVALID_ARGUMENT
+        }
+        if !r.ldr_signed(frame, 1) {
+            r.say(b"Authority did not sign")
+            fail MISSING_SIGNATURE
+        }
+    } else {
+        let state = r.ldr_v4_check_program_account(frame)?
+        if state.status != LDR_V4_RETRACTED {
+            r.say(b"Program is not retracted")
+            fail INVALID_ARGUMENT
+        }
+    }
+
+    let req_lamports: u64 = if new_size == 0 {
+        0
+    } else {
+        let total = LDR_V4_META.saturating_add(new_size)
+        std.num.max(1, ldr_sysvar_rent_min(store, total)?)
+    }
+    let have = r.held[prog.index].lamports
+    if have < req_lamports {
+        if r.logging { r.say(std.bytes.of_str("Insufficient lamports, $req_lamports are required")) }
+        fail INSUFFICIENT_FUNDS
+    } else if have > req_lamports {
+        if frame.roles.len() >= 3 {
+            let recip = frame.roles[2]
+            if recip.index == prog.index { fail LDR_ERR_BORROWED }
+            if !recip.writable {
+                r.say(b"Recipient is not writeable")
+                fail INVALID_ARGUMENT
+            }
+            let refund = have - req_lamports
+            r.ldr_sub_lamports(FOURTH_LOADER, prog, refund)?
+            r.ldr_add_lamports(FOURTH_LOADER, recip, refund)?
+        } else if new_size == 0 {
+            r.say(b"Closing a program requires a recipient account")
+            fail INVALID_ARGUMENT
+        }
+    }
+
+    if new_size == 0 {
+        r.ldr_set_data_length(FOURTH_LOADER, prog, 0, feats)?
+        r.held[prog.index].code = .Broken
+    } else {
+        let full_len = LDR_V4_META.saturating_add(new_size)
+        r.ldr_set_data_length(FOURTH_LOADER, prog, full_len, feats)?
+        if is_init {
+            r.ldr_set_executable(store, FOURTH_LOADER, prog, true)?
+            r.ldr_can_change_data(FOURTH_LOADER, prog, feats)?
+            let next = r.held[prog.index].data.clone()
+            ldr_v4_write_state(mut next, LdrV4State { slot: 0, authority: auth_key, status: LDR_V4_RETRACTED })
+            r.set_data(prog.index, move next)
+        }
+    }
+}
+
+/// Loader v4 `Deploy (3)`: `[0]` program (W), `[1]` authority (S).
+priv fn Run.ldr_v4_deploy(mut r: Run, store: Store, frame: Frame, feats: LoaderFeatures) fails { Wrong } {
+    ldr_need(frame, 2)?
+    let prog = frame.roles[0]
+    let state = r.ldr_v4_check_program_account(frame)?
+    let current_slot = ldr_sysvar_clock(store)?
+    if state.slot != 0 && state.slot.saturating_add(LDR_V4_COOLDOWN_SLOTS) > current_slot {
+        r.say(b"Program was deployed recently, cooldown still in effect")
+        fail INVALID_ARGUMENT
+    }
+    if state.status != LDR_V4_RETRACTED {
+        r.say(b"Destination program is not retracted")
+        fail INVALID_ARGUMENT
+    }
+    if r.held[prog.index].data.len() < LDR_V4_META { fail DATA_TOO_SMALL }
+    let elf = r.held[prog.index].data.view_of()[LDR_V4_META..].to_vec()
+    ldr_verify_elf(mut r, elf, feats, false)?
+    r.ldr_can_change_data(FOURTH_LOADER, prog, feats)?
+    let next = r.held[prog.index].data.clone()
+    ldr_v4_write_state(mut next, LdrV4State { slot: current_slot, authority: state.authority, status: LDR_V4_DEPLOYED })
+    r.set_data(prog.index, move next)
+    r.held[prog.index].code = .Broken
+}
+
+/// Loader v4 `Retract (4)`: `[0]` program (W), `[1]` authority (S).
+priv fn Run.ldr_v4_retract(mut r: Run, store: Store, frame: Frame, feats: LoaderFeatures) fails { Wrong } {
+    ldr_need(frame, 2)?
+    let prog = frame.roles[0]
+    let state = r.ldr_v4_check_program_account(frame)?
+    let current_slot = ldr_sysvar_clock(store)?
+    if state.slot.saturating_add(LDR_V4_COOLDOWN_SLOTS) > current_slot {
+        r.say(b"Program was deployed recently, cooldown still in effect")
+        fail INVALID_ARGUMENT
+    }
+    if state.status != LDR_V4_DEPLOYED {
+        r.say(b"Program is not deployed")
+        fail INVALID_ARGUMENT
+    }
+    r.ldr_can_change_data(FOURTH_LOADER, prog, feats)?
+    let next = r.held[prog.index].data.clone()
+    ldr_v4_write_state(mut next, LdrV4State { slot: state.slot, authority: state.authority, status: LDR_V4_RETRACTED })
+    r.set_data(prog.index, move next)
+    r.held[prog.index].code = .Broken
+}
+
+/// Loader v4 `TransferAuthority (5)`: `[0]` program (W), `[1]` current authority (S), `[2]` new authority (S).
+priv fn Run.ldr_v4_transfer_authority(mut r: Run, frame: Frame, feats: LoaderFeatures) fails { Wrong } {
+    ldr_need(frame, 3)?
+    let prog = frame.roles[0]
+    let new_auth = r.ldr_key_of(frame, 2)
+    let state = r.ldr_v4_check_program_account(frame)?
+    if !r.ldr_signed(frame, 2) {
+        r.say(b"New authority did not sign")
+        fail MISSING_SIGNATURE
+    }
+    if state.authority == new_auth {
+        r.say(b"No change")
+        fail INVALID_ARGUMENT
+    }
+    r.ldr_can_change_data(FOURTH_LOADER, prog, feats)?
+    let next = r.held[prog.index].data.clone()
+    ldr_v4_write_state(mut next, LdrV4State { slot: state.slot, authority: new_auth, status: state.status })
+    r.set_data(prog.index, move next)
+}
+
+/// Loader v4 `Finalize (6)`: `[0]` program (W), `[1]` authority (S), `[2]` next version account (may be `[0]`).
+priv fn Run.ldr_v4_finalize(mut r: Run, frame: Frame, feats: LoaderFeatures) fails { Wrong } {
+    ldr_need(frame, 3)?
+    let prog = frame.roles[0]
+    let auth_key = r.ldr_key_of(frame, 1)
+    let next_ver = frame.roles[2]
+    let state = r.ldr_v4_check_program_account(frame)?
+    if state.status != LDR_V4_DEPLOYED {
+        r.say(b"Program must be deployed to be finalized")
+        fail INVALID_ARGUMENT
+    }
+    if r.held[next_ver.index].owner != FOURTH_LOADER {
+        r.say(b"Next version is not owned by loader")
+        fail INVALID_OWNER
+    }
+    let next_state = ldr_v4_get_state(r.held[next_ver.index].data)?
+    if next_state.authority != auth_key {
+        r.say(b"Next version has a different authority")
+        fail LDR_ERR_INCORRECT_AUTHORITY
+    }
+    if next_state.status == LDR_V4_FINALIZED {
+        r.say(b"Next version is finalized")
+        fail LDR_ERR_IMMUTABLE
+    }
+    let next_key = r.ldr_key_of(frame, 2)
+    r.ldr_can_change_data(FOURTH_LOADER, prog, feats)?
+    let next = r.held[prog.index].data.clone()
+    ldr_v4_write_state(mut next, LdrV4State { slot: state.slot, authority: next_key, status: LDR_V4_FINALIZED })
+    r.set_data(prog.index, move next)
+}
+
+// ============================================================================
+// Deployment-Slot Delay (`DelayVisibility`) & Multi-Loader Program Resolution
+// ============================================================================
+
+/// Returns `true` when a Loader v3 `ProgramData` buffer is still inside its 1-slot
+/// deployment visibility delay (`deployment_slot >= current_slot`, i.e., `current_slot < deployment_slot + 1`).
+/// Returns `false` if `program_data` does not begin with a valid `ProgramData` header (`disc == 3`, `len >= 12`).
+pub fn loader_is_delayed(program_data: [u8], current_slot: u64) -> bool {
+    if program_data.len() < 12 { return false }
+    if std.bytes.load_u32_le(program_data, 0) != LDR_V3_STATE_PROGRAMDATA { return false }
+    let deployment_slot = std.bytes.load_u64_le(program_data, 4)
+    deployment_slot >= current_slot
+}
+
+/// Resolves executable ELF bytes and the legacy Loader v1 flag (`old`) for the program at `held[program_idx]`,
+/// enforcing Loaders v1/v2/v3/v4 account state, closed tombstones, SIMD-0162 executable flag semantics,
+/// and 1-slot `DelayVisibility` (`deployment_slot >= current_slot`).
+///
+/// Returns `Ok((elf_bytes, is_v1_deprecated))` or `Err(Wrong)` (`UNSUPPORTED_PROGRAM` post-SIMD-0162).
+pub fn loader_resolve_program_elf(
+    store: Store,
+    held: [Held],
+    program_idx: u64,
+    current_slot: u64,
+    feats: LoaderFeatures,
+) -> Result<(Vec<u8>, bool), Wrong> {
+    if program_idx >= held.len() { return .Err(UNSUPPORTED_PROGRAM) }
+    let prog: view Held = held[program_idx]
+    let not_deployed: Wrong = if feats.remove_accounts_executable_flag_checks {
+        UNSUPPORTED_PROGRAM
+    } else {
+        INVALID_ACCOUNT
+    }
+    if !feats.remove_accounts_executable_flag_checks && !prog.executable {
+        return .Err(LDR_ERR_NOT_EXECUTABLE)
+    }
+
+    if prog.owner == FIRST_LOADER {
+        if prog.data.len() < 4 || std.bytes.load_u32_le(prog.data, 0) != LDR_ELF_MAGIC {
+            return .Err(not_deployed)
+        }
+        return .Ok((prog.data.clone(), true))
+    }
+
+    if prog.owner == SECOND_LOADER {
+        if prog.data.len() < 4 || std.bytes.load_u32_le(prog.data, 0) != LDR_ELF_MAGIC {
+            return .Err(not_deployed)
+        }
+        return .Ok((prog.data.clone(), false))
+    }
+
+    if prog.owner == THIRD_LOADER {
+        let prog_state: Option<LdrV3State> = try { .Some(ldr_v3_get_state(prog.data)?) } catch { _ => .None }
+        let .Some(.Program { programdata: pd_key }) = prog_state else {
+            return .Err(not_deployed)
+        }
+
+        // Prefer live in-transaction `held` account over `store` so same-tx deployments/upgrades/closes are visible.
+        let found_in_held = false
+        let pd_owner = SYSTEM
+        let pd_lamports: u64 = 0
+        let pd_data: Vec<u8> = []
+        for i in 0..held.len() {
+            let h: view Held = held[i]
+            if h.key == pd_key {
+                found_in_held = true
+                pd_owner = h.owner
+                pd_lamports = h.lamports
+                pd_data = h.data.clone()
+                break
+            }
+        }
+        if !found_in_held {
+            let place = store.place(pd_key)
+            if place == NO_PLACE { return .Err(not_deployed) }
+            let acc: view Account = store.kept[place].account
+            pd_owner = acc.owner
+            pd_lamports = acc.lamports
+            pd_data = acc.data.clone()
+        }
+
+        if pd_lamports == 0 || pd_owner != THIRD_LOADER { return .Err(not_deployed) }
+        let pd_state: Option<LdrV3State> = try { .Some(ldr_v3_get_state(pd_data)?) } catch { _ => .None }
+        let .Some(.ProgramData { .. }) = pd_state else {
+            return .Err(not_deployed)
+        }
+        if loader_is_delayed(pd_data, current_slot) { return .Err(not_deployed) }
+        if pd_data.len() <= LDR_V3_PROGRAMDATA_META { return .Err(not_deployed) }
+        return .Ok((pd_data.view_of()[LDR_V3_PROGRAMDATA_META..].to_vec(), false))
+    }
+
+    if prog.owner == FOURTH_LOADER {
+        let v4_state: Option<LdrV4State> = try { .Some(ldr_v4_get_state(prog.data)?) } catch { _ => .None }
+        let .Some(st) = v4_state else {
+            return .Err(not_deployed)
+        }
+        if st.status != LDR_V4_DEPLOYED && st.status != LDR_V4_FINALIZED {
+            return .Err(not_deployed)
+        }
+        if st.slot >= current_slot { return .Err(not_deployed) }
+        if prog.data.len() <= LDR_V4_META { return .Err(not_deployed) }
+        return .Ok((prog.data.view_of()[LDR_V4_META..].to_vec(), false))
+    }
+
+    .Err(UNSUPPORTED_PROGRAM)
+}

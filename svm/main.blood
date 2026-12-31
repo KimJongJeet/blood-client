@@ -33,6 +33,14 @@
 ///                                              both have come (`graft.blood`)
 ///   svm holes MARKET OUT LIST                  writes the holes of a list into the coins of a market file, takes out what has failed, and writes OUT
 ///                                              (`holes.blood`)
+///   svm full-replay CASE                       replays the recorded stretch of mainnet in the folder CASE, printing one line per block and
+///                                              stopping at the first block whose bank hash differs (`full_replay.blood`)
+///   svm full-replay-live DIR RING DOOR PORT    runs full replay continuously beside the live node (`live_replay.blood`), serving
+///                                              `GET /replay/state`, `POST /replay/accounts`, `GET /replay/blocks/<slot>`,
+///                                              `GET /market/results/<slot>`, `POST /market/rpc/accounts`, and `POST /replay/rewards/<epoch>` on `127.0.0.1:PORT`
+///   svm full-replay-stand-in CASE DIR RING PORT [BPS]
+///                                              plays the live server's part from a recorded case for local testing (`live_standin.blood`)
+///   svm compare-results CASE [MAX] [WORKERS]   replays a recorded case and compares per-block `BRES` output byte-for-byte against `results.bin`
 namespace svm
 
 pub fn main() needs { std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
@@ -126,7 +134,53 @@ pub fn main() needs { std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
             std.sys.Stdio.write_out(lthash_report(world, parent_hex, sig_count, blockhash_hex) ?? "not a seed\n")?
             return
         }
-        if args.len() < 3 { std.sys.Stdio.write_out("svm compare | price | without | bench | shake WORLD TRACE | lthash WORLD | blake3 FILE | trace [FILE] | replay IN OUT ACCOUNTS BLOCKS [LAST | stay] | graft LIVE DONOR OUT BASE | holes MARKET OUT LIST\n")?; return }
+        if args.len() >= 2 && args[0] == "full-replay" {
+            match run_full_replay_case(args[1]) {
+                .Ok(summary) => {
+                    if summary.first_diverged_slot is .Some(_) {
+                        std.sys.Process.exit(1)
+                    }
+                },
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("full-replay failed: $err")
+                    std.sys.Process.exit(1)
+                },
+            }
+            return
+        }
+        if args.len() >= 1 && args[0] == "full-replay-live" {
+            match run_full_replay_live_cli(args) {
+                .Ok(_) => {},
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("full-replay-live failed: $why")
+                    std.sys.Process.exit(1)
+                },
+            }
+            return
+        }
+        if args.len() >= 1 && args[0] == "full-replay-stand-in" {
+            match run_full_replay_standin_cli(args) {
+                .Ok(_) => {},
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("full-replay-stand-in failed: $why")
+                    std.sys.Process.exit(1)
+                },
+            }
+            return
+        }
+        if args.len() >= 2 && args[0] == "compare-results" {
+            let max_blocks = if args.len() >= 3 { std.num.parse_u64(args[2]) ?? 0u64 } else { 0u64 }
+            let workers = if args.len() >= 4 { std.num.parse_u64(args[3]) ?? 16u64 } else { 16u64 }
+            match run_compare_results_bin_cli(args[1], max_blocks, workers) {
+                .Ok(_) => {},
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("compare-results failed: $why")
+                    std.sys.Process.exit(1)
+                },
+            }
+            return
+        }
+        if args.len() < 3 { std.sys.Stdio.write_out("svm compare | price | without | bench | shake WORLD TRACE | lthash WORLD | blake3 FILE | trace [FILE] | replay IN OUT ACCOUNTS BLOCKS [LAST | stay] | full-replay CASE | full-replay-live DIR RING DOOR PORT | full-replay-stand-in CASE DIR RING PORT [BPS] | graft LIVE DONOR OUT BASE | holes MARKET OUT LIST\n")?; return }
         let world = std.sys.Fs.read(args[1])?
         let trace = std.sys.Fs.read(args[2])?
         let text = if args[0] == "compare" {

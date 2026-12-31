@@ -1,0 +1,943 @@
+/// First-try live startup & resilient door retry.
+///
+/// Provides three decoupled building blocks for `svm/live_replay.blood` without altering
+/// `svm live` or `svm full-replay`:
+///   1. Pre-load door fetch BEFORE `load_layer_archive(layer)` runs (~30s), caching account
+///      answers while the door is still on the start layer and applying ONLY records for keys
+///      not already present in the loaded snapshot (`lst_collect_queue_static_keys`,
+///      `lst_preload_door_before_layer`, `lst_apply_preload_cache`).
+///   2. Future-answer detection & wait-for-next-layer recovery without discarding the live
+///      queue, ring tap, worker pool, or process memory (`lst_is_future_door_error`,
+///      `lst_find_newer_layer`, `lst_wait_for_newer_layer`, `lst_queue_almost_full`).
+///   3. Resilient door retry during live replay (`lst_fetch_keys_resilient`) so a 20–60s
+///      silent/restarting state door drains the ring into `queue` continuously and resumes
+///      where it left off with zero lost blocks.
+///
+/// 100% pure Blood 0.0.28. All private symbols are prefixed `lst_` / `LST_` / `Lst`.
+namespace svm
+
+// ---------------------------------------------------------------------------
+// Constants & Public Types
+// ---------------------------------------------------------------------------
+
+pub const LST_DEFAULT_RETRY_INTERVAL_MS: u64 = 1_000
+pub const LST_DEFAULT_MAX_QUEUE_FILL_PCT: u64 = 85
+pub const LST_DEFAULT_QUEUE_CAPACITY: u64 = 4_096
+pub const LST_DEFAULT_MAX_WAIT_MS: u64 = 90_000
+
+priv const LST_DRAIN_WAKE_MS: u64 = 25
+priv const LST_FETCH_POLL_NS: u64 = 10_000_000
+
+/// Cached door account batch fetched BEFORE loading the snapshot layer archive.
+pub struct PreloadDoorCache {
+    exact_slot: u64
+    fetched_ns: u64
+    door_questions: u64
+    records: Vec<DoorAccountRecord>
+}
+
+/// Retry and queue backpressure limits for resilient door fetches and layer waits.
+@derive(Copy, Eq)
+pub struct DoorRetryPolicy {
+    retry_interval_ms: u64 = LST_DEFAULT_RETRY_INTERVAL_MS
+    max_queue_fill_pct: u64 = LST_DEFAULT_MAX_QUEUE_FILL_PCT
+    queue_capacity: u64 = LST_DEFAULT_QUEUE_CAPACITY
+    max_wait_ms: u64 = LST_DEFAULT_MAX_WAIT_MS
+}
+
+/// Result of `lst_fetch_keys_resilient`.
+pub enum DoorRetryOutcome {
+    Ok { reply: DoorBatchReply, retries: u64, paused_ms: u64 }
+    RingFault { why: str }
+    QueueAlmostFull { why: str }
+    HardError { why: str }
+    Stopped
+}
+
+/// Result of `lst_wait_for_newer_layer` after a startup future-answer rejection.
+pub enum NextLayerWaitOutcome {
+    Found { layer: LreLayerFile, waited_ms: u64 }
+    RingFault { why: str }
+    QueueAlmostFull { why: str }
+    TimedOut { waited_ms: u64 }
+    Stopped
+}
+
+priv linear struct LstFetchWorkerEnv {
+    door_url: str
+    timeout_ms: u64
+    keys: Vec<Key>
+    res_tx: std.sync.Sink<Result<DoorBatchReply, DoorError>>
+}
+
+// ---------------------------------------------------------------------------
+// Private Helpers
+// ---------------------------------------------------------------------------
+
+priv fn lst_should_stop(stop_flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Acquire) }) != 0u64
+}
+
+priv fn lst_clone_account(acc: view Account) -> Account {
+    Account {
+        owner: acc.owner,
+        lamports: acc.lamports,
+        data: acc.data.clone(),
+        executable: acc.executable,
+    }
+}
+
+priv fn lst_door_error_text(err: DoorError) -> str {
+    match err {
+        .Timeout { why } => "door timeout: $why",
+        .Http { status, why } => "door HTTP $status: $why",
+        .InvalidReply { why } => "door invalid reply: $why",
+        .NonLocalUrl { url } => "non-local door URL refused: $url",
+    }
+}
+
+priv fn lst_push_unique(k: Key, mut seen: std.SecureMap<Key, bool>, mut out: Vec<Key>) {
+    if k == INSTRUCTIONS || k == SYSTEM { return }
+    if seen.contains(k) { return }
+    seen.insert(k, true)
+    out.push(k)
+}
+
+priv fn lst_queue_insert(mut queue: Vec<CaseBlock>, move blk: CaseBlock) {
+    let slot = blk.slot
+    if !queue.is_empty() {
+        let last_slot = queue[queue.len() - 1].slot
+        if slot == last_slot { return }
+        if slot > last_slot {
+            queue.push(move blk)
+            return
+        }
+    }
+    let i: u64 = 0
+    while i < queue.len() {
+        if queue[i].slot == slot { return }
+        if queue[i].slot > slot { break }
+        i += 1
+    }
+    let next: Vec<CaseBlock> = Vec.with_capacity(queue.len() + 1)
+    let k: u64 = 0
+    let pending: Option<CaseBlock> = .Some(move blk)
+    for item in move std.mem.take(mut queue) {
+        if k == i {
+            if pending.take() is .Some(b) {
+                next.push(move b)
+            }
+        }
+        next.push(move item)
+        k += 1
+    }
+    if pending.take() is .Some(b) { next.push(move b) }
+    queue = move next
+}
+
+priv fn lst_queue_drop_upto(mut queue: Vec<CaseBlock>, max_drop_slot: u64) {
+    let keep_from: u64 = 0
+    while keep_from < queue.len() && queue[keep_from].slot <= max_drop_slot {
+        keep_from += 1
+    }
+    if keep_from == 0 { return }
+    let kept: Vec<CaseBlock> = Vec.with_capacity(queue.len() - keep_from)
+    let i: u64 = 0
+    for item in move std.mem.take(mut queue) {
+        if i >= keep_from { kept.push(move item) }
+        i += 1
+    }
+    queue = move kept
+}
+
+priv fn lst_ring_unread_est(queue: [CaseBlock], floor_slot: u64, ring_latest: u64) -> u64 {
+    let queued_tip = if queue.is_empty() { floor_slot } else { queue[queue.len() - 1].slot }
+    ring_latest.saturating_sub(queued_tip)
+}
+
+priv fn lst_handle_ring_event_strict(
+    move ev: RingEvent,
+    ring_latest: u64,
+    mut queue: Vec<CaseBlock>,
+    finished_slot: u64,
+    mut bad_slot_cutoff: u64,
+) -> Result<(), str> {
+    match move ev {
+        .Block { block, received_ns: _ } => {
+            if block.slot > finished_slot {
+                lst_queue_insert(mut queue, move block)
+            }
+            .Ok(())
+        },
+        .Incomplete { slot, why } => {
+            if slot > bad_slot_cutoff { bad_slot_cutoff = slot }
+            .Err("incomplete block at slot $slot: $why")
+        },
+        .WriterRestarted { old_epoch, new_epoch } => {
+            queue.clear()
+            bad_slot_cutoff = 0
+            .Err("node restarted (writer_epoch $old_epoch -> $new_epoch)")
+        },
+        .Overrun { lost } => {
+            queue.clear()
+            bad_slot_cutoff = ring_latest
+            .Err("ring overrun ($lost frames lost)")
+        },
+    }
+}
+
+priv fn lst_drain_ring_strict(
+    ring: view LiveRingTap,
+    mut queue: Vec<CaseBlock>,
+    finished_slot: u64,
+    mut bad_slot_cutoff: u64,
+) -> Result<(), str> {
+    while ring.try_recv() is .Some(ev) {
+        lst_handle_ring_event_strict(move ev, ring.latest_slot(), mut queue, finished_slot, mut bad_slot_cutoff)?
+    }
+    .Ok(())
+}
+
+priv fn lst_fetch_worker(move env: LstFetchWorkerEnv) needs {
+    std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+} {
+    let LstFetchWorkerEnv { door_url, timeout_ms, keys, res_tx } = move env
+    let res = door_fetch_accounts_chunked(door_url, keys, timeout_ms, LRE_DOOR_CONCURRENCY)
+    let _ = res_tx.send(move res)
+    std.sync.Sink.release(move res_tx)
+}
+
+/// Executes one `door_fetch_accounts_chunked` attempt on a short-lived worker thread while
+/// continuously draining `ring` into `queue` every 10 ms so the 64 MB ring never overruns
+/// during long door timeouts.
+priv fn lst_attempt_fetch_with_ring_drain(
+    door_url: str,
+    timeout_ms: u64,
+    keys: [Key],
+    ring: view LiveRingTap,
+    mut queue: Vec<CaseBlock>,
+    finished_slot: u64,
+    mut bad_slot_cutoff: u64,
+) -> (Option<str>, Result<DoorBatchReply, DoorError>) needs {
+    std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+} {
+    let res_ch = std.sync.Channel.new<Result<DoorBatchReply, DoorError>>(1)
+    let env = LstFetchWorkerEnv {
+        door_url: door_url.clone(),
+        timeout_ms,
+        keys: keys.to_vec(),
+        res_tx: res_ch.sink(),
+    }
+    let spawned = std.sys.Thread.spawn(move env, std.sys.Thread.Options {}, { move e => lst_fetch_worker(move e) })
+    let thread = match move spawned {
+        .Ok(th) => move th,
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move refused
+            let LstFetchWorkerEnv { door_url: _, timeout_ms: _, keys: _, res_tx } = move arg
+            std.sync.Sink.release(move res_tx)
+            std.sync.Channel.release(move res_ch)
+            let direct = door_fetch_accounts_chunked(door_url, keys, timeout_ms, LRE_DOOR_CONCURRENCY)
+            let fault: Option<str> = match lst_drain_ring_strict(ring, mut queue, finished_slot, mut bad_slot_cutoff) {
+                .Ok(_) => .None,
+                .Err(why) => .Some(move why),
+            }
+            return (move fault, move direct)
+        },
+    }
+
+    let ring_fault: Option<str> = .None
+    let fetch_res: Option<Result<DoorBatchReply, DoorError>> = .None
+    while fetch_res is .None {
+        let got = res_ch.recv_timeout(LST_FETCH_POLL_NS)
+        if got is .Err(.Timeout) {
+            if ring_fault is .None {
+                if lst_drain_ring_strict(ring, mut queue, finished_slot, mut bad_slot_cutoff) is .Err(why) {
+                    ring_fault = .Some(move why)
+                }
+            } else {
+                // Keep channel drained while waiting for in-flight HTTP timeout to finish.
+                while ring.try_recv() is .Some(_) {}
+            }
+            continue
+        }
+        if got is .Err(.Closed) {
+            fetch_res = .Some(.Err(.Timeout { why: "door fetch worker channel closed" }))
+            break
+        }
+        let .Ok(r) = move got else { break }
+        fetch_res = .Some(move r)
+    }
+
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move res_ch)
+
+    if ring_fault is .None {
+        if lst_drain_ring_strict(ring, mut queue, finished_slot, mut bad_slot_cutoff) is .Err(why) {
+            ring_fault = .Some(move why)
+        }
+    }
+
+    let out: Result<DoorBatchReply, DoorError> = match move fetch_res {
+        .Some(r) => move r,
+        .None => .Err(.Timeout { why: "door fetch worker exited without reply" }),
+    }
+    (move ring_fault, move out)
+}
+
+priv fn lst_extract_loader_v3_home(acc: view Account) -> Option<Key> {
+    if acc.lamports > 0 && acc.owner == THIRD_LOADER && acc.data.len() >= 36 && std.bytes.load_u32_le(acc.data, 0) == 2u32 {
+        let home = key_at(acc.data, 4)
+        if home != INSTRUCTIONS && home != SYSTEM {
+            return .Some(home)
+        }
+    }
+    .None
+}
+
+/// Best-effort discovery of program-owned account keys via `POST DOOR/state/rpc`
+/// (`getProgramAccountsV2`) used before snapshot load to preload Feature & Vote accounts.
+priv fn lst_fetch_program_keys_best_effort(
+    door_url: str,
+    program: Key,
+    timeout_ms: u64,
+    max_pages: u64,
+) -> Vec<Key> needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+} {
+    if !clerk_is_local_url(door_url) { return [] }
+    let out: Vec<Key> = []
+    let cursor: Option<str> = .None
+    let pages: u64 = 0
+    while pages < max_pages {
+        match door_fetch_program_keys_page(door_url, program, cursor, 10_000u64, timeout_ms) {
+            .Ok(page) => {
+                for k in page.keys { out.push(k) }
+                match move page.next_pagination_key {
+                    .Some(nk) => if nk.is_empty() { break } else { cursor = .Some(move nk) },
+                    .None => break,
+                }
+            },
+            .Err(_) => break,
+        }
+        pages += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pre-Load Door Fetch Before Snapshot Layer Load
+// ---------------------------------------------------------------------------
+
+/// Extracts every static key named by the waiting blocks in `blocks` BEFORE `from.tar.zst` is
+/// loaded (without needing a `Store`):
+///   - all `lre_runtime_keys()`
+///   - non-system block leaders
+///   - static transaction account keys (`t.keys`)
+///   - Address Lookup Table addresses (`t.lendings[i].table`)
+pub fn lst_collect_queue_static_keys(blocks: [CaseBlock], sip: std.crypto.SipKey) -> Vec<Key> {
+    let seen: std.SecureMap<Key, bool> = std.SecureMap.with_key_and_capacity(sip, 1_024)
+    let out: Vec<Key> = Vec.with_capacity(1_024)
+
+    for rk in lre_runtime_keys() {
+        lst_push_unique(rk, mut seen, mut out)
+    }
+
+    for blk in blocks {
+        lst_push_unique(blk.leader, mut seen, mut out)
+        let .Ok(parsed) = parse_block_parts(blk.parts) else { continue }
+        for raw in parsed.txs {
+            let .Some(t) = read_transaction(raw) else { continue }
+            for k in t.keys {
+                lst_push_unique(k, mut seen, mut out)
+            }
+            for lend in t.lendings {
+                lst_push_unique(lend.table, mut seen, mut out)
+            }
+        }
+    }
+    out
+}
+
+/// Immediately fetches every key named by `blocks` from the local State Door BEFORE
+/// `load_layer_archive(layer)` runs (~30s).
+///
+/// If round 1 returns live Address Lookup Table accounts or Loader v3 executable programs,
+/// automatically resolves and pre-fetches their ALT-referenced keys and `ProgramData` home
+/// accounts in follow-up rounds while the door is still at the start layer.
+pub fn lst_preload_door_before_layer(
+    door_url: str,
+    timeout_ms: u64,
+    blocks: [CaseBlock],
+    sip: std.crypto.SipKey,
+) -> Result<PreloadDoorCache, DoorError> needs {
+    std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+} {
+    let round1_keys = lst_collect_queue_static_keys(blocks, sip)
+    if round1_keys.is_empty() {
+        return .Ok(PreloadDoorCache {
+            exact_slot: 0,
+            fetched_ns: std.sys.Clock.now(),
+            door_questions: 0,
+            records: [],
+        })
+    }
+
+    let seen: std.SecureMap<Key, bool> = std.SecureMap.with_key_and_capacity(sip, round1_keys.len() + 8_192)
+    for k in round1_keys {
+        seen.insert(k, true)
+    }
+
+    // Also preload Feature Gate and Vote program accounts before `load_layer_archive` so
+    // startup `epoch_stakes` (votes, nodes, collectors) and features never miss across a
+    // mid-load 45s layer rotation.
+    for fk in lst_fetch_program_keys_best_effort(door_url, FEATURE_PROGRAM_ID, timeout_ms, 4u64) {
+        lst_push_unique(fk, mut seen, mut round1_keys)
+    }
+    for vk in lst_fetch_program_keys_best_effort(door_url, VOTE, timeout_ms, 4u64) {
+        lst_push_unique(vk, mut seen, mut round1_keys)
+    }
+
+    let total_questions: u64 = (round1_keys.len() + DOOR_BATCH_MAX - 1) / DOOR_BATCH_MAX
+    let reply1 = door_fetch_accounts_chunked(door_url, round1_keys, timeout_ms, LRE_DOOR_CONCURRENCY)?
+    let exact_slot = reply1.exact_slot
+    let all_records: Vec<DoorAccountRecord> = Vec.with_capacity(reply1.records.len() + 256)
+    let alt_table_idx: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+    let alt_table_data: Vec<Vec<u8>> = []
+    let round2_keys: Vec<Key> = []
+
+    for rec in move reply1.records {
+        if rec.account is .Some(acc) {
+            if acc.lamports > 0 && acc.owner == LOOKUP_TABLE && acc.data.len() >= 56 {
+                alt_table_idx.insert(rec.key, alt_table_data.len())
+                alt_table_data.push(acc.data.clone())
+            }
+            if acc.lamports > 0 && acc.owner == VOTE {
+                if decode_epoch_vote_snapshot(rec.key, acc, 0u64) is .Some(vs) {
+                    lst_push_unique(vs.node_pubkey, mut seen, mut round2_keys)
+                    lst_push_unique(vs.block_revenue_collector, mut seen, mut round2_keys)
+                    lst_push_unique(vs.inflation_rewards_collector, mut seen, mut round2_keys)
+                }
+            }
+            if lst_extract_loader_v3_home(acc) is .Some(home) {
+                lst_push_unique(home, mut seen, mut round2_keys)
+            }
+        }
+        all_records.push(move rec)
+    }
+
+    // Resolve ALT-referenced keys from any live LOOKUP_TABLE accounts returned in round 1.
+    if !alt_table_data.is_empty() {
+        for blk in blocks {
+            let .Ok(parsed) = parse_block_parts(blk.parts) else { continue }
+            for raw in parsed.txs {
+                let .Some(t) = read_transaction(raw) else { continue }
+                for lend in t.lendings {
+                    let .Some(tidx) = alt_table_idx.get_cloned(lend.table) else { continue }
+                    let tdata: [u8] = alt_table_data[tidx]
+                    if tdata.len() < 56 { continue }
+                    let total_entries = (tdata.len() - 56) / 32
+                    let i: u64 = 0
+                    while i < lend.writables + lend.readables {
+                        let off = if i < lend.writables { lend.writable + i } else { lend.readable + i - lend.writables }
+                        if off < raw.len() {
+                            let idx = raw[off].to_u64()
+                            if idx < total_entries {
+                                let ak = key_at(tdata, 56 + idx * 32)
+                                lst_push_unique(ak, mut seen, mut round2_keys)
+                            }
+                        }
+                        i += 1
+                    }
+                }
+            }
+        }
+    }
+
+    // Round 2 (ALT entries + Loader v3 ProgramData homes) and optional Round 3 (Loader v3 homes of ALT programs).
+    let next_keys = move round2_keys
+    let extra_round: u64 = 0
+    while !next_keys.is_empty() && extra_round < 2 {
+        total_questions += (next_keys.len() + DOOR_BATCH_MAX - 1) / DOOR_BATCH_MAX
+        let rep = door_fetch_accounts_chunked(door_url, next_keys, timeout_ms, LRE_DOOR_CONCURRENCY)?
+        if rep.exact_slot > exact_slot { exact_slot = rep.exact_slot }
+        let follow_keys: Vec<Key> = []
+        for rec in move rep.records {
+            if rec.account is .Some(acc) {
+                if lst_extract_loader_v3_home(acc) is .Some(home) {
+                    lst_push_unique(home, mut seen, mut follow_keys)
+                }
+            }
+            all_records.push(move rec)
+        }
+        next_keys = move follow_keys
+        extra_round += 1
+    }
+
+    .Ok(PreloadDoorCache {
+        exact_slot,
+        fetched_ns: std.sys.Clock.now(),
+        door_questions: total_questions,
+        records: move all_records,
+    })
+}
+
+/// Applies cached pre-load door records AFTER the snapshot layer is loaded into `store`.
+///
+/// Rules enforced atomically:
+///   - Skips any key already present in `store` (`store.knows(rec.key)`).
+///   - Honors `omit_door_key` and `lre_closed_by_layer`.
+///   - If ANY non-known, non-closed record has `changedSlot > finished_slot` ("from future"),
+///     returns `.Err((rec.key, changed_slot))` WITHOUT mutating `store`, `layer_start`,
+///     `last_door_exact_slot`, `last_used_ns`, `last_changed_slot`, `pending_http`, or `protected_set`.
+///   - Preserves `store.lthash` invariance (`track_lthash = false` while inserting).
+pub fn lst_apply_preload_cache(
+    mut store: Store,
+    cache: view PreloadDoorCache,
+    finished_slot: u64,
+    now_ns: u64,
+    mut last_door_exact_slot: u64,
+    mut last_used_ns: std.SecureMap<Key, u64>,
+    mut last_changed_slot: std.SecureMap<Key, u64>,
+    mut pending_http: Vec<(Key, Option<u64>, Option<Account>)>,
+    mut protected_set: std.SecureMap<Key, bool>,
+    mut layer_start: LreLayerStart,
+    omit_door_key: Option<Key> = .None,
+) -> Result<u64, (Key, u64)> {
+    // Pass 1: Pure read-only validation so a future record leaves every `mut` argument untouched.
+    let plan: Vec<(u64, bool)> = Vec.with_capacity(cache.records.len())
+    let ri: u64 = 0
+    while ri < cache.records.len() {
+        let rec: view DoorAccountRecord = cache.records[ri]
+        if omit_door_key == .Some(rec.key) {
+            ri += 1
+            continue
+        }
+        if store.knows(rec.key) {
+            ri += 1
+            continue
+        }
+        let changed = rec.changed_slot ?? 0u64
+        let closed_in_layer = layer_start.closed.contains(rec.key)
+            || (rec.known && rec.exact && rec.exact_slot < layer_start.slot
+                && changed > layer_start.base_slot && changed <= rec.exact_slot)
+        if closed_in_layer {
+            plan.push((ri, true))
+            ri += 1
+            continue
+        }
+        if !rec.known || !rec.exact {
+            return .Err((rec.key, 0u64))
+        }
+        if rec.changed_slot is .Some(cs) && cs > finished_slot {
+            return .Err((rec.key, cs))
+        }
+        plan.push((ri, false))
+        ri += 1
+    }
+
+    // Pass 2: Atomic commit with `track_lthash = false`.
+    if cache.exact_slot > last_door_exact_slot {
+        last_door_exact_slot = cache.exact_slot
+    }
+    let was_track = store.track_lthash
+    store.track_lthash = false
+    let inserted: u64 = 0
+    for step in plan {
+        let (idx, is_closed) = step
+        let rec: view DoorAccountRecord = cache.records[idx]
+        if store.knows(rec.key) { continue }
+        if is_closed {
+            let _ = lre_closed_by_layer(mut layer_start, rec)
+            let cs = layer_start.slot
+            store.put_empty_at(rec.key, cs)
+            pending_http.push((rec.key, .Some(cs), .None))
+            last_used_ns.insert(rec.key, now_ns)
+            last_changed_slot.insert(rec.key, cs)
+            inserted += 1
+            continue
+        }
+        let cs_opt = rec.changed_slot
+        let cs = cs_opt ?? 0u64
+        match rec.account {
+            .Some(acc) => {
+                if acc.lamports > 0 {
+                    if acc.owner == VOTE || acc.owner == FEATURE_PROGRAM_ID || acc.owner == STAKE_PROGRAM_ID || acc.owner == SYSVAR {
+                        protected_set.insert(rec.key, true)
+                    }
+                    let store_copy = lst_clone_account(acc)
+                    let mirror_copy = lst_clone_account(acc)
+                    store.put_at(rec.key, move store_copy, cs)
+                    pending_http.push((rec.key, cs_opt, .Some(move mirror_copy)))
+                } else {
+                    store.put_empty_at(rec.key, cs)
+                    pending_http.push((rec.key, cs_opt, .None))
+                }
+            },
+            .None => {
+                store.put_empty_at(rec.key, cs)
+                pending_http.push((rec.key, cs_opt, .None))
+            },
+        }
+        last_used_ns.insert(rec.key, now_ns)
+        last_changed_slot.insert(rec.key, cs)
+        inserted += 1
+    }
+    store.track_lthash = was_track
+    .Ok(inserted)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Future-Answer Detection & Wait-for-Next-Layer Recovery
+// ---------------------------------------------------------------------------
+
+/// Detects "from future" door validation errors cleanly.
+pub fn lst_is_future_door_error(why: str) -> bool {
+    why.contains("from future") || (why.contains("changedSlot=") && why.contains("> finished_slot="))
+}
+
+/// Formats the single diagnostic line emitted when waiting for a newer layer after a future answer.
+pub fn lst_format_future_wait_line(slot: u64, key: Key, future_slot: u64) -> str {
+    "start at slot $slot: door answered ${key.text()} from future slot $future_slot; waiting for next layer while keeping queue and threads"
+}
+
+/// Finds the newest ready layer in `layers` strictly newer than `after_slot` (`slot > after_slot`
+/// and `slot >= bad_slot_cutoff`) whose direct child and trailing block chain in `queue` are contiguous.
+pub fn lst_find_newer_layer(
+    layers: [LreLayerFile],
+    queue: [CaseBlock],
+    after_slot: u64,
+    bad_slot_cutoff: u64,
+) -> Option<u64> {
+    if layers.is_empty() || queue.is_empty() { return .None }
+    let best_idx: Option<u64> = .None
+    let best_slot: u64 = 0
+    let li: u64 = 0
+    while li < layers.len() {
+        let s = layers[li].slot
+        if s <= after_slot || bad_slot_cutoff > s {
+            li += 1
+            continue
+        }
+        let start_idx = std.u64.MAX
+        let qi: u64 = 0
+        while qi < queue.len() {
+            if queue[qi].slot > s && queue[qi].parent == s {
+                start_idx = qi
+                break
+            }
+            qi += 1
+        }
+        if start_idx == std.u64.MAX {
+            li += 1
+            continue
+        }
+        let contiguous = true
+        let j = start_idx + 1
+        while j < queue.len() {
+            if queue[j].parent != queue[j - 1].slot {
+                contiguous = false
+                break
+            }
+            j += 1
+        }
+        if contiguous && (best_idx is .None || s > best_slot) {
+            best_idx = .Some(li)
+            best_slot = s
+        }
+        li += 1
+    }
+    best_idx
+}
+
+/// Returns `true` only when queued + unread ring events reach `>= max_queue_fill_pct`% of
+/// `queue_capacity` (e.g. `>= 3,481` of `4,096` at 85%).
+pub fn lst_queue_almost_full(queue_len: u64, ring_unread_est: u64, policy: DoorRetryPolicy) -> bool {
+    if policy.queue_capacity == 0 || policy.max_queue_fill_pct == 0 {
+        return true
+    }
+    let total = queue_len.saturating_add(ring_unread_est)
+    if policy.max_queue_fill_pct >= 100 {
+        return total >= policy.queue_capacity
+    }
+    let threshold = policy.queue_capacity.saturating_mul(policy.max_queue_fill_pct) / 100u64
+    let eff = if threshold == 0 { 1u64 } else { threshold }
+    total >= eff
+}
+
+priv fn lst_should_stop_sig(
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    sig: view Option<std.sys.SignalWatcher>,
+) -> bool needs { std.sys.Signals } {
+    if lst_should_stop(stop_flag) { return true }
+    if sig is .Some(w) {
+        if (try std.sys.Signals.try_recv(w)) is .Ok(.Some(_)) {
+            std.sync.Shared.with(stop_flag, { a => a.store(1u64, std.sync.Ordering.Release) })
+            return true
+        }
+    }
+    false
+}
+
+/// Waits in-place for a newer ready snapshot layer in `dir` (`slot > after_slot`) while keeping
+/// `ring` drained into `queue` so worker threads and accumulated blocks are preserved.
+pub fn lst_wait_for_newer_layer(
+    dir: str,
+    after_slot: u64,
+    ring: view LiveRingTap,
+    mut queue: Vec<CaseBlock>,
+    mut bad_slot_cutoff: u64,
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    policy: DoorRetryPolicy,
+) -> NextLayerWaitOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Signals } {
+    let no_sig: Option<std.sys.SignalWatcher> = .None
+    let out = lst_wait_for_newer_layer_with_sig(dir, after_slot, ring, mut queue, mut bad_slot_cutoff, stop_flag, policy, no_sig)
+    if move no_sig is .Some(w) { let _ = try std.sys.Signals.close(move w) }
+    out
+}
+
+/// Same as `lst_wait_for_newer_layer`, also checking `sig` for `SIGTERM`/`SIGINT`.
+pub fn lst_wait_for_newer_layer_with_sig(
+    dir: str,
+    after_slot: u64,
+    ring: view LiveRingTap,
+    mut queue: Vec<CaseBlock>,
+    mut bad_slot_cutoff: u64,
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    policy: DoorRetryPolicy,
+    sig: view Option<std.sys.SignalWatcher>,
+) -> NextLayerWaitOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Signals } {
+    let start_ns = std.sys.Clock.now()
+
+    while true {
+        while ring.try_recv() is .Some(ev) {
+            match move ev {
+                .Block { block, received_ns: _ } => {
+                    if block.slot > after_slot {
+                        lst_queue_insert(mut queue, move block)
+                    }
+                },
+                .Incomplete { slot, why: _ } => {
+                    if slot > bad_slot_cutoff { bad_slot_cutoff = slot }
+                    lst_queue_drop_upto(mut queue, slot)
+                },
+                .WriterRestarted { old_epoch, new_epoch } => {
+                    queue.clear()
+                    bad_slot_cutoff = 0
+                    return .RingFault { why: "node restarted (writer_epoch $old_epoch -> $new_epoch)" }
+                },
+                .Overrun { lost } => {
+                    queue.clear()
+                    bad_slot_cutoff = ring.latest_slot()
+                    return .RingFault { why: "ring overrun ($lost frames lost)" }
+                },
+            }
+        }
+
+        let layers = scan_incremental_layers(dir)
+        if lst_find_newer_layer(layers, queue, after_slot, bad_slot_cutoff) is .Some(idx) {
+            let waited_ms = std.sys.Clock.now().saturating_sub(start_ns) / 1_000_000u64
+            let chosen = LreLayerFile {
+                base_slot: layers[idx].base_slot,
+                slot: layers[idx].slot,
+                path: layers[idx].path.clone(),
+                is_zst: layers[idx].is_zst,
+            }
+            return .Found { layer: move chosen, waited_ms }
+        }
+
+        if lst_should_stop_sig(stop_flag, sig) {
+            return .Stopped
+        }
+
+        let unread_est = lst_ring_unread_est(queue, after_slot, ring.latest_slot())
+        if lst_queue_almost_full(queue.len(), unread_est, policy) {
+            return .QueueAlmostFull {
+                why: "queue almost full while waiting for layer > $after_slot (queued=${queue.len()}, unread_est=$unread_est, cap=${policy.queue_capacity})",
+            }
+        }
+
+        let waited_ms = std.sys.Clock.now().saturating_sub(start_ns) / 1_000_000u64
+        if policy.max_wait_ms > 0 && waited_ms >= policy.max_wait_ms {
+            return .TimedOut { waited_ms }
+        }
+
+        if ring.recv_timeout(LST_DRAIN_WAKE_MS) is .Some(ev) {
+            match move ev {
+                .Block { block, received_ns: _ } => {
+                    if block.slot > after_slot {
+                        lst_queue_insert(mut queue, move block)
+                    }
+                },
+                .Incomplete { slot, why: _ } => {
+                    if slot > bad_slot_cutoff { bad_slot_cutoff = slot }
+                    lst_queue_drop_upto(mut queue, slot)
+                },
+                .WriterRestarted { old_epoch, new_epoch } => {
+                    queue.clear()
+                    bad_slot_cutoff = 0
+                    return .RingFault { why: "node restarted (writer_epoch $old_epoch -> $new_epoch)" }
+                },
+                .Overrun { lost } => {
+                    queue.clear()
+                    bad_slot_cutoff = ring.latest_slot()
+                    return .RingFault { why: "ring overrun ($lost frames lost)" }
+                },
+            }
+        }
+    }
+    .Stopped
+}
+
+// ---------------------------------------------------------------------------
+// 3. Resilient Door Retry During Live Run
+// ---------------------------------------------------------------------------
+
+/// Fetches `keys` via `door_fetch_accounts_chunked` with resilient retry across temporary door
+/// outages (`DoorError.Timeout` and `DoorError.Http` — e.g. 20–60s state restarts).
+///
+/// While waiting/retrying:
+///   - Continuously drains `ring` into `queue` (keeping the 64 MB ring empty so it never overruns).
+///   - Aborts immediately on ring faults (`Incomplete`, `WriterRestarted`, `Overrun`), non-retriable
+///     door errors (`NonLocalUrl`, `InvalidReply`), `stop_flag`, `lst_queue_almost_full`, or `max_wait_ms`.
+///   - When the door recovers, returns `.Ok { reply, retries, paused_ms }` so the caller validates
+///     EVERY record against `finished_slot` (`changedSlot <= finished_slot`) with zero lost blocks.
+pub fn lst_fetch_keys_resilient(
+    door_url: str,
+    timeout_ms: u64,
+    keys: [Key],
+    ring: view LiveRingTap,
+    mut queue: Vec<CaseBlock>,
+    finished_slot: u64,
+    mut bad_slot_cutoff: u64,
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    policy: DoorRetryPolicy,
+) -> DoorRetryOutcome needs {
+    std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Signals
+} {
+    let no_sig: Option<std.sys.SignalWatcher> = .None
+    let out = lst_fetch_keys_resilient_with_sig(door_url, timeout_ms, keys, ring, mut queue, finished_slot, mut bad_slot_cutoff, stop_flag, policy, no_sig)
+    if move no_sig is .Some(w) { let _ = try std.sys.Signals.close(move w) }
+    out
+}
+
+/// Same as `lst_fetch_keys_resilient`, also checking `sig` for `SIGTERM`/`SIGINT`.
+pub fn lst_fetch_keys_resilient_with_sig(
+    door_url: str,
+    timeout_ms: u64,
+    keys: [Key],
+    ring: view LiveRingTap,
+    mut queue: Vec<CaseBlock>,
+    finished_slot: u64,
+    mut bad_slot_cutoff: u64,
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    policy: DoorRetryPolicy,
+    sig: view Option<std.sys.SignalWatcher>,
+) -> DoorRetryOutcome needs {
+    std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Signals
+} {
+    if keys.is_empty() {
+        return .Ok {
+            reply: DoorBatchReply { slot: 0, exact_slot: 0, records: [] },
+            retries: 0,
+            paused_ms: 0,
+        }
+    }
+    if !clerk_is_local_url(door_url) {
+        return .HardError { why: "non-local door URL refused: $door_url" }
+    }
+    if lst_drain_ring_strict(ring, mut queue, finished_slot, mut bad_slot_cutoff) is .Err(why) {
+        return .RingFault { why }
+    }
+    if lst_should_stop_sig(stop_flag, sig) {
+        return .Stopped
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let retries: u64 = 0
+    let retry_wait_ms = if policy.retry_interval_ms > 0 { policy.retry_interval_ms } else { 50u64 }
+
+    while true {
+        let (ring_fault, fetch_res) = lst_attempt_fetch_with_ring_drain(
+            door_url,
+            timeout_ms,
+            keys,
+            ring,
+            mut queue,
+            finished_slot,
+            mut bad_slot_cutoff,
+        )
+        if ring_fault is .Some(why) {
+            return .RingFault { why }
+        }
+
+        match move fetch_res {
+            .Ok(reply) => {
+                let paused_ms = if retries == 0 {
+                    0u64
+                } else {
+                    std.sys.Clock.now().saturating_sub(start_ns) / 1_000_000u64
+                }
+                return .Ok { reply: move reply, retries, paused_ms }
+            },
+            .Err(.NonLocalUrl { url }) => {
+                return .HardError { why: "non-local door URL refused: $url" }
+            },
+            .Err(.InvalidReply { why }) => {
+                return .HardError { why: "door invalid reply: $why" }
+            },
+            .Err(err) => {
+                let err_text = lst_door_error_text(err)
+                if lst_should_stop_sig(stop_flag, sig) {
+                    return .Stopped
+                }
+                let unread_est = lst_ring_unread_est(queue, finished_slot, ring.latest_slot())
+                if lst_queue_almost_full(queue.len(), unread_est, policy) {
+                    return .QueueAlmostFull {
+                        why: "$err_text; queue almost full (queued=${queue.len()}, unread_est=$unread_est, cap=${policy.queue_capacity})",
+                    }
+                }
+                let elapsed_ms = std.sys.Clock.now().saturating_sub(start_ns) / 1_000_000u64
+                if policy.max_wait_ms > 0 && elapsed_ms >= policy.max_wait_ms {
+                    return .HardError {
+                        why: "door silent for ${elapsed_ms} ms (limit ${policy.max_wait_ms} ms): $err_text",
+                    }
+                }
+
+                retries += 1
+
+                // Wait `retry_wait_ms`, waking every 25 ms to drain the ring into `queue`.
+                let wait_until_ns = std.sys.Clock.now().saturating_add(retry_wait_ms.saturating_mul(1_000_000u64))
+                while true {
+                    if lst_should_stop_sig(stop_flag, sig) {
+                        return .Stopped
+                    }
+                    if lst_drain_ring_strict(ring, mut queue, finished_slot, mut bad_slot_cutoff) is .Err(why) {
+                        return .RingFault { why }
+                    }
+                    let u_now = lst_ring_unread_est(queue, finished_slot, ring.latest_slot())
+                    if lst_queue_almost_full(queue.len(), u_now, policy) {
+                        return .QueueAlmostFull {
+                            why: "$err_text; queue almost full (queued=${queue.len()}, unread_est=$u_now, cap=${policy.queue_capacity})",
+                        }
+                    }
+                    let now_ns = std.sys.Clock.now()
+                    if now_ns >= wait_until_ns { break }
+                    let tot_ms = now_ns.saturating_sub(start_ns) / 1_000_000u64
+                    if policy.max_wait_ms > 0 && tot_ms >= policy.max_wait_ms {
+                        return .HardError {
+                            why: "door silent for ${tot_ms} ms (limit ${policy.max_wait_ms} ms): $err_text",
+                        }
+                    }
+                    let rem_ms = (wait_until_ns - now_ns + 999_999u64) / 1_000_000u64
+                    let slice_ms = std.num.min(rem_ms, LST_DRAIN_WAKE_MS)
+                    if ring.recv_timeout(slice_ms) is .Some(ev) {
+                        if lst_handle_ring_event_strict(move ev, ring.latest_slot(), mut queue, finished_slot, mut bad_slot_cutoff) is .Err(why) {
+                            return .RingFault { why }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    .Stopped
+}

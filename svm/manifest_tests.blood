@@ -1,0 +1,912 @@
+/// Comprehensive tests for `svm/manifest.blood`:
+///   - Agave AppendVec binary parser (alignment, zero padding, tombstones, SystemProgram, corrupt bounds)
+///   - Agave 4.5.2 BankFields header parser (current + legacy layouts, blockhash queue sorting, validation)
+///   - `VersionedEpochStakes` scanner + dual 0-lamport stake checksums + `VoteStateV4` BLS/collectors + `AccountsLtHash`
+///   - Pure-Blood streaming tar (USTAR, GNU LongName, PAX) + zstd round-trip with multi-slot AppendVec deduplication
+namespace svm
+
+priv fn mft_pk(tag: u8, id: u8) -> Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = tag
+    b[1] = id
+    b[31] = tag ^ id ^ 0x5a
+    Key { bytes: b }
+}
+
+priv fn mft_push_f64_le(mut out: Vec<u8>, v: f64) {
+    out.push_u64_le(std.f64.to_bits(v))
+}
+
+priv fn mft_encode_appendvec_record(
+    write_version: u64,
+    pubkey: Key,
+    lamports: u64,
+    rent_epoch: u64,
+    owner: Key,
+    executable: bool,
+    data: [u8],
+) -> Vec<u8> {
+    let stored = ((APPENDVEC_HEADER_BYTES + data.len()) + 7) & (std.u64.MAX ^ 7u64)
+    let out = Vec.filled<u8>(stored, 0)
+    out.put_u64_le(0, write_version)
+    out.put_u64_le(8, data.len())
+    let i: u64 = 0
+    while i < 32 {
+        out[16 + i] = pubkey.bytes[i]
+        out[64 + i] = owner.bytes[i]
+        i += 1
+    }
+    out.put_u64_le(48, lamports)
+    out.put_u64_le(56, rent_epoch)
+    out[96] = if executable { 1u8 } else { 0u8 }
+    let d: u64 = 0
+    while d < data.len() {
+        out[APPENDVEC_HEADER_BYTES + d] = data[d]
+        d += 1
+    }
+    out
+}
+
+priv fn mft_make_vote_v4(
+    node_pubkey: Key,
+    inf_collector: Key,
+    rev_collector: Key,
+    inf_bps: u16,
+    rev_bps: u16,
+    bls: Option<[u8; 48]>,
+    total_len: u64,
+) -> Vec<u8> {
+    let len = std.num.max(total_len, 256u64)
+    let data = Vec.filled<u8>(len, 0)
+    data.put_u32_le(0, 3u32) // VoteStateVersions::V4
+    let i: u64 = 0
+    while i < 32 {
+        data[4 + i] = node_pubkey.bytes[i]
+        data[36 + i] = node_pubkey.bytes[i] // authorized_withdrawer
+        data[68 + i] = inf_collector.bytes[i]
+        data[100 + i] = rev_collector.bytes[i]
+        i += 1
+    }
+    data.put_u16_le(132, inf_bps)
+    data.put_u16_le(134, rev_bps)
+    data.put_u64_le(136, 0u64) // pending_delegator_rewards
+    if bls is .Some(b) {
+        data[144] = 1u8
+        let j: u64 = 0
+        while j < 48 {
+            data[145 + j] = b[j]
+            j += 1
+        }
+    } else {
+        data[144] = 0u8
+    }
+    data
+}
+
+priv fn mft_make_vote_v3(node_pubkey: Key, commission_pct: u8, total_len: u64) -> Vec<u8> {
+    let len = std.num.max(total_len, 128u64)
+    let data = Vec.filled<u8>(len, 0)
+    data.put_u32_le(0, 2u32) // VoteStateVersions::V3
+    let i: u64 = 0
+    while i < 32 {
+        data[4 + i] = node_pubkey.bytes[i]
+        data[36 + i] = node_pubkey.bytes[i]
+        i += 1
+    }
+    data[68] = commission_pct
+    data
+}
+
+priv struct MftVoteSpec {
+    vote_pubkey: Key
+    node_pubkey: Key
+    stake: u64
+    data: Vec<u8>
+}
+
+priv fn mft_encode_epoch_stakes_map(
+    epochs: [(u64, u64, Vec<MftVoteSpec>, u64, i64, i64)],
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(epochs.len())
+    for ep_spec in epochs {
+        let epoch = ep_spec.0
+        let stakes_epoch = ep_spec.1
+        let votes = ep_spec.2
+        let delegations = ep_spec.3
+        let total_delta = ep_spec.4
+        let node_delta = ep_spec.5
+
+        out.push_u64_le(epoch)
+        out.push_u32_le(0u32) // VersionedEpochStakes::Current
+        out.push_u64_le(votes.len())
+
+        let sum_stake: u64 = 0
+        let by_node_keys: Vec<Key> = []
+        let by_node_votes: Vec<Vec<Key>> = []
+        let by_node_stake: Vec<u64> = []
+
+        for v in votes {
+            sum_stake += v.stake
+            out.push_bytes(v.vote_pubkey.bytes)
+            out.push_u64_le(v.stake)
+            // AccountSharedData
+            out.push_u64_le(27_074_400u64) // lamports
+            out.push_u64_le(v.data.len())
+            out.push_bytes(v.data)
+            out.push_bytes(VOTE.bytes)
+            out.push(0u8) // executable = false
+            out.push_u64_le(std.u64.MAX) // rent_epoch
+
+            let found_idx = std.u64.MAX
+            let ni: u64 = 0
+            while ni < by_node_keys.len() {
+                if by_node_keys[ni] == v.node_pubkey { found_idx = ni; break }
+                ni += 1
+            }
+            if found_idx != std.u64.MAX {
+                by_node_votes[found_idx].push(v.vote_pubkey)
+                by_node_stake[found_idx] += v.stake
+            } else {
+                by_node_keys.push(v.node_pubkey)
+                let vl: Vec<Key> = [v.vote_pubkey]
+                by_node_votes.push(move vl)
+                by_node_stake.push(v.stake)
+            }
+        }
+
+        // stake_delegations (105 bytes each if non-zero)
+        out.push_u64_le(delegations)
+        let di: u64 = 0
+        while di < delegations {
+            let rec = Vec.filled<u8>(105, (0x33u64 ^ (di & 0xff)).to_u8())
+            out.push_bytes(rec)
+            di += 1
+        }
+
+        // unused + stakes_epoch
+        out.push_u64_le(0u64)
+        out.push_u64_le(stakes_epoch)
+
+        // stake_history (2 entries * 32B)
+        out.push_u64_le(2u64)
+        let hi: u64 = 0
+        while hi < 2 {
+            out.push_u64_le(stakes_epoch.saturating_sub(hi))
+            out.push_u64_le(sum_stake)
+            out.push_u64_le(1_000_000u64)
+            out.push_u64_le(500_000u64)
+            hi += 1
+        }
+
+        // total_stake (Checksum #1)
+        let enc_total = (sum_stake.to_i64() + total_delta).to_u64()
+        out.push_u64_le(enc_total)
+
+        // node_id_to_vote_accounts (Checksum #2)
+        out.push_u64_le(by_node_keys.len())
+        let ni: u64 = 0
+        while ni < by_node_keys.len() {
+            out.push_bytes(by_node_keys[ni].bytes)
+            out.push_u64_le(by_node_votes[ni].len())
+            for vpk in by_node_votes[ni] {
+                out.push_bytes(vpk.bytes)
+            }
+            let ns = if ni == 0 {
+                (by_node_stake[ni].to_i64() + node_delta).to_u64()
+            } else {
+                by_node_stake[ni]
+            }
+            out.push_u64_le(ns)
+            ni += 1
+        }
+
+        // epoch_authorized_voters
+        out.push_u64_le(votes.len())
+        for v in votes {
+            out.push_bytes(v.vote_pubkey.bytes)
+            out.push_bytes(v.node_pubkey.bytes)
+        }
+    }
+    out
+}
+
+/// Encodes a complete Agave 4.5.2 `snapshots/<slot>/<slot>` manifest buffer (BankFields header
+/// + noise padding + `VersionedEpochStakes` + optional trailing `Option::Some(AccountsLtHash)`).
+pub fn mft_encode_agave452_manifest(
+    slot: u64,
+    parent_slot: u64,
+    epoch: u64,
+    bank_hash: [u8; 32],
+    parent_bank_hash: [u8; 32],
+    last_blockhash: Key,
+    hard_forks: [(u64, u64)],
+    move votes: Vec<MftVoteSpec>,
+    lthash: Option<LtHash>,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // 1. BlockhashQueue (insert out of hash_index order to test sorting!)
+    out.push_u64_le(302u64) // last_hash_index
+    out.push(1u8) // last_hash = Some
+    out.push_bytes(last_blockhash.bytes)
+    out.push_u64_le(3u64) // ages.len = 3
+    // hash_index 302 (newest)
+    out.push_bytes(last_blockhash.bytes)
+    out.push_u64_le(5_000u64)
+    out.push_u64_le(302u64)
+    out.push_u64_le(1_770_000_000_200u64)
+    // hash_index 300 (oldest)
+    out.push_bytes(mft_pk(0x10, 1).bytes)
+    out.push_u64_le(5_000u64)
+    out.push_u64_le(300u64)
+    out.push_u64_le(1_770_000_000_000u64)
+    // hash_index 301 (middle)
+    out.push_bytes(mft_pk(0x10, 2).bytes)
+    out.push_u64_le(5_000u64)
+    out.push_u64_le(301u64)
+    out.push_u64_le(1_770_000_000_100u64)
+    out.push_u64_le(300u64) // max_age
+
+    // 2. AncestorsForSerialization
+    out.push_u64_le(2u64)
+    out.push_u64_le(parent_slot)
+    out.push_u64_le(1u64)
+    out.push_u64_le(slot)
+    out.push_u64_le(0u64)
+
+    // 3. hash, parent_hash, parent_slot
+    out.push_bytes(bank_hash)
+    out.push_bytes(parent_bank_hash)
+    out.push_u64_le(parent_slot)
+
+    // 4. HardForks
+    out.push_u64_le(hard_forks.len())
+    for hf in hard_forks {
+        out.push_u64_le(hf.0)
+        out.push_u64_le(hf.1)
+    }
+
+    // 5. transaction_count, tick_height, signature_count, capitalization, max_tick_height
+    out.push_u64_le(573_586_551_841u64)
+    out.push_u64_le(slot * 64)
+    out.push_u64_le(482u64)
+    out.push_u64_le(640_158_366_309_134_576u64)
+    out.push_u64_le((slot + 1) * 64)
+
+    // 6. hashes_per_tick, ticks_per_slot, ns_per_slot(u128), genesis_creation_time, slots_per_year
+    out.push(0u8) // None
+    out.push_u64_le(64u64)
+    out.push_u64_le(200_000_000u64) // ns_per_slot lo (200 ms)
+    out.push_u64_le(0u64) // ns_per_slot hi
+    out.push_u64_le(1_584_368_940u64)
+    mft_push_f64_le(mut out, 157_784_629.968)
+
+    // 7. Agave 4.5.2 layout: accounts_data_len(8), slot(8), _unused_epoch(8=0), block_height(8),
+    //    leader_id(32), _unused_collector_fees(8), _unused_fee_calculator(8),
+    //    FeeRateGovernor(4*u64 + u8 = 33B), _unused_collected_rent(8), UnusedRentCollector(66B zeroed)
+    out.push_u64_le(360_077_308_673u64)
+    out.push_u64_le(slot)
+    out.push_u64_le(0u64) // Agave 4.5.2 writes 0 for _unused_epoch
+    out.push_u64_le(slot.saturating_sub(100))
+    out.push_bytes(mft_pk(0x22, 1).bytes) // leader_id
+    out.push_u64_le(0u64) // _unused_collector_fees
+    out.push_u64_le(0u64) // _unused_fee_calculator
+    out.push_u64_le(10_000u64) // target_lamports_per_signature
+    out.push_u64_le(20_000u64) // target_signatures_per_slot
+    out.push_u64_le(5_000u64) // min_lamports_per_signature
+    out.push_u64_le(100_000u64) // max_lamports_per_signature
+    out.push(50u8) // burn_percent
+    out.push_u64_le(0u64) // _unused_collected_rent
+    out.push_bytes(Vec.filled<u8>(66, 0)) // zeroed UnusedRentCollector
+
+    // 8. EpochSchedule (33B)
+    let es = EpochSchedule.mainnet()
+    out.push_bytes(encode_epoch_schedule(es))
+
+    // 9. Inflation (6 * f64)
+    mft_push_f64_le(mut out, 0.08)
+    mft_push_f64_le(mut out, 0.015)
+    mft_push_f64_le(mut out, 0.15)
+    mft_push_f64_le(mut out, 0.0)
+    mft_push_f64_le(mut out, 0.0)
+    mft_push_f64_le(mut out, 0.0)
+
+    // Unaligned separator bytes + zero padding before VersionedEpochStakes
+    out.push_bytes([0xde, 0xad, 0xbe, 0xef, 0x42])
+    out.push_bytes(Vec.filled<u8>(64, 0))
+
+    // 10. VersionedEpochStakes
+    let map_bytes = mft_encode_epoch_stakes_map([(epoch, epoch.saturating_sub(2), move votes, 0u64, 0i64, 0i64)])
+    out.push_bytes(map_bytes)
+
+    // 11. Trailing Option::Some(AccountsLtHash) + 33B block_id trailer
+    if lthash is .Some(lt) {
+        out.push(1u8)
+        let i: u64 = 0
+        while i < LTHASH_LIMBS {
+            out.push_u16_le(lt.limbs[i])
+            i += 1
+        }
+        out.push_bytes(Vec.filled<u8>(33, 0))
+    }
+    out
+}
+
+/// Writes an ASCII octal string right-aligned into `hdr[off..off+len]` with trailing NUL.
+priv fn mft_tar_put_octal(mut hdr: [u8; 512], off: u64, width: u64, val: u64) {
+    let digits = width - 1
+    let v = val
+    let i = digits
+    while i > 0 {
+        i -= 1
+        hdr[off + i] = (48u64 + (v & 7)).to_u8()
+        v >>= 3
+    }
+    hdr[off + digits] = 0u8
+}
+
+/// Appends one standard USTAR tar entry to `tar_out`.
+pub fn mft_tar_append(mut tar_out: Vec<u8>, path: str, typeflag: u8, payload: [u8]) {
+    let hdr: [u8; 512] = [0u8; 512]
+    let pbytes = std.bytes.of_str(path)
+    let copy_len = std.num.min(pbytes.len(), 100u64)
+    let i: u64 = 0
+    while i < copy_len {
+        hdr[i] = pbytes[i]
+        i += 1
+    }
+    mft_tar_put_octal(mut hdr, 100, 8, 0o644)
+    mft_tar_put_octal(mut hdr, 108, 8, 0)
+    mft_tar_put_octal(mut hdr, 116, 8, 0)
+    mft_tar_put_octal(mut hdr, 124, 12, payload.len())
+    mft_tar_put_octal(mut hdr, 136, 12, 0)
+    hdr[156] = typeflag
+    let magic = b"ustar\0"
+    let m: u64 = 0
+    while m < 6 { hdr[257 + m] = magic[m]; m += 1 }
+    hdr[263] = '0'
+    hdr[264] = '0'
+    // Checksum field filled with spaces during computation.
+    let c: u64 = 0
+    while c < 8 { hdr[148 + c] = 32u8; c += 1 }
+    let sum: u64 = 0
+    let k: u64 = 0
+    while k < 512 { sum += hdr[k].to_u64(); k += 1 }
+    mft_tar_put_octal(mut hdr, 148, 7, sum)
+    hdr[155] = 32u8
+
+    tar_out.push_bytes(hdr)
+    tar_out.push_bytes(payload)
+    let pad = (512 - (payload.len() % 512)) % 512
+    if pad > 0 {
+        tar_out.push_bytes(Vec.filled<u8>(pad, 0))
+    }
+}
+
+/// Appends the standard two 512-byte zero EOF blocks to a tar buffer.
+pub fn mft_tar_finish(mut tar_out: Vec<u8>) {
+    tar_out.push_bytes(Vec.filled<u8>(1024, 0))
+}
+
+// ---------------------------------------------------------------------------
+// 1. AppendVec Tests
+// ---------------------------------------------------------------------------
+
+test "parse_appendvec handles alignment, odd data lengths, SystemProgram, tombstones, and zero padding" {
+    let buf: Vec<u8> = []
+    // 1. SystemProgram (pubkey == [0;32], non-zero lamports/owner/executable/data) MUST be kept.
+    buf.push_bytes(mft_encode_appendvec_record(0, SYSTEM, 1, 0, NATIVE_LOADER, true, b"system_program"))
+    // 2. Closed tombstone (non-zero pubkey, lamports == 0) MUST be kept.
+    let closed_pk = mft_pk(0x77, 1)
+    buf.push_bytes(mft_encode_appendvec_record(1, closed_pk, 0, 0, SYSTEM, false, b""))
+    // 3. Odd-length accounts exercising 8-byte alignment (0, 1, 3, 7, 8, 13, 165).
+    let lens: [u64; 7] = [0, 1, 3, 7, 8, 13, 165]
+    let idx: u64 = 0
+    while idx < lens.len() {
+        let len = lens[idx]
+        let payload = Vec.filled<u8>(len, (0x20 + idx).to_u8())
+        buf.push_bytes(mft_encode_appendvec_record(idx + 2, mft_pk(0x10, (idx + 1).to_u8()), 1000 + idx, 500, TOKEN, false, payload))
+        idx += 1
+    }
+    // 4. Trailing 2048 bytes of zero-filled unused AppendVec capacity -> stops cleanly!
+    buf.push_bytes(Vec.filled<u8>(2048, 0))
+
+    let parsed = parse_appendvec(buf, 488_000_000)
+    assert parsed.len() == 9
+    assert parsed[0].0 == SYSTEM
+    assert parsed[0].1.owner == NATIVE_LOADER
+    assert parsed[0].1.lamports == 1
+    assert parsed[0].1.executable
+    assert std.bytes.eq(parsed[0].1.data, b"system_program")
+
+    assert parsed[1].0 == closed_pk
+    assert parsed[1].1.lamports == 0
+    assert parsed[1].1.data.is_empty()
+
+    let k: u64 = 0
+    while k < lens.len() {
+        assert parsed[2 + k].0 == mft_pk(0x10, (k + 1).to_u8())
+        assert parsed[2 + k].1.lamports == 1000 + k
+        assert parsed[2 + k].1.owner == TOKEN
+        assert parsed[2 + k].1.data.len() == lens[k]
+        k += 1
+    }
+}
+
+test "parse_appendvec stops cleanly on truncated, oversized, corrupt executable, and handles EOF without padding" {
+    let valid = mft_encode_appendvec_record(5, mft_pk(0x12, 1), 9_000, 100, SYSTEM, false, [7u8; 10])
+    assert valid.len() == 152 // 136 + 10 = 146 -> aligned to 152
+
+    // Exact payload at EOF without trailing 6 alignment padding bytes still parses cleanly.
+    let unpadded = valid.view_of()[0..146].to_vec()
+    let parsed_unpadded = parse_appendvec(unpadded, 10)
+    assert parsed_unpadded.len() == 1
+    assert parsed_unpadded[0].1.data.len() == 10
+
+    // Truncated trailing header (< 136B).
+    let trunc_hdr = valid.clone()
+    trunc_hdr.push_bytes(Vec.filled<u8>(100, 1))
+    assert parse_appendvec(trunc_hdr, 10).len() == 1
+
+    // Truncated payload (declares 500 bytes, only 20 follow).
+    let trunc_body = valid.clone()
+    let bad_hdr = Vec.filled<u8>(APPENDVEC_HEADER_BYTES, 0)
+    bad_hdr.put_u64_le(8, 500u64)
+    bad_hdr[16] = 0xaa
+    trunc_body.push_bytes(bad_hdr)
+    trunc_body.push_bytes(Vec.filled<u8>(20, 0))
+    assert parse_appendvec(trunc_body, 10).len() == 1
+
+    // Oversized data_len (> 10 MiB).
+    let oversized = valid.clone()
+    let ov_hdr = Vec.filled<u8>(APPENDVEC_HEADER_BYTES, 0)
+    ov_hdr.put_u64_le(8, 10 * 1024 * 1024 + 1)
+    ov_hdr[16] = 0xbb
+    oversized.push_bytes(ov_hdr)
+    assert parse_appendvec(oversized, 10).len() == 1
+
+    // Corrupt executable byte (2).
+    let bad_exec = valid.clone()
+    let ex_hdr = Vec.filled<u8>(APPENDVEC_HEADER_BYTES, 0)
+    ex_hdr[16] = 0xcc
+    ex_hdr[96] = 2u8
+    bad_exec.push_bytes(ex_hdr)
+    assert parse_appendvec(bad_exec, 10).len() == 1
+}
+
+test "parse_manifest_tar_path and parse_appendvec_tar_path handle prefixes and reject invalid paths" {
+    assert parse_manifest_tar_path("snapshots/488011012/488011012") == .Some(488_011_012)
+    assert parse_manifest_tar_path("./snapshots/488011012/488011012") == .Some(488_011_012)
+    assert parse_manifest_tar_path("/snapshots/42/42") == .Some(42)
+    assert parse_manifest_tar_path("snapshots\\99\\99") == .Some(99)
+    assert parse_manifest_tar_path("snapshots/123/456") is .None
+    assert parse_manifest_tar_path("snapshots/123/status_cache") is .None
+    assert parse_manifest_tar_path("accounts/123.1") is .None
+
+    assert parse_appendvec_tar_path("accounts/488011012.7") == .Some(488_011_012)
+    assert parse_appendvec_tar_path("./accounts/488011012.0") == .Some(488_011_012)
+    assert parse_appendvec_tar_path("/accounts/100.25") == .Some(100)
+    assert parse_appendvec_tar_path("accounts/488011012") is .None
+    assert parse_appendvec_tar_path("accounts/abc.1") is .None
+    assert parse_appendvec_tar_path("accounts/sub/123.1") is .None
+}
+
+// ---------------------------------------------------------------------------
+// 2. Agave 4.5.2 Manifest Parsing Tests
+// ---------------------------------------------------------------------------
+
+test "parse_manifest_bytes extracts Agave 4.5.2 header, sorted blockhash queue, VoteStateV4 BLS/collectors, and AccountsLtHash" {
+    let es = EpochSchedule.mainnet()
+    let slot = es.get_first_slot_in_epoch(1130) + 12
+    let parent_slot = slot - 1
+    let bank_hash: [u8; 32] = [0x44u8; 32]
+    let parent_bh: [u8; 32] = [0x33u8; 32]
+    let last_bh = mft_pk(0x10, 3)
+
+    let bls_key: [u8; 48] = [0u8; 48]
+    let bi: u64 = 0
+    while bi < 48 { bls_key[bi] = (0xa0 + bi).to_u8(); bi += 1 }
+
+    let v4_vote = mft_pk(0xa1, 1)
+    let v4_node = mft_pk(0x20, 1)
+    let v4_inf_col = mft_pk(0x55, 1)
+    let v4_rev_col = mft_pk(0x66, 1)
+
+    let v3_vote = mft_pk(0xa2, 2)
+    let v3_node = mft_pk(0x20, 2)
+
+    let votes: Vec<MftVoteSpec> = [
+        MftVoteSpec {
+            vote_pubkey: v4_vote,
+            node_pubkey: v4_node,
+            stake: 75_000_000_000,
+            data: mft_make_vote_v4(v4_node, v4_inf_col, v4_rev_col, 500, 1000, .Some(bls_key), 3762),
+        },
+        MftVoteSpec {
+            vote_pubkey: v3_vote,
+            node_pubkey: v3_node,
+            stake: 25_000_000_000,
+            data: mft_make_vote_v3(v3_node, 7u8, 3762),
+        },
+    ]
+
+    // Official BLAKE3 2048-byte test vector (`bytes[i] = i % 251`) as AccountsLtHash!
+    let raw_lt: [u8; 2048] = [0u8; 2048]
+    let li: u64 = 0
+    while li < 2048 { raw_lt[li] = (li % 251).to_u8(); li += 1 }
+    let .Some(expected_lt) = parse_accounts_lthash_tail(raw_lt) else { assert false; return }
+
+    let raw_manifest = mft_encode_agave452_manifest(
+        slot,
+        parent_slot,
+        1130,
+        bank_hash,
+        parent_bh,
+        last_bh,
+        [(53_180_900u64, 1u64), (slot + 5, 2u64)],
+        move votes,
+        .Some(LtHash { limbs: expected_lt.limbs }),
+    )
+
+    let .Ok(mf) = parse_manifest_bytes(raw_manifest, .Some(slot)) else { assert false; return }
+    assert mf.manifest_slot == slot
+    assert mf.header.slot == slot
+    assert mf.header.parent_slot == parent_slot
+    assert mf.header.epoch == 1130
+    assert mf.header.block_height == slot - 100
+    assert std.bytes.eq(mf.header.bank_hash, bank_hash)
+    assert std.bytes.eq(mf.header.parent_bank_hash, parent_bh)
+    assert mf.header.signature_count == 482
+    assert mf.header.transaction_count == 573_586_551_841
+    assert mf.header.capitalization == 640_158_366_309_134_576
+    assert mf.header.ns_per_slot == 200_000_000
+    assert mf.header.ticks_per_slot == 64
+    assert mf.header.fee_burn_percent == 50
+    assert mf.header.target_lamports_per_signature == 10_000
+    assert mf.header.epoch_schedule == EpochSchedule.mainnet()
+    assert mf.header.last_blockhash == .Some(last_bh)
+    assert mf.header.hard_forks.len() == 2
+    assert mf.header.hard_forks[0].0 == 53_180_900 && mf.header.hard_forks[0].1 == 1
+    assert mf.header.hard_forks[1].0 == slot + 5 && mf.header.hard_forks[1].1 == 2
+
+    // Blockhash queue MUST be sorted ascending by hash_index (300, 301, 302).
+    assert mf.header.blockhash_queue.len() == 3
+    assert mf.header.blockhash_queue[0].0 == mft_pk(0x10, 1)
+    assert mf.header.blockhash_queue[1].0 == mft_pk(0x10, 2)
+    assert mf.header.blockhash_queue[2].0 == last_bh
+
+    // Epoch stakes + VoteStateV4 BLS + collectors + commissions!
+    assert mf.epoch_stakes.len() == 1
+    assert mf.epoch_stakes[0].epoch == 1130
+    assert mf.epoch_stakes[0].total_stake == 100_000_000_000
+    assert mf.epoch_stakes[0].votes.len() == 2
+    let v0 = mf.epoch_stakes[0].votes[0]
+    assert v0.vote_pubkey == v4_vote
+    assert v0.node_pubkey == v4_node
+    assert v0.stake == 75_000_000_000
+    assert v0.bls_pubkey == .Some(bls_key)
+    assert v0.commission_bps == 500
+    assert v0.block_revenue_commission_bps == 1000
+    assert v0.inflation_rewards_collector == v4_inf_col
+    assert v0.block_revenue_collector == v4_rev_col
+
+    let v1 = mf.epoch_stakes[0].votes[1]
+    assert v1.vote_pubkey == v3_vote
+    assert v1.bls_pubkey is .None
+    assert v1.commission_bps == 700
+    assert v1.inflation_rewards_collector == v3_vote
+    assert v1.block_revenue_collector == v3_node
+
+    // Trailing AccountsLtHash matches official BLAKE3-256 test vector!
+    let .Some(got_lt) = mf.accounts_lthash else { assert false; return }
+    assert got_lt == expected_lt
+    let expected_csum: [u8; 32] = [
+        0xe7, 0x76, 0xb6, 0x02, 0x8c, 0x7c, 0xd2, 0x2a, 0x4d, 0x0b, 0xa1, 0x82, 0xa8, 0xbf, 0x62, 0x20,
+        0x5d, 0x2e, 0xf5, 0x76, 0x46, 0x7e, 0x83, 0x8e, 0xd6, 0xf2, 0x52, 0x9b, 0x85, 0xfb, 0xa2, 0x4a,
+    ]
+    assert std.bytes.eq(got_lt.checksum(), expected_csum)
+
+    // Mismatched expected_slot MUST fail closed.
+    assert parse_manifest_bytes(raw_manifest, .Some(slot + 1)) is .Err(_)
+}
+
+priv fn mft_two_votes() -> Vec<MftVoteSpec> {
+    [
+        MftVoteSpec {
+            vote_pubkey: mft_pk(0xb1, 1),
+            node_pubkey: mft_pk(0x30, 1),
+            stake: 60_000_000_000,
+            data: mft_make_vote_v3(mft_pk(0x30, 1), 5u8, 256),
+        },
+        MftVoteSpec {
+            vote_pubkey: mft_pk(0xb1, 2),
+            node_pubkey: mft_pk(0x30, 2),
+            stake: 40_000_000_000,
+            data: mft_make_vote_v3(mft_pk(0x30, 2), 10u8, 256),
+        },
+    ]
+}
+
+test "parse_manifest_epoch_stakes enforces dual 0-lamport stake checksums and handles alignments and delegations" {
+    // Valid with non-zero stake_delegations (3 * 105 bytes) across byte alignments 0..7!
+    let valid_map = mft_encode_epoch_stakes_map([(1129u64, 1127u64, mft_two_votes(), 3u64, 0i64, 0i64)])
+    let pfx: u64 = 0
+    while pfx < 8 {
+        let buf = Vec.filled<u8>(pfx + 32, 0xab)
+        buf.push_bytes(valid_map)
+        buf.push_bytes(Vec.filled<u8>(64, 0xcd))
+        let .Ok((eps, _)) = parse_manifest_epoch_stakes(buf, .Some(1129)) else { assert false; return }
+        assert eps.len() == 1 && eps[0].epoch == 1129 && eps[0].total_stake == 100_000_000_000
+        pfx += 1
+    }
+
+    // Off-by-1 lamport in total_stake -> fails Checksum #1!
+    let bad_total = mft_encode_epoch_stakes_map([(1129u64, 1127u64, mft_two_votes(), 0u64, 1i64, 0i64)])
+    let b1 = Vec.filled<u8>(64, 0x55)
+    b1.push_bytes(bad_total)
+    assert parse_manifest_epoch_stakes(b1, .Some(1129)) is .Err(_)
+
+    // Off-by-1 lamport in node_total_stake -> passes Checksum #1, fails Checksum #2!
+    let bad_node = mft_encode_epoch_stakes_map([(1129u64, 1127u64, mft_two_votes(), 0u64, 0i64, -1i64)])
+    let b2 = Vec.filled<u8>(64, 0x55)
+    b2.push_bytes(bad_node)
+    assert parse_manifest_epoch_stakes(b2, .Some(1129)) is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Pure-Blood Tar + Zstd Streaming Round-Trip & Highest-Slot Deduplication
+// ---------------------------------------------------------------------------
+
+test "read_snapshot_tar_zst_bytes round-trips tar+zstd, supports PAX/GNU names, and keeps highest AppendVec slot per pubkey" {
+    let es = EpochSchedule.mainnet()
+    let snap_slot = es.get_first_slot_in_epoch(1130) + 50
+    let shared_pk = mft_pk(0x90, 1)
+    let only_old_pk = mft_pk(0x90, 2)
+    let only_new_pk = mft_pk(0x90, 3)
+    let pax_pk = mft_pk(0x90, 4)
+
+    let votes: Vec<MftVoteSpec> = [
+        MftVoteSpec {
+            vote_pubkey: mft_pk(0xa5, 1),
+            node_pubkey: mft_pk(0x25, 1),
+            stake: 50_000_000_000,
+            data: mft_make_vote_v3(mft_pk(0x25, 1), 3u8, 256),
+        },
+    ]
+    let lt = LtHash.hash_account(shared_pk, SYSTEM, 9_999, false, b"newest")
+    let mf_bytes = mft_encode_agave452_manifest(
+        snap_slot,
+        snap_slot - 1,
+        1130,
+        [0x77u8; 32],
+        [0x66u8; 32],
+        mft_pk(0x11, 1),
+        [],
+        move votes,
+        .Some(LtHash { limbs: lt.limbs }),
+    )
+
+    // AppendVec at older slot (snap_slot - 10): has shared_pk (old value) and only_old_pk.
+    let av_old: Vec<u8> = []
+    av_old.push_bytes(mft_encode_appendvec_record(1, shared_pk, 1_111, 0, SYSTEM, false, b"older"))
+    av_old.push_bytes(mft_encode_appendvec_record(2, only_old_pk, 2_222, 0, SYSTEM, false, b"old-only"))
+
+    // AppendVec at newest slot (snap_slot): updates shared_pk (MUST win!) and adds only_new_pk.
+    let av_new: Vec<u8> = []
+    av_new.push_bytes(mft_encode_appendvec_record(3, shared_pk, 9_999, 0, SYSTEM, false, b"newest"))
+    av_new.push_bytes(mft_encode_appendvec_record(4, only_new_pk, 3_333, 0, TOKEN, false, b"new-only"))
+
+    // AppendVec at intermediate slot (snap_slot - 5) placed AFTER snap_slot in tar: MUST NOT overwrite snap_slot!
+    let av_mid: Vec<u8> = []
+    av_mid.push_bytes(mft_encode_appendvec_record(99, shared_pk, 5_555, 0, SYSTEM, false, b"middle-should-lose"))
+
+    // AppendVec delivered via PAX extended header (`path=accounts/<slot>.77`).
+    let av_pax: Vec<u8> = []
+    av_pax.push_bytes(mft_encode_appendvec_record(1, pax_pk, 7_777, 0, SYSTEM, false, b"from-pax"))
+
+    let tar_buf: Vec<u8> = []
+    mft_tar_append(mut tar_buf, "version", '0', b"1.2.0")
+    // Deliver manifest via GNU LongName ('L') to exercise GNU long-name handling!
+    let mf_path = "snapshots/$snap_slot/$snap_slot"
+    let gnu_name = std.bytes.of_str(mf_path)
+    gnu_name.push(0u8)
+    mft_tar_append(mut tar_buf, "././@LongLink", 'L', gnu_name)
+    mft_tar_append(mut tar_buf, "truncated_placeholder", '0', mf_bytes)
+
+    mft_tar_append(mut tar_buf, "accounts/${snap_slot - 10}.1", '0', av_old)
+    mft_tar_append(mut tar_buf, "accounts/$snap_slot.2", '0', av_new)
+    mft_tar_append(mut tar_buf, "accounts/${snap_slot - 5}.3", '0', av_mid)
+
+    // PAX extended header overriding path!
+    let pax_path_val = "accounts/$snap_slot.77"
+    let pax_line_body = " path=$pax_path_val\n"
+    let pax_len = pax_line_body.len() + 2
+    let pax_rec = "$pax_len$pax_line_body"
+    // Fix exact length if 2 digits vs 3 digits.
+    let pax_len_actual = "${pax_len}".len() + pax_line_body.len()
+    let pax_rec_exact = "$pax_len_actual$pax_line_body"
+    mft_tar_append(mut tar_buf, "PaxHeader/av", 'x', std.bytes.of_str(pax_rec_exact))
+    mft_tar_append(mut tar_buf, "ignored_name", '0', av_pax)
+    mft_tar_finish(mut tar_buf)
+
+    // 1. Test uncompressed tar reader directly.
+    let .Ok(arc1) = read_snapshot_tar_bytes(tar_buf) else { assert false; return }
+    assert arc1.manifest.manifest_slot == snap_slot
+    assert arc1.accounts.len() == 4
+
+    // 2. Compress with pure-Blood `std.compress.zstd.compress` and stream back via `read_snapshot_tar_zst_bytes`!
+    let zst_buf = std.compress.zstd.compress(tar_buf)
+    let .Ok(arc2) = read_snapshot_tar_zst_bytes(zst_buf) else { assert false; return }
+    assert arc2.manifest.manifest_slot == snap_slot
+    assert arc2.manifest.accounts_lthash == .Some(lt)
+    assert arc2.accounts.len() == 4
+
+    let found_shared = false
+    let found_old = false
+    let found_new = false
+    let found_pax = false
+    for pair in arc2.accounts {
+        if pair.0 == shared_pk {
+            assert pair.1.lamports == 9_999
+            assert std.bytes.eq(pair.1.data, b"newest")
+            found_shared = true
+        } else if pair.0 == only_old_pk {
+            assert pair.1.lamports == 2_222
+            found_old = true
+        } else if pair.0 == only_new_pk {
+            assert pair.1.lamports == 3_333
+            assert pair.1.owner == TOKEN
+            found_new = true
+        } else if pair.0 == pax_pk {
+            assert pair.1.lamports == 7_777
+            assert std.bytes.eq(pair.1.data, b"from-pax")
+            found_pax = true
+        }
+    }
+    assert found_shared && found_old && found_new && found_pax
+}
+
+priv fn mft_build_legacy_header(slot: u64, parent_slot: u64, epoch: u64, spy: f64, cap: u64, corrupt_rc_es: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // BlockhashQueue
+    out.push_u64_le(10u64)
+    out.push(0u8)
+    out.push_u64_le(0u64)
+    out.push_u64_le(300u64)
+    // Ancestors
+    out.push_u64_le(0u64)
+    // hash, parent_hash, parent_slot
+    out.push_bytes([0x22u8; 32])
+    out.push_bytes([0x33u8; 32])
+    out.push_u64_le(parent_slot)
+    // HardForks
+    out.push_u64_le(0u64)
+    // tx_count, tick_height, sig_count, capitalization, max_tick_height
+    out.push_u64_le(1_000u64)
+    out.push_u64_le(slot * 64)
+    out.push_u64_le(12u64)
+    out.push_u64_le(cap)
+    out.push_u64_le((slot + 1) * 64)
+    // hashes_per_tick, ticks_per_slot, ns_per_slot(u128), genesis_time, slots_per_year
+    out.push(1u8)
+    out.push_u64_le(12_500u64)
+    out.push_u64_le(64u64)
+    out.push_u64_le(400_000_000u64)
+    out.push_u64_le(0u64)
+    out.push_u64_le(1_584_368_940u64)
+    mft_push_f64_le(mut out, spy)
+    // accounts_data_len, slot, epoch, block_height, collector_id, collector_fees
+    out.push_u64_le(120_000_000_000u64)
+    out.push_u64_le(slot)
+    out.push_u64_le(epoch)
+    out.push_u64_le(445_000_000u64)
+    out.push_bytes(mft_pk(0x44, 1).bytes)
+    out.push_u64_le(150_000u64)
+    // Legacy FeeCalculator(8) + 5*u64+u8 FeeRateGovernor(41) + collected_rent(8)
+    out.push_u64_le(5_000u64) // fee_calculator
+    out.push_u64_le(5_000u64) // lamports_per_signature
+    out.push_u64_le(10_000u64) // target_lamports_per_signature
+    out.push_u64_le(20_000u64)
+    out.push_u64_le(5_000u64)
+    out.push_u64_le(100_000u64)
+    out.push(50u8) // burn_percent
+    out.push_u64_le(0u64) // collected_rent
+    // Populated RentCollector (66B)
+    out.push_u64_le(epoch)
+    let rc_es = EpochSchedule.without_warmup(if corrupt_rc_es { 999_999u64 } else { 432_000u64 })
+    out.push_bytes(encode_epoch_schedule(rc_es))
+    mft_push_f64_le(mut out, spy)
+    out.push_u64_le(3_480u64)
+    mft_push_f64_le(mut out, 2.0)
+    out.push(50u8)
+    // Bank.epoch_schedule (33B)
+    out.push_bytes(encode_epoch_schedule(EpochSchedule.without_warmup(432_000u64)))
+    // Inflation (6 * f64)
+    mft_push_f64_le(mut out, 0.08)
+    mft_push_f64_le(mut out, 0.015)
+    mft_push_f64_le(mut out, 0.15)
+    mft_push_f64_le(mut out, 0.0)
+    mft_push_f64_le(mut out, 0.0)
+    mft_push_f64_le(mut out, 0.0)
+    out
+}
+
+test "parse_manifest_header supports legacy Agave 1.x RentCollector layout and rejects corrupt headers" {
+    let slot: u64 = 467_000_000
+    let parent_slot: u64 = 466_999_999
+    let epoch: u64 = 1_081
+    let spy: f64 = 78_892_314.984
+
+    let ok_buf = mft_build_legacy_header(slot, parent_slot, epoch, spy, 640_100_000_000_000_000u64, false)
+    let .Ok(hdr) = parse_manifest_header(ok_buf, .Some(slot)) else { assert false; return }
+    assert hdr.slot == slot && hdr.epoch == epoch && hdr.target_lamports_per_signature == 10_000
+    assert hdr.fee_burn_percent == 50 && hdr.rent.lamports_per_byte_year == 3_480
+    assert hdr.hashes_per_tick == .Some(12_500u64)
+
+    // Mismatched RentCollector.epoch_schedule rejected!
+    assert parse_manifest_header(mft_build_legacy_header(slot, parent_slot, epoch, spy, 640_100_000_000_000_000u64, true), .Some(slot)) is .Err(_)
+    // Zero capitalization rejected!
+    assert parse_manifest_header(mft_build_legacy_header(slot, parent_slot, epoch, spy, 0u64, false), .Some(slot)) is .Err(_)
+}
+
+test "read_snapshot_tar_zst streams multi-chunk archives exceeding 350 KiB across bounded decoder steps" {
+    let es = EpochSchedule.mainnet()
+    let snap_slot = es.get_first_slot_in_epoch(1130) + 99
+    let votes: Vec<MftVoteSpec> = [
+        MftVoteSpec {
+            vote_pubkey: mft_pk(0xa6, 1),
+            node_pubkey: mft_pk(0x26, 1),
+            stake: 10_000_000_000,
+            data: mft_make_vote_v3(mft_pk(0x26, 1), 1u8, 256),
+        },
+    ]
+    let mf_bytes = mft_encode_agave452_manifest(
+        snap_slot,
+        snap_slot - 1,
+        1130,
+        [0x88u8; 32],
+        [0x77u8; 32],
+        mft_pk(0x12, 1),
+        [],
+        move votes,
+        .Some(LtHash.identity()),
+    )
+
+    // Build a 384 KiB AppendVec with 40 accounts (each ~9.5 KiB pseudo-random data so compressed > 64 KiB too!).
+    let av_big: Vec<u8> = []
+    let rng: u64 = 0x1234_5678_9abc_def0
+    let i: u64 = 0
+    while i < 40 {
+        let payload = Vec.with_capacity<u8>(9_500)
+        let j: u64 = 0
+        while j < 9_500 {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+            payload.push(((rng >> 56) & 0xff).to_u8())
+            j += 1
+        }
+        av_big.push_bytes(mft_encode_appendvec_record(i + 1, mft_pk(0xd0, i.to_u8()), 50_000 + i, 0, TOKEN, false, payload))
+        i += 1
+    }
+
+    let tar_buf: Vec<u8> = []
+    mft_tar_append(mut tar_buf, "version", '0', b"1.2.0")
+    mft_tar_append(mut tar_buf, "snapshots/$snap_slot/$snap_slot", '0', mf_bytes)
+    mft_tar_append(mut tar_buf, "accounts/$snap_slot.1", '0', av_big)
+    mft_tar_finish(mut tar_buf)
+    assert tar_buf.len() > 350_000
+
+    let zst_buf = std.compress.zstd.compress(tar_buf)
+    assert zst_buf.len() > 65_536 // Exercises multi-chunk 64 KiB file read loop!
+
+    provide { std.sys.Host } {
+        let path = "/tmp/blood-manifest-stream-${std.perf.now_ns()}.tar.zst"
+        std.sys.Fs.write(path, zst_buf.clone())?
+        defer { let _ = try std.sys.Fs.remove(path) }
+
+        let .Ok(arc) = read_snapshot_tar_zst(path) else { assert false; return }
+        assert arc.manifest.manifest_slot == snap_slot
+        assert arc.accounts.len() == 40
+        assert arc.accounts[0].1.data.len() == 9_500
+        assert arc.accounts[39].1.lamports == 50_039
+    }
+}

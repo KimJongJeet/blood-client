@@ -22,7 +22,7 @@ BATCHES="${1:-25}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SVM="$(dirname "$HERE")"
 WORK="${SBPF_SUITE_WORK:-$HOME/.cache/blood-sbpf-suite}/loader"
-export PATH="$HOME/.blood/bin:$HOME/.cargo/bin:$PATH" CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$WORK/target"
+export PATH="${BLOOD_BIN:-$HOME/.blood/bin}:$HOME/.cargo/bin:$PATH" CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$WORK/target"
 
 rm -rf "$WORK"
 mkdir -p "$WORK"

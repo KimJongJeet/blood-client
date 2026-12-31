@@ -762,3 +762,1548 @@ pub fn execute_sealevel_parallel_threaded(
         elapsed_us,
     }
 }
+
+// ============================================================================
+// Fast Parallel Strict-Execution Sealevel Planner & Zero-Copy Wave Executor
+// ============================================================================
+
+/// Compact per-transaction lock set and `.Unread` executable program list extracted in parallel.
+pub struct StrictTxLocks {
+    tx_index: u64
+    writes: Vec<Key>
+    reads: Vec<Key>
+    alt_tables: Vec<Key>
+    alt_writes: Vec<Key> = []
+    unread_programs: Vec<Key>
+    unresolved_alt: bool
+    needs_barrier: bool = false
+}
+
+/// Conflict-free wave schedule and extracted lock metadata for strict full-replay execution.
+pub struct StrictSealevelPlan {
+    waves: Vec<SealevelWave>
+    locks: Vec<StrictTxLocks>
+    conflict_edges: u64
+    max_wave_width: u64
+}
+
+/// Aggregated execution summary and deduplicated final account writes of one wave-free DAG segment.
+pub struct StrictDagSegmentResult {
+    executed_txs: u64
+    failed_txs: u64
+    sig_count: u64
+    base_fees: u64
+    priority_fees: u64
+    incinerator_modified: bool
+    final_writes: Vec<(Key, Account)>
+    bres_entries: Vec<Vec<u8>> = []
+}
+
+/// Fast lock extractor for strict Agave v4.5.2 execution (supports Legacy, V0 + ALTs, and SIMD-0385 V1).
+/// Safe to execute concurrently across worker threads against an immutable `store`.
+pub fn extract_strict_tx_locks(store: Store, tx_index: u64, raw: [u8]) -> StrictTxLocks {
+    let .Some(t) = read_transaction(raw) else {
+        return StrictTxLocks {
+            tx_index,
+            writes: [],
+            reads: [],
+            alt_tables: [],
+            unread_programs: [],
+            unresolved_alt: false,
+            needs_barrier: true,
+        }
+    }
+
+    let alt_tables: Vec<Key> = []
+    let alt_writable: Vec<Key> = []
+    let alt_readable: Vec<Key> = []
+    let unresolved_alt = false
+
+    for one in t.lendings {
+        sl_push_unique(mut alt_tables, one.table)
+        let stands = store.place(one.table)
+        if stands == NO_PLACE || store.kept[stands].account.lamports == 0 {
+            unresolved_alt = true
+            continue
+        }
+        let table: view Account = store.kept[stands].account
+        if table.owner != LOOKUP_TABLE || table.data.len() < 56 || (table.data.len() - 56) % 32 != 0 {
+            continue
+        }
+        let total_len = (table.data.len() - 56) / 32
+        for i in 0..one.writables + one.readables {
+            let place = if i < one.writables { one.writable + i } else { one.readable + i - one.writables }
+            if place >= raw.len() {
+                unresolved_alt = true
+                break
+            }
+            let idx = raw[place].to_u64()
+            if idx >= total_len {
+                unresolved_alt = true
+                break
+            }
+            let k = key_at(table.data, 56 + idx * 32)
+            if i < one.writables { alt_writable.push(k) } else { alt_readable.push(k) }
+        }
+    }
+
+    t.lend(alt_writable, alt_readable)
+    t.demote()
+
+    let klen = t.keys.len()
+    let writes: Vec<Key> = Vec.with_capacity(klen)
+    let reads: Vec<Key> = Vec.with_capacity(klen + alt_tables.len() + 4)
+    let alt_writes: Vec<Key> = []
+    let extras: Vec<Key> = []
+    let unread_programs: Vec<Key> = []
+    let needs_barrier = unresolved_alt
+    let invokes_alt = false
+
+    // Any instruction invoking a BPF loader may mutate code and acts as an exact segment boundary.
+    // `LOOKUP_TABLE` writes only trigger a barrier if a later tx in the same block references that table.
+    for order in t.orders {
+        if order.program < klen {
+            let pk = t.keys[order.program]
+            if pk == FIRST_LOADER || pk == SECOND_LOADER || pk == THIRD_LOADER || pk == FOURTH_LOADER {
+                needs_barrier = true
+            } else if pk == LOOKUP_TABLE {
+                invokes_alt = true
+            }
+        }
+    }
+
+    for i in 0..klen {
+        let k = t.keys[i]
+        if k == INSTRUCTIONS { continue }
+        let is_w = t.writable[i] || (i == 0 && !k.reserved())
+        if is_w {
+            writes.push(k)
+            if invokes_alt { alt_writes.push(k) }
+        } else {
+            reads.push(k)
+        }
+        let place = store.place(k)
+        if place != NO_PLACE {
+            let acc: view Account = store.kept[place].account
+            if acc.lamports > 0 {
+                if is_w {
+                    if acc.owner.loads() {
+                        needs_barrier = true
+                    } else if acc.owner == LOOKUP_TABLE && !invokes_alt {
+                        alt_writes.push(k)
+                    }
+                }
+                if acc.owner.loads() {
+                    if store.kept[place].code == .Unread {
+                        unread_programs.push(k)
+                    }
+                    if acc.owner == THIRD_LOADER && acc.data.len() >= 36 && std.bytes.load_u32_le(acc.data, 0) == 2u32 {
+                        extras.push(key_at(acc.data, 4))
+                    }
+                }
+            }
+        }
+    }
+
+    for k in alt_tables {
+        if !sl_holds(writes, k) && !sl_holds(reads, k) {
+            reads.push(k)
+        }
+    }
+    for k in extras {
+        if k != INSTRUCTIONS && !sl_holds(writes, k) && !sl_holds(reads, k) {
+            reads.push(k)
+        }
+    }
+
+    StrictTxLocks {
+        tx_index,
+        writes: move writes,
+        reads: move reads,
+        alt_tables: move alt_tables,
+        alt_writes: move alt_writes,
+        unread_programs: move unread_programs,
+        unresolved_alt,
+        needs_barrier,
+    }
+}
+
+/// Immutable per-block transaction payload and execution config shared across persistent pool workers.
+pub struct SlBlockShared {
+    raws: Vec<Vec<u8>>
+    cfg: TxExecConfig
+}
+
+priv struct SlWaveIndices {
+    tx_indices: Vec<u64>
+}
+
+@derive(Copy)
+priv struct SlHashTask {
+    /// 0 = small account (check + pre + post), 1 = large account pre-only (`mix_out`), 2 = large account post-only (`mix_in`).
+    kind: u8
+    idx: u64
+}
+
+priv struct SlDirtyList {
+    items: Vec<(Key, Account)>
+    large_tasks: Vec<SlHashTask>
+    small_indices: Vec<u64>
+}
+
+priv enum SlDagTask {
+    RunTx { seg_idx: u64, tx_idx: u64, overrides: Vec<(Key, Account)> }
+    Stop
+}
+
+priv linear enum SlPoolJob {
+    ExtractLocks {
+        store: std.sync.Shared<Store>
+        block: std.sync.Shared<SlBlockShared>
+        cursor: std.sync.Shared<std.sync.Atomic<u64>>
+        total: u64
+    }
+    ExecWave {
+        store: std.sync.Shared<Store>
+        block: std.sync.Shared<SlBlockShared>
+        wave: std.sync.Shared<SlWaveIndices>
+        cursor: std.sync.Shared<std.sync.Atomic<u64>>
+        total: u64
+    }
+    EnterDag {
+        worker_id: u64
+        store: std.sync.Shared<Store>
+        block: std.sync.Shared<SlBlockShared>
+    }
+    HashDirty {
+        store: std.sync.Shared<Store>
+        dirty: std.sync.Shared<SlDirtyList>
+        large_cursor: std.sync.Shared<std.sync.Atomic<u64>>
+        small_cursor: std.sync.Shared<std.sync.Atomic<u64>>
+    }
+    EpochPieces {
+        store: std.sync.Shared<Store>
+        work: std.sync.Shared<EpochWork>
+        cursor: std.sync.Shared<std.sync.Atomic<u64>>
+    }
+}
+
+priv enum SlPoolReply {
+    Locks { items: Vec<(u64, StrictTxLocks)> }
+    Deltas { items: Vec<(u64, StrictTxDelta)> }
+    DagDone { worker_id: u64, seg_idx: u64, tx_idx: u64, delta: StrictTxDelta }
+    DagExited { worker_id: u64 }
+    HashChunk { delta: LtHash, changed: u64 }
+    EpochParts { items: Vec<(u64, EpochPart)> }
+}
+
+priv linear struct SlWorkerSlot {
+    job_tx: std.sync.Sink<SlPoolJob>
+    dag_tx: std.sync.Sink<SlDagTask>
+    thread: std.sys.Thread<()>
+}
+
+priv linear struct SlWorkerEnv {
+    job_rx: std.sync.Channel<SlPoolJob>
+    dag_rx: std.sync.Channel<SlDagTask>
+    reply_tx: std.sync.Sink<SlPoolReply>
+}
+
+/// Persistent pool of up to 15 OS worker threads (+ coordinator thread = 16 threads total)
+/// using zero-copy `Shared<Store>`, wave-free Conflict-DAG execution, and LPT parallel `LtHash` finalization.
+pub linear struct StrictWorkerPool {
+    workers: Vec<SlWorkerSlot>
+    reply_rx: std.sync.Channel<SlPoolReply>
+    dummy_store: Option<Store>
+}
+
+priv fn sl_drop_pool_job(move job: SlPoolJob) {
+    match move job {
+        .ExtractLocks { store, block, cursor, total: _ } => {
+            std.sync.Shared.release(move store)
+            std.sync.Shared.release(move block)
+            std.sync.Shared.release_atomic(move cursor)
+        },
+        .ExecWave { store, block, wave, cursor, total: _ } => {
+            std.sync.Shared.release(move store)
+            std.sync.Shared.release(move block)
+            std.sync.Shared.release(move wave)
+            std.sync.Shared.release_atomic(move cursor)
+        },
+        .EnterDag { worker_id: _, store, block } => {
+            std.sync.Shared.release(move store)
+            std.sync.Shared.release(move block)
+        },
+        .HashDirty { store, dirty, large_cursor, small_cursor } => {
+            std.sync.Shared.release(move store)
+            std.sync.Shared.release(move dirty)
+            std.sync.Shared.release_atomic(move large_cursor)
+            std.sync.Shared.release_atomic(move small_cursor)
+        },
+        .EpochPieces { store, work, cursor } => {
+            std.sync.Shared.release(move store)
+            std.sync.Shared.release(move work)
+            std.sync.Shared.release_atomic(move cursor)
+        },
+    }
+}
+
+priv fn sl_hash_one_small(store: Store, dirty: [(Key, Account)], idx: u64, mut delta: LtHash) -> u64 {
+    let key = dirty[idx].0
+    let pre: view Account = dirty[idx].1
+    let pre_live = pre.lamports > 0
+    let place = store.place(key)
+    let post_live = place != NO_PLACE && store.kept[place].account.lamports > 0
+
+    if !pre_live && !post_live { return 0u64 }
+    if pre_live && post_live {
+        let post: view Account = store.kept[place].account
+        if pre.lamports == post.lamports
+            && pre.owner == post.owner
+            && pre.executable == post.executable
+            && pre.data.len() == post.data.len()
+            && std.bytes.eq(pre.data, post.data)
+        {
+            return 0u64
+        }
+        delta.mix_out(account_lthash(key, pre))
+        delta.mix_in(account_lthash(key, post))
+        return 1u64
+    }
+    if pre_live {
+        delta.mix_out(account_lthash(key, pre))
+        return 1u64
+    }
+    let post: view Account = store.kept[place].account
+    delta.mix_in(account_lthash(key, post))
+    1u64
+}
+
+priv fn sl_hash_dirty_slice(store: Store, dirty: [(Key, Account)], start: u64, end: u64) -> (LtHash, u64) {
+    let delta = LtHash.identity()
+    let changed: u64 = 0
+    let i = start
+    while i < end {
+        changed += sl_hash_one_small(store, dirty, i, mut delta)
+        i += 1
+    }
+    (delta, changed)
+}
+
+priv fn sl_steal_locks(
+    store: std.sync.Shared<Store>,
+    block: std.sync.Shared<SlBlockShared>,
+    cursor: std.sync.Shared<std.sync.Atomic<u64>>,
+    total: u64,
+) -> Vec<(u64, StrictTxLocks)> {
+    let out: Vec<(u64, StrictTxLocks)> = []
+    std.sync.Shared.with(store, { s =>
+        std.sync.Shared.with(block, { b =>
+            while true {
+                let start = std.sync.Shared.with(cursor, { a => a.fetch_add(8u64, std.sync.Ordering.Relaxed) })
+                if start >= total { break }
+                let end = std.num.min(start + 8u64, total)
+                let i = start
+                while i < end {
+                    out.push((i, extract_strict_tx_locks(s, i, b.raws[i])))
+                    i += 1
+                }
+            }
+        })
+    })
+    out
+}
+
+priv fn sl_steal_epoch_pieces(
+    store: std.sync.Shared<Store>,
+    work: std.sync.Shared<EpochWork>,
+    cursor: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Vec<(u64, EpochPart)> {
+    let out: Vec<(u64, EpochPart)> = []
+    std.sync.Shared.with(store, { s =>
+        std.sync.Shared.with(work, { w =>
+            while true {
+                let at = std.sync.Shared.with(cursor, { a => a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
+                if at >= w.pieces { break }
+                out.push((at, w.piece(s, at)))
+            }
+        })
+    })
+    out
+}
+
+priv fn sl_steal_wave(
+    store: std.sync.Shared<Store>,
+    block: std.sync.Shared<SlBlockShared>,
+    wave: std.sync.Shared<SlWaveIndices>,
+    cursor: std.sync.Shared<std.sync.Atomic<u64>>,
+    total: u64,
+) -> Vec<(u64, StrictTxDelta)> {
+    let out: Vec<(u64, StrictTxDelta)> = []
+    std.sync.Shared.with(store, { s =>
+        std.sync.Shared.with(block, { b =>
+            std.sync.Shared.with(wave, { w =>
+                while true {
+                    let wi = std.sync.Shared.with(cursor, { a => a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
+                    if wi >= total { break }
+                    let tx_idx = w.tx_indices[wi]
+                    out.push((wi, execute_tx_strict_readonly(s, b.raws[tx_idx], b.cfg)))
+                }
+            })
+        })
+    })
+    out
+}
+
+priv fn sl_steal_hash_dirty(
+    store: std.sync.Shared<Store>,
+    dirty: std.sync.Shared<SlDirtyList>,
+    large_cursor: std.sync.Shared<std.sync.Atomic<u64>>,
+    small_cursor: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> (LtHash, u64) {
+    let acc = LtHash.identity()
+    let chg: u64 = 0
+    std.sync.Shared.with(store, { s =>
+        std.sync.Shared.with(dirty, { d =>
+            let l_total = d.large_tasks.len()
+            while true {
+                let li = std.sync.Shared.with(large_cursor, { a => a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
+                if li >= l_total { break }
+                let task = d.large_tasks[li]
+                let key = d.items[task.idx].0
+                if task.kind == 1u8 {
+                    acc.mix_out(account_lthash(key, d.items[task.idx].1))
+                } else {
+                    let pl = s.place(key)
+                    if pl != NO_PLACE && s.kept[pl].account.lamports > 0 {
+                        acc.mix_in(account_lthash(key, s.kept[pl].account))
+                    }
+                }
+            }
+            let s_total = d.small_indices.len()
+            while true {
+                let start = std.sync.Shared.with(small_cursor, { a => a.fetch_add(8u64, std.sync.Ordering.Relaxed) })
+                if start >= s_total { break }
+                let end = std.num.min(start + 8u64, s_total)
+                let i = start
+                while i < end {
+                    chg += sl_hash_one_small(s, d.items, d.small_indices[i], mut acc)
+                    i += 1
+                }
+            }
+        })
+    })
+    (acc, chg)
+}
+
+priv fn sl_pool_worker_loop(move env: SlWorkerEnv) {
+    let SlWorkerEnv { job_rx, dag_rx, reply_tx } = move env
+    while true {
+        let .Ok(job) = (try job_rx.recv()) else { break }
+        match move job {
+            .ExtractLocks { store, block, cursor, total } => {
+                let items = sl_steal_locks(store, block, cursor, total)
+                std.sync.Shared.release(move store)
+                std.sync.Shared.release(move block)
+                std.sync.Shared.release_atomic(move cursor)
+                if reply_tx.send(.Locks { items: move items }) is .Err(_) { break }
+            },
+            .ExecWave { store, block, wave, cursor, total } => {
+                let items = sl_steal_wave(store, block, wave, cursor, total)
+                std.sync.Shared.release(move store)
+                std.sync.Shared.release(move block)
+                std.sync.Shared.release(move wave)
+                std.sync.Shared.release_atomic(move cursor)
+                if reply_tx.send(.Deltas { items: move items }) is .Err(_) { break }
+            },
+            .EnterDag { worker_id, store, block } => {
+                let dead = false
+                std.sync.Shared.with(store, { s =>
+                    std.sync.Shared.with(block, { b =>
+                        while true {
+                            let .Ok(task) = (try dag_rx.recv()) else { dead = true; break }
+                            match move task {
+                                .RunTx { seg_idx, tx_idx, overrides } => {
+                                    let d = execute_tx_strict_with_overrides(s, b.raws[tx_idx], b.cfg, move overrides)
+                                    if reply_tx.send(.DagDone { worker_id, seg_idx, tx_idx, delta: move d }) is .Err(_) {
+                                        dead = true
+                                        break
+                                    }
+                                },
+                                .Stop => { break },
+                            }
+                        }
+                    })
+                })
+                std.sync.Shared.release(move store)
+                std.sync.Shared.release(move block)
+                if dead { break }
+                if reply_tx.send(.DagExited { worker_id }) is .Err(_) { break }
+            },
+            .HashDirty { store, dirty, large_cursor, small_cursor } => {
+                let (delta, changed) = sl_steal_hash_dirty(store, dirty, large_cursor, small_cursor)
+                std.sync.Shared.release(move store)
+                std.sync.Shared.release(move dirty)
+                std.sync.Shared.release_atomic(move large_cursor)
+                std.sync.Shared.release_atomic(move small_cursor)
+                if reply_tx.send(.HashChunk { delta, changed }) is .Err(_) { break }
+            },
+            .EpochPieces { store, work, cursor } => {
+                let items = sl_steal_epoch_pieces(store, work, cursor)
+                std.sync.Shared.release(move store)
+                std.sync.Shared.release(move work)
+                std.sync.Shared.release_atomic(move cursor)
+                if reply_tx.send(.EpochParts { items: move items }) is .Err(_) { break }
+            },
+        }
+    }
+    std.sync.Channel.close_drain(move job_rx, { move j => sl_drop_pool_job(move j) })
+    std.sync.Channel.close_drain(move dag_rx, { move _ => {} })
+    std.sync.Sink.release(move reply_tx)
+}
+
+/// Creates a zero-thread inline pool (requires no `std.sys.Threads` capability).
+pub fn StrictWorkerPool.start_inline() -> StrictWorkerPool {
+    let reply_rx = std.sync.Channel.new<SlPoolReply>(1)
+    let workers = std.Vec.new_linear<SlWorkerSlot>()
+    let dummy = Store.new(sl_sip_key(0, 777))
+    dummy.track_lthash = false
+    StrictWorkerPool {
+        workers: move workers,
+        reply_rx: move reply_rx,
+        dummy_store: .Some(move dummy),
+    }
+}
+
+/// Spawns a persistent pool of `max_workers - 1` background OS worker threads (capped at 16 total threads).
+pub fn StrictWorkerPool.start(max_workers: u64) -> StrictWorkerPool needs { std.sys.Threads } {
+    let total_workers = if max_workers <= 1 { 1u64 } else if max_workers > 16 { 16u64 } else { max_workers }
+    let bg_count = total_workers - 1
+    let reply_rx = std.sync.Channel.new<SlPoolReply>(64)
+    let workers = std.Vec.new_linear<SlWorkerSlot>()
+
+    let i: u64 = 0
+    while i < bg_count {
+        let job_ch = std.sync.Channel.new<SlPoolJob>(2)
+        let job_tx = job_ch.sink()
+        let dag_ch = std.sync.Channel.new<SlDagTask>(4)
+        let dag_tx = dag_ch.sink()
+        let reply_tx = reply_rx.sink()
+        match std.sys.Thread.spawn(
+            SlWorkerEnv { job_rx: move job_ch, dag_rx: move dag_ch, reply_tx: move reply_tx },
+            std.sys.Thread.Options {},
+            { move env => sl_pool_worker_loop(move env) },
+        ) {
+            .Ok(thread) => {
+                std.Vec.push_linear(mut workers, SlWorkerSlot { job_tx: move job_tx, dag_tx: move dag_tx, thread: move thread })
+            },
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move refused
+                let SlWorkerEnv { job_rx, dag_rx, reply_tx: bad_reply } = move arg
+                std.sync.Sink.release(move job_tx)
+                std.sync.Sink.release(move dag_tx)
+                std.sync.Sink.release(move bad_reply)
+                std.sync.Channel.close_drain(move job_rx, { move j => sl_drop_pool_job(move j) })
+                std.sync.Channel.close_drain(move dag_rx, { move _ => {} })
+            },
+        }
+        i += 1
+    }
+
+    let dummy = Store.new(sl_sip_key(0, 777))
+    dummy.track_lthash = false
+    StrictWorkerPool {
+        workers: move workers,
+        reply_rx: move reply_rx,
+        dummy_store: .Some(move dummy),
+    }
+}
+
+/// Cleanly stops and joins every persistent worker thread and releases all channels.
+pub fn StrictWorkerPool.shutdown(move pool: StrictWorkerPool) {
+    let StrictWorkerPool { workers, reply_rx, dummy_store: _ } = move pool
+    std.Vec.drain_with(move workers, { move slot =>
+        let SlWorkerSlot { job_tx, dag_tx, thread } = move slot
+        std.sync.Sink.release(move job_tx)
+        std.sync.Sink.release(move dag_tx)
+        std.sys.Thread.join(move thread)
+    })
+    std.sync.Channel.release(move reply_rx)
+}
+
+/// Number of background OS worker threads currently active in `pool` (+1 for the coordinator thread).
+pub fn StrictWorkerPool.worker_count(pool: StrictWorkerPool) -> u64 {
+    pool.workers.len() + 1
+}
+
+/// Builds conflict-free Sealevel waves from an already-extracted list of `StrictTxLocks`.
+priv fn sl_assemble_strict_plan(slot: u64, move all_locks: Vec<StrictTxLocks>) -> StrictSealevelPlan {
+    let n = all_locks.len()
+    if n == 0 {
+        return StrictSealevelPlan { waves: [], locks: [], conflict_edges: 0, max_wave_width: 0 }
+    }
+    let cap = std.num.max(256u64, n * 4)
+    let write_wave: std.SecureMap<Key, u64> = std.SecureMap.with_key_and_capacity(sl_sip_key(slot, 11), cap)
+    let read_wave: std.SecureMap<Key, u64> = std.SecureMap.with_key_and_capacity(sl_sip_key(slot, 12), cap)
+    let waves: Vec<SealevelWave> = []
+    let conflict_edges: u64 = 0
+    let max_wave_width: u64 = 0
+    let max_wave_seen: u64 = 0
+    let barrier_wave: Option<u64> = .None
+
+    for i in 0..n {
+        let locks: view StrictTxLocks = all_locks[i]
+        let min_wave: u64 = 0
+
+        if barrier_wave is .Some(bw) {
+            if bw + 1 > min_wave { min_wave = bw + 1 }
+            conflict_edges += 1
+        }
+        // Only serialize on an unresolved ALT if an earlier tx in this block actually wrote to that ALT table.
+        let need_alt_barrier = false
+        if locks.unresolved_alt {
+            for at in locks.alt_tables {
+                if write_wave.contains(at) {
+                    need_alt_barrier = true
+                    break
+                }
+            }
+        }
+        if need_alt_barrier && i > 0 {
+            if max_wave_seen + 1 > min_wave { min_wave = max_wave_seen + 1 }
+            conflict_edges += 1
+        }
+
+        for wk in locks.writes {
+            if write_wave.get_cloned(wk) is .Some(w) {
+                if w + 1 > min_wave { min_wave = w + 1 }
+                conflict_edges += 1
+            }
+            if read_wave.get_cloned(wk) is .Some(r) {
+                if r + 1 > min_wave { min_wave = r + 1 }
+                conflict_edges += 1
+            }
+        }
+        for rk in locks.reads {
+            if write_wave.get_cloned(rk) is .Some(w) {
+                if w + 1 > min_wave { min_wave = w + 1 }
+                conflict_edges += 1
+            }
+        }
+
+        while waves.len() <= min_wave {
+            waves.push(SealevelWave { wave_index: waves.len(), tx_indices: [] })
+        }
+        waves[min_wave].tx_indices.push(i)
+
+        if waves[min_wave].tx_indices.len() > max_wave_width {
+            max_wave_width = waves[min_wave].tx_indices.len()
+        }
+        if min_wave > max_wave_seen { max_wave_seen = min_wave }
+
+        for wk in locks.writes {
+            write_wave.insert(wk, min_wave)
+        }
+        for rk in locks.reads {
+            match read_wave.get_cloned(rk) {
+                .Some(prev_r) => if min_wave > prev_r { read_wave.insert(rk, min_wave) },
+                .None => { read_wave.insert(rk, min_wave) },
+            }
+        }
+        if need_alt_barrier {
+            barrier_wave = .Some(min_wave)
+        }
+    }
+
+    StrictSealevelPlan {
+        waves: move waves,
+        locks: move all_locks,
+        conflict_edges,
+        max_wave_width,
+    }
+}
+
+/// Pure single-threaded strict Sealevel plan builder (no `Threads` capability needed).
+pub fn build_strict_sealevel_plan_inline(store: Store, raws: [Vec<u8>]) -> StrictSealevelPlan {
+    let n = raws.len()
+    let all_locks: Vec<StrictTxLocks> = Vec.with_capacity(n)
+    for i in 0..n {
+        all_locks.push(extract_strict_tx_locks(store, i, raws[i]))
+    }
+    sl_assemble_strict_plan(store.slot, move all_locks)
+}
+
+/// Marks a transaction writing a `LOOKUP_TABLE` account as a segment barrier ONLY if some later
+/// transaction in the same block actually uses that table as a V0 address lookup table.
+pub fn mark_strict_alt_write_barriers(slot: u64, mut all_locks: Vec<StrictTxLocks>) {
+    let n = all_locks.len()
+    let has_any_alt_write = false
+    for i in 0..n {
+        if !all_locks[i].alt_writes.is_empty() {
+            has_any_alt_write = true
+            break
+        }
+    }
+    if !has_any_alt_write { return }
+    let last_reader: std.SecureMap<Key, u64> = std.SecureMap.with_key_and_capacity(sl_sip_key(slot, 41), 128)
+    for i in 0..n {
+        for at in all_locks[i].alt_tables {
+            last_reader.insert(at, i)
+        }
+    }
+    for i in 0..n {
+        if all_locks[i].needs_barrier || all_locks[i].alt_writes.is_empty() { continue }
+        for aw in all_locks[i].alt_writes {
+            if last_reader.get_cloned(aw) is .Some(j) {
+                if j > i {
+                    all_locks[i].needs_barrier = true
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Extracts per-transaction lock sets and `.Unread` program lists in parallel across up to 16 threads
+/// using zero-copy `Shared<Store>` and atomic work-stealing.
+pub fn StrictWorkerPool.extract_locks(
+    mut pool: StrictWorkerPool,
+    mut store: Store,
+    block: std.sync.Shared<SlBlockShared>,
+    tx_count: u64,
+) -> Vec<StrictTxLocks> {
+    if tx_count == 0 { return [] }
+    let slot = store.slot
+    let bg_avail = pool.workers.len()
+    if bg_avail == 0 || tx_count < 32 {
+        let all_locks: Vec<StrictTxLocks> = Vec.with_capacity(tx_count)
+        std.sync.Shared.with(block, { b =>
+            for i in 0..tx_count {
+                all_locks.push(extract_strict_tx_locks(store, i, b.raws[i]))
+            }
+        })
+        mark_strict_alt_write_barriers(slot, mut all_locks)
+        return all_locks
+    }
+
+    let dummy = std.mem.take(mut pool.dummy_store) ?? Store.new(sl_sip_key(slot, 778))
+    let owned_store = std.mem.replace(mut store, move dummy)
+    let sh_store = std.sync.Shared.new(move owned_store)
+    let cursor = std.sync.Shared.new_atomic<u64>(0u64)
+
+    let active_bg = std.num.min(bg_avail, (tx_count + 7) / 8 - 1)
+    let sent: u64 = 0
+    let wi: u64 = 0
+    while wi < active_bg {
+        let job = SlPoolJob.ExtractLocks {
+            store: std.sync.Shared.share(sh_store),
+            block: std.sync.Shared.share(block),
+            cursor: std.sync.Shared.share(cursor),
+            total: tx_count,
+        }
+        match pool.workers[wi].job_tx.send(move job) {
+            .Ok(()) => { sent += 1 },
+            .Err(.Full { item }) => { sl_drop_pool_job(move item) },
+            .Err(.Closed { item }) => { sl_drop_pool_job(move item) },
+        }
+        wi += 1
+    }
+
+    let local_items = sl_steal_locks(sh_store, block, cursor, tx_count)
+
+    let slots: Vec<Option<StrictTxLocks>> = Vec.with_capacity(tx_count)
+    for _ in 0..tx_count { slots.push(.None) }
+    for pair in move local_items {
+        let (idx, lk) = move pair
+        slots[idx] = .Some(move lk)
+    }
+
+    let rcv: u64 = 0
+    while rcv < sent {
+        if (try pool.reply_rx.recv()) is .Ok(.Locks { items }) {
+            for pair in move items {
+                let (idx, lk) = move pair
+                slots[idx] = .Some(move lk)
+            }
+        }
+        rcv += 1
+    }
+
+    std.sync.Shared.release_atomic(move cursor)
+    match std.sync.Shared.try_unwrap(move sh_store) {
+        .Ok(real_store) => {
+            let back_dummy = std.mem.replace(mut store, move real_store)
+            pool.dummy_store = .Some(move back_dummy)
+        },
+        .Err(still_shared) => {
+            std.sync.Shared.release(move still_shared)
+        },
+    }
+
+    let all_locks: Vec<StrictTxLocks> = Vec.with_capacity(tx_count)
+    for s in move slots {
+        match move s {
+            .Some(lk) => all_locks.push(move lk),
+            .None => all_locks.push(StrictTxLocks {
+                tx_index: all_locks.len(),
+                writes: [],
+                reads: [],
+                alt_tables: [],
+                unread_programs: [],
+                unresolved_alt: false,
+                needs_barrier: true,
+            }),
+        }
+    }
+    mark_strict_alt_write_barriers(slot, mut all_locks)
+    all_locks
+}
+
+/// Extracts locks in parallel across the persistent worker pool using zero-copy `Shared<Store>`
+/// and builds the minimal-depth conflict-free Sealevel wave plan.
+pub fn StrictWorkerPool.build_plan(
+    mut pool: StrictWorkerPool,
+    mut store: Store,
+    block: std.sync.Shared<SlBlockShared>,
+    tx_count: u64,
+) -> StrictSealevelPlan {
+    if tx_count == 0 {
+        return StrictSealevelPlan { waves: [], locks: [], conflict_edges: 0, max_wave_width: 0 }
+    }
+    let slot = store.slot
+    let all_locks = pool.extract_locks(mut store, block, tx_count)
+    sl_assemble_strict_plan(slot, move all_locks)
+}
+
+priv fn sl_vec_contains_u64(v: [u64], x: u64) -> bool {
+    for item in v { if item == x { return true } }
+    false
+}
+
+priv fn sl_intern_key(
+    mut key_to_id: std.SecureMap<Key, u64>,
+    mut id_to_key: Vec<Key>,
+    mut last_writer: Vec<u64>,
+    mut readers: Vec<Vec<u64>>,
+    k: Key,
+) -> u64 {
+    if key_to_id.get_cloned(k) is .Some(id) { return id }
+    let id = id_to_key.len()
+    key_to_id.insert(k, id)
+    id_to_key.push(k)
+    last_writer.push(NO_PLACE)
+    readers.push([])
+    id
+}
+
+priv fn sl_pop_max_depth(mut ready: Vec<u64>, depth: [u64]) -> u64 {
+    let best_pos: u64 = 0
+    let best_d = depth[ready[0]]
+    let i: u64 = 1
+    while i < ready.len() {
+        let d = depth[ready[i]]
+        if d > best_d {
+            best_d = d
+            best_pos = i
+        }
+        i += 1
+    }
+    let chosen = ready[best_pos]
+    let last_idx = ready.len() - 1
+    if best_pos != last_idx {
+        ready[best_pos] = ready[last_idx]
+    }
+    let _ = ready.try_pop()
+    chosen
+}
+
+priv fn sl_collect_tx_overrides(
+    overlay_acc: [Option<Account>],
+    id_to_key: [Key],
+    tx_kids: [u64],
+) -> Vec<(Key, Account)> {
+    let ov: Vec<(Key, Account)> = []
+    for kid in tx_kids {
+        if overlay_acc[kid] is .Some(acc) {
+            ov.push((id_to_key[kid], acc.clone()))
+        }
+    }
+    ov
+}
+
+priv fn sl_apply_dag_delta(
+    mut key_to_id: std.SecureMap<Key, u64>,
+    mut id_to_key: Vec<Key>,
+    mut overlay_acc: Vec<Option<Account>>,
+    move delta: StrictTxDelta,
+    mut executed_txs: u64,
+    mut failed_txs: u64,
+    mut sig_count: u64,
+    mut base_fees: u64,
+    mut priority_fees: u64,
+    mut incinerator_modified: bool,
+) {
+    executed_txs += 1
+    if !delta.executed || delta.txn_error != 0u32 {
+        failed_txs += 1
+    }
+    if !delta.executed { return }
+    for pair in move delta.writes {
+        let (k, acc) = move pair
+        match key_to_id.get_cloned(k) {
+            .Some(kid) => {
+                overlay_acc[kid] = .Some(move acc)
+            },
+            .None => {
+                let kid = id_to_key.len()
+                key_to_id.insert(k, kid)
+                id_to_key.push(k)
+                overlay_acc.push(.Some(move acc))
+            },
+        }
+    }
+    if delta.incinerator_modified { incinerator_modified = true }
+    sig_count += delta.sig_count
+    base_fees = base_fees.saturating_add(delta.transaction_fee)
+    priority_fees = priority_fees.saturating_add(delta.prioritization_fee)
+}
+
+/// Executes a contiguous barrier-free transaction segment `[seg_start..seg_end)` using a wave-free
+/// Conflict-DAG scheduler with critical-path priority dispatch across up to 16 threads.
+/// Workers hold immutable `Shared<Store>` across the entire segment with zero wave barriers;
+/// predecessor writes are forwarded via O(1) dense-indexed overlays and returned deduplicated in `final_writes`.
+pub fn StrictWorkerPool.exec_dag_segment(
+    mut pool: StrictWorkerPool,
+    mut store: Store,
+    block: std.sync.Shared<SlBlockShared>,
+    locks: [StrictTxLocks],
+    seg_start: u64,
+    seg_end: u64,
+) -> StrictDagSegmentResult {
+    let m = seg_end.saturating_sub(seg_start)
+    if m == 0 {
+        return StrictDagSegmentResult {
+            executed_txs: 0,
+            failed_txs: 0,
+            sig_count: 0,
+            base_fees: 0,
+            priority_fees: 0,
+            incinerator_modified: false,
+            final_writes: [],
+            bres_entries: [],
+        }
+    }
+
+    let slot = store.slot
+
+    // 1. Build dense key table, exact RAW/WAW/WAR Conflict-DAG edges, and reverse critical-path depths.
+    let key_to_id: std.SecureMap<Key, u64> = std.SecureMap.with_key_and_capacity(sl_sip_key(slot, 31), std.num.max(256u64, m * 4))
+    let id_to_key: Vec<Key> = Vec.with_capacity(std.num.max(128u64, m * 3))
+    let last_writer: Vec<u64> = Vec.with_capacity(std.num.max(128u64, m * 3))
+    let readers: Vec<Vec<u64>> = Vec.with_capacity(std.num.max(128u64, m * 3))
+
+    let tx_all_kids: Vec<Vec<u64>> = Vec.with_capacity(m)
+    let dependents: Vec<Vec<u64>> = Vec.with_capacity(m)
+    let preds_remaining: Vec<u64> = Vec.with_capacity(m)
+    for _ in 0..m {
+        dependents.push([])
+        preds_remaining.push(0u64)
+    }
+
+    let u: u64 = 0
+    while u < m {
+        let lk: view StrictTxLocks = locks[seg_start + u]
+        let kids: Vec<u64> = Vec.with_capacity(lk.writes.len() + lk.reads.len())
+        let tx_preds: Vec<u64> = []
+
+        for wk in lk.writes {
+            let kid = sl_intern_key(mut key_to_id, mut id_to_key, mut last_writer, mut readers, wk)
+            if !sl_vec_contains_u64(kids, kid) { kids.push(kid) }
+            if !readers[kid].is_empty() {
+                for r_idx in readers[kid] {
+                    if r_idx != u && !sl_vec_contains_u64(tx_preds, r_idx) {
+                        tx_preds.push(r_idx)
+                    }
+                }
+                readers[kid].clear()
+            } else if last_writer[kid] != NO_PLACE {
+                let lw = last_writer[kid]
+                if lw != u && !sl_vec_contains_u64(tx_preds, lw) {
+                    tx_preds.push(lw)
+                }
+            }
+            last_writer[kid] = u
+        }
+
+        for rk in lk.reads {
+            let kid = sl_intern_key(mut key_to_id, mut id_to_key, mut last_writer, mut readers, rk)
+            if !sl_vec_contains_u64(kids, kid) { kids.push(kid) }
+            if last_writer[kid] != NO_PLACE {
+                let lw = last_writer[kid]
+                if lw != u && !sl_vec_contains_u64(tx_preds, lw) {
+                    tx_preds.push(lw)
+                }
+            }
+            readers[kid].push(u)
+        }
+
+        preds_remaining[u] = tx_preds.len()
+        for p in tx_preds {
+            dependents[p].push(u)
+        }
+        tx_all_kids.push(move kids)
+        u += 1
+    }
+
+    // Reverse pass: longest remaining chain length from each node (Graham's critical-path priority).
+    let depth: Vec<u64> = Vec.with_capacity(m)
+    for _ in 0..m { depth.push(1u64) }
+    let ri = m
+    while ri > 0 {
+        ri -= 1
+        let best: u64 = 0
+        for dep in dependents[ri] {
+            if depth[dep] > best { best = depth[dep] }
+        }
+        depth[ri] = best + 1
+    }
+
+    let ready: Vec<u64> = Vec.with_capacity(std.num.min(m, 128u64))
+    for idx in 0..m {
+        if preds_remaining[idx] == 0 {
+            ready.push(idx)
+        }
+    }
+
+    let key_count = id_to_key.len()
+    let overlay_acc: Vec<Option<Account>> = Vec.with_capacity(key_count)
+    for _ in 0..key_count { overlay_acc.push(.None) }
+
+    let executed_txs: u64 = 0
+    let failed_txs: u64 = 0
+    let sig_count: u64 = 0
+    let base_fees: u64 = 0
+    let priority_fees: u64 = 0
+    let incinerator_modified = false
+    let want_bres = std.sync.Shared.with(block, { b => b.cfg.record_results })
+    let bres_entries: Vec<Vec<u8>> = if want_bres {
+        let v = Vec.with_capacity<Vec<u8>>(m)
+        for _ in 0..m { v.push([]) }
+        move v
+    } else {
+        []
+    }
+
+    let bg_avail = pool.workers.len()
+    if bg_avail == 0 || m == 1 {
+        // Pure inline execution (zero thread dispatch overhead).
+        for si in 0..m {
+            let tx_idx = seg_start + si
+            let ov = sl_collect_tx_overrides(overlay_acc, id_to_key, tx_all_kids[si])
+            let d = std.sync.Shared.with(block, { b =>
+                execute_tx_strict_with_overrides(store, b.raws[tx_idx], b.cfg, std.mem.take(mut ov))
+            })
+            if want_bres {
+                bres_entries[si] = std.mem.take(mut d.bres_entry)
+            }
+            sl_apply_dag_delta(
+                mut key_to_id,
+                mut id_to_key,
+                mut overlay_acc,
+                move d,
+                mut executed_txs,
+                mut failed_txs,
+                mut sig_count,
+                mut base_fees,
+                mut priority_fees,
+                mut incinerator_modified,
+            )
+        }
+    } else {
+        // 2. Enter persistent DAG mode ONCE for the entire segment (zero wave barriers!).
+        let dummy = std.mem.take(mut pool.dummy_store) ?? Store.new(sl_sip_key(slot, 781))
+        let owned_store = std.mem.replace(mut store, move dummy)
+        let sh_store = std.sync.Shared.new(move owned_store)
+
+        let active_bg = std.num.min(bg_avail, m)
+        let idle_workers: Vec<u64> = Vec.with_capacity(active_bg)
+        let entered: u64 = 0
+        let wi: u64 = 0
+        while wi < active_bg {
+            let job = SlPoolJob.EnterDag {
+                worker_id: wi,
+                store: std.sync.Shared.share(sh_store),
+                block: std.sync.Shared.share(block),
+            }
+            match pool.workers[wi].job_tx.send(move job) {
+                .Ok(()) => {
+                    idle_workers.push(wi)
+                    entered += 1
+                },
+                .Err(.Full { item }) => { sl_drop_pool_job(move item) },
+                .Err(.Closed { item }) => { sl_drop_pool_job(move item) },
+            }
+            wi += 1
+        }
+
+        let completed: u64 = 0
+        let in_flight: u64 = 0
+
+        while completed < m {
+            // Fast path: single-chain tail with nothing in flight runs directly on the coordinator
+            // with zero channel hop and zero OS thread wakeup!
+            if in_flight == 0 && ready.len() == 1 {
+                let seg_idx = ready[0]
+                ready.clear()
+                let tx_idx = seg_start + seg_idx
+                let ov = sl_collect_tx_overrides(overlay_acc, id_to_key, tx_all_kids[seg_idx])
+                let d = std.sync.Shared.with(sh_store, { s =>
+                    std.sync.Shared.with(block, { b =>
+                        execute_tx_strict_with_overrides(s, b.raws[tx_idx], b.cfg, std.mem.take(mut ov))
+                    })
+                })
+                completed += 1
+                if want_bres {
+                    bres_entries[seg_idx] = std.mem.take(mut d.bres_entry)
+                }
+                sl_apply_dag_delta(
+                    mut key_to_id,
+                    mut id_to_key,
+                    mut overlay_acc,
+                    move d,
+                    mut executed_txs,
+                    mut failed_txs,
+                    mut sig_count,
+                    mut base_fees,
+                    mut priority_fees,
+                    mut incinerator_modified,
+                )
+                for dep in dependents[seg_idx] {
+                    preds_remaining[dep] -= 1
+                    if preds_remaining[dep] == 0 { ready.push(dep) }
+                }
+                continue
+            }
+
+            // Dispatch highest-critical-path ready transactions to idle workers immediately.
+            while !idle_workers.is_empty() && !ready.is_empty() {
+                let wid = idle_workers[idle_workers.len() - 1]
+                let _ = idle_workers.try_pop()
+                let seg_idx = sl_pop_max_depth(mut ready, depth)
+                let tx_idx = seg_start + seg_idx
+                let ov = sl_collect_tx_overrides(overlay_acc, id_to_key, tx_all_kids[seg_idx])
+                match pool.workers[wid].dag_tx.send(.RunTx { seg_idx, tx_idx, overrides: move ov }) {
+                    .Ok(()) => {
+                        in_flight += 1
+                    },
+                    .Err(_) => {
+                        // Fallback inline if channel closed unexpectedly.
+                        let ov2 = sl_collect_tx_overrides(overlay_acc, id_to_key, tx_all_kids[seg_idx])
+                        let d = std.sync.Shared.with(sh_store, { s =>
+                            std.sync.Shared.with(block, { b =>
+                                execute_tx_strict_with_overrides(s, b.raws[tx_idx], b.cfg, std.mem.take(mut ov2))
+                            })
+                        })
+                        completed += 1
+                        if want_bres {
+                            bres_entries[seg_idx] = std.mem.take(mut d.bres_entry)
+                        }
+                        sl_apply_dag_delta(
+                            mut key_to_id,
+                            mut id_to_key,
+                            mut overlay_acc,
+                            move d,
+                            mut executed_txs,
+                            mut failed_txs,
+                            mut sig_count,
+                            mut base_fees,
+                            mut priority_fees,
+                            mut incinerator_modified,
+                        )
+                        for dep in dependents[seg_idx] {
+                            preds_remaining[dep] -= 1
+                            if preds_remaining[dep] == 0 { ready.push(dep) }
+                        }
+                    },
+                }
+            }
+
+            if in_flight == 0 {
+                if ready.is_empty() { break }
+                continue
+            }
+
+            if (try pool.reply_rx.recv()) is .Ok(.DagDone { worker_id, seg_idx, tx_idx: _, delta }) {
+                in_flight -= 1
+                completed += 1
+                idle_workers.push(worker_id)
+                if want_bres {
+                    bres_entries[seg_idx] = std.mem.take(mut delta.bres_entry)
+                }
+                sl_apply_dag_delta(
+                    mut key_to_id,
+                    mut id_to_key,
+                    mut overlay_acc,
+                    move delta,
+                    mut executed_txs,
+                    mut failed_txs,
+                    mut sig_count,
+                    mut base_fees,
+                    mut priority_fees,
+                    mut incinerator_modified,
+                )
+                for dep in dependents[seg_idx] {
+                    preds_remaining[dep] -= 1
+                    if preds_remaining[dep] == 0 { ready.push(dep) }
+                }
+            } else {
+                break
+            }
+        }
+
+        // 3. Exit DAG mode on all entered workers so they release `sh_store` before `try_unwrap`.
+        let si_w: u64 = 0
+        while si_w < entered {
+            let _ = pool.workers[si_w].dag_tx.send(.Stop)
+            si_w += 1
+        }
+        let exited: u64 = 0
+        while exited < entered {
+            if (try pool.reply_rx.recv()) is .Ok(.DagExited { worker_id: _ }) {
+                exited += 1
+            } else {
+                break
+            }
+        }
+
+        match std.sync.Shared.try_unwrap(move sh_store) {
+            .Ok(real_store) => {
+                let back_dummy = std.mem.replace(mut store, move real_store)
+                pool.dummy_store = .Some(move back_dummy)
+            },
+            .Err(still_shared) => {
+                std.sync.Shared.release(move still_shared)
+            },
+        }
+    }
+
+    // 4. Collect deduplicated final writes (zero-copy move out of `overlay_acc`).
+    let final_writes: Vec<(Key, Account)> = []
+    for kid in 0..id_to_key.len() {
+        if std.mem.take(mut overlay_acc[kid]) is .Some(acc) {
+            final_writes.push((id_to_key[kid], move acc))
+        }
+    }
+
+    StrictDagSegmentResult {
+        executed_txs,
+        failed_txs,
+        sig_count,
+        base_fees,
+        priority_fees,
+        incinerator_modified,
+        final_writes: move final_writes,
+        bres_entries: move bres_entries,
+    }
+}
+
+/// Executes every transaction in a conflict-free `wave_txs` slice concurrently across up to 16 threads
+/// using zero-copy `Shared<Store>` and atomic work-stealing, returning deltas in exact `wave_txs` order.
+pub fn StrictWorkerPool.exec_wave(
+    mut pool: StrictWorkerPool,
+    mut store: Store,
+    block: std.sync.Shared<SlBlockShared>,
+    wave_txs: [u64],
+) -> Vec<StrictTxDelta> {
+    let m = wave_txs.len()
+    if m == 0 { return [] }
+    let bg_avail = pool.workers.len()
+    if m == 1 || bg_avail == 0 {
+        let out: Vec<StrictTxDelta> = Vec.with_capacity(m)
+        std.sync.Shared.with(block, { b =>
+            for tx_idx in wave_txs {
+                out.push(execute_tx_strict_readonly(store, b.raws[tx_idx], b.cfg))
+            }
+        })
+        return out
+    }
+
+    let slot = store.slot
+    let dummy = std.mem.take(mut pool.dummy_store) ?? Store.new(sl_sip_key(slot, 779))
+    let owned_store = std.mem.replace(mut store, move dummy)
+    let sh_store = std.sync.Shared.new(move owned_store)
+    let sh_wave = std.sync.Shared.new(SlWaveIndices { tx_indices: wave_txs.to_vec() })
+    let cursor = std.sync.Shared.new_atomic<u64>(0u64)
+
+    let active_bg = std.num.min(bg_avail, m - 1)
+    let sent: u64 = 0
+    let wi: u64 = 0
+    while wi < active_bg {
+        let job = SlPoolJob.ExecWave {
+            store: std.sync.Shared.share(sh_store),
+            block: std.sync.Shared.share(block),
+            wave: std.sync.Shared.share(sh_wave),
+            cursor: std.sync.Shared.share(cursor),
+            total: m,
+        }
+        match pool.workers[wi].job_tx.send(move job) {
+            .Ok(()) => { sent += 1 },
+            .Err(.Full { item }) => { sl_drop_pool_job(move item) },
+            .Err(.Closed { item }) => { sl_drop_pool_job(move item) },
+        }
+        wi += 1
+    }
+
+    let local_items = sl_steal_wave(sh_store, block, sh_wave, cursor, m)
+
+    let out_slots: Vec<Option<StrictTxDelta>> = Vec.with_capacity(m)
+    for _ in 0..m { out_slots.push(.None) }
+    for pair in move local_items {
+        let (idx, d) = move pair
+        out_slots[idx] = .Some(move d)
+    }
+
+    let rcv: u64 = 0
+    while rcv < sent {
+        if (try pool.reply_rx.recv()) is .Ok(.Deltas { items }) {
+            for pair in move items {
+                let (idx, d) = move pair
+                out_slots[idx] = .Some(move d)
+            }
+        }
+        rcv += 1
+    }
+
+    std.sync.Shared.release(move sh_wave)
+    std.sync.Shared.release_atomic(move cursor)
+    match std.sync.Shared.try_unwrap(move sh_store) {
+        .Ok(real_store) => {
+            let back_dummy = std.mem.replace(mut store, move real_store)
+            pool.dummy_store = .Some(move back_dummy)
+        },
+        .Err(still_shared) => {
+            std.sync.Shared.release(move still_shared)
+        },
+    }
+
+    let out: Vec<StrictTxDelta> = Vec.with_capacity(m)
+    for s in move out_slots {
+        match move s {
+            .Some(d) => out.push(move d),
+            .None => out.push(StrictTxDelta {
+                executed: false,
+                txn_error: 0u32,
+                sig_count: 0,
+                transaction_fee: 0,
+                prioritization_fee: 0,
+                incinerator_modified: false,
+                writes: [],
+            }),
+        }
+    }
+    out
+}
+
+/// One pass of the epoch's change (`epoch_parts.blood`), its pieces shared out over the threads. The parts come back in the order of the
+/// pieces, and `work` as it was.
+pub fn StrictWorkerPool.epoch_pass(mut pool: StrictWorkerPool, mut store: Store, mut work: EpochWork) -> Vec<EpochPart> {
+    let pieces = work.pieces
+    let background = std.num.min(pool.workers.len(), pieces.saturating_sub(1))
+    let parts: Vec<EpochPart> = Vec.with_capacity(pieces)
+    if background == 0 {
+        for at in 0..pieces { parts.push(work.piece(store, at)) }
+        return parts
+    }
+
+    let dummy = std.mem.take(mut pool.dummy_store) ?? Store.new(sl_sip_key(store.slot, 781))
+    let sh_store = std.sync.Shared.new(std.mem.replace(mut store, move dummy))
+    let sh_work = std.sync.Shared.new(std.mem.replace(mut work, EpochWork.empty(work.pass)))
+    let cursor = std.sync.Shared.new_atomic<u64>(0u64)
+    let sent: u64 = 0
+    for wi in 0..background {
+        let job = SlPoolJob.EpochPieces {
+            store: std.sync.Shared.share(sh_store),
+            work: std.sync.Shared.share(sh_work),
+            cursor: std.sync.Shared.share(cursor),
+        }
+        match pool.workers[wi].job_tx.send(move job) {
+            .Ok(()) => { sent += 1 },
+            .Err(.Full { item }) => { sl_drop_pool_job(move item) },
+            .Err(.Closed { item }) => { sl_drop_pool_job(move item) },
+        }
+    }
+
+    let slots: Vec<Option<EpochPart>> = Vec.with_capacity(pieces)
+    for _ in 0..pieces { slots.push(.None) }
+    let own = sl_steal_epoch_pieces(sh_store, sh_work, cursor)
+    for pair in move own {
+        let (at, part) = move pair
+        slots[at] = .Some(move part)
+    }
+    let received: u64 = 0
+    while received < sent {
+        if (try pool.reply_rx.recv()) is .Ok(.EpochParts { items }) {
+            for pair in move items {
+                let (at, part) = move pair
+                slots[at] = .Some(move part)
+            }
+        }
+        received += 1
+    }
+
+    std.sync.Shared.release_atomic(move cursor)
+    match std.sync.Shared.try_unwrap(move sh_work) {
+        .Ok(real) => { work = move real },
+        .Err(still_shared) => { std.sync.Shared.release(move still_shared) },
+    }
+    match std.sync.Shared.try_unwrap(move sh_store) {
+        .Ok(real_store) => {
+            let back_dummy = std.mem.replace(mut store, move real_store)
+            pool.dummy_store = .Some(move back_dummy)
+        },
+        .Err(still_shared) => { std.sync.Shared.release(move still_shared) },
+    }
+    for slot in move slots {
+        match move slot {
+            .Some(part) => { parts.push(move part) },
+            .None => {},
+        }
+    }
+    parts
+}
+
+/// Computes the combined `(LtHash_delta, accounts_changed)` across all unique dirty accounts of a block
+/// in parallel across up to 16 threads using LPT (Longest Processing Time First) scheduling:
+/// large accounts (`>= 32 KB`) are split into separate pre/post 1-item tasks and dispatched largest-first,
+/// while small accounts are stolen in chunks of 8 concurrently on the remaining cores.
+pub fn StrictWorkerPool.finalize_lthash(
+    mut pool: StrictWorkerPool,
+    mut store: Store,
+    move dirty_pre: Vec<(Key, Account)>,
+) -> (LtHash, u64) {
+    let m = dirty_pre.len()
+    if m == 0 { return (LtHash.identity(), 0u64) }
+    let bg_avail = pool.workers.len()
+    if bg_avail == 0 || m < 16 {
+        return sl_hash_dirty_slice(store, dirty_pre, 0, m)
+    }
+
+    let large_tasks: Vec<SlHashTask> = []
+    let large_sizes: Vec<u64> = []
+    let small_indices: Vec<u64> = Vec.with_capacity(m)
+    let large_changed: u64 = 0
+
+    let di: u64 = 0
+    while di < m {
+        let key = dirty_pre[di].0
+        let pre: view Account = dirty_pre[di].1
+        let pre_live = pre.lamports > 0
+        let pre_sz = if pre_live { pre.data.len() } else { 0u64 }
+        let place = store.place(key)
+        let post_live = place != NO_PLACE && store.kept[place].account.lamports > 0
+        let post_sz = if post_live { store.kept[place].account.data.len() } else { 0u64 }
+
+        if pre_sz >= 32_768u64 || post_sz >= 32_768u64 {
+            let same = pre_live && post_live
+                && pre.lamports == store.kept[place].account.lamports
+                && pre.owner == store.kept[place].account.owner
+                && pre.executable == store.kept[place].account.executable
+                && pre_sz == post_sz
+                && std.bytes.eq(pre.data, store.kept[place].account.data)
+            if !same && (pre_live || post_live) {
+                large_changed += 1
+                if pre_live {
+                    large_tasks.push(SlHashTask { kind: 1u8, idx: di })
+                    large_sizes.push(pre_sz)
+                }
+                if post_live {
+                    large_tasks.push(SlHashTask { kind: 2u8, idx: di })
+                    large_sizes.push(post_sz)
+                }
+            }
+        } else {
+            small_indices.push(di)
+        }
+        di += 1
+    }
+
+    // Insertion-sort `large_tasks` descending by account byte size (LPT scheduling).
+    let lk_n = large_tasks.len()
+    let si: u64 = 1
+    while si < lk_n {
+        let cur_sz = large_sizes[si]
+        let cur_task = large_tasks[si]
+        let j = si
+        while j > 0 && large_sizes[j - 1] < cur_sz {
+            large_sizes[j] = large_sizes[j - 1]
+            large_tasks[j] = large_tasks[j - 1]
+            j -= 1
+        }
+        large_sizes[j] = cur_sz
+        large_tasks[j] = cur_task
+        si += 1
+    }
+
+    let total_work = large_tasks.len() + (small_indices.len() + 7) / 8
+    if total_work <= 1 {
+        let (part_lt, part_chg) = sl_hash_dirty_slice(store, dirty_pre, 0, m)
+        return (part_lt, part_chg)
+    }
+
+    let slot = store.slot
+    let dummy = std.mem.take(mut pool.dummy_store) ?? Store.new(sl_sip_key(slot, 780))
+    let owned_store = std.mem.replace(mut store, move dummy)
+    let sh_store = std.sync.Shared.new(move owned_store)
+    let sh_dirty = std.sync.Shared.new(SlDirtyList {
+        items: move dirty_pre,
+        large_tasks: move large_tasks,
+        small_indices: move small_indices,
+    })
+    let large_cursor = std.sync.Shared.new_atomic<u64>(0u64)
+    let small_cursor = std.sync.Shared.new_atomic<u64>(0u64)
+
+    let active_bg = std.num.min(bg_avail, total_work - 1)
+    let sent: u64 = 0
+    let wi: u64 = 0
+    while wi < active_bg {
+        let job = SlPoolJob.HashDirty {
+            store: std.sync.Shared.share(sh_store),
+            dirty: std.sync.Shared.share(sh_dirty),
+            large_cursor: std.sync.Shared.share(large_cursor),
+            small_cursor: std.sync.Shared.share(small_cursor),
+        }
+        match pool.workers[wi].job_tx.send(move job) {
+            .Ok(()) => { sent += 1 },
+            .Err(.Full { item }) => { sl_drop_pool_job(move item) },
+            .Err(.Closed { item }) => { sl_drop_pool_job(move item) },
+        }
+        wi += 1
+    }
+
+    let (total_delta, small_changed) = sl_steal_hash_dirty(sh_store, sh_dirty, large_cursor, small_cursor)
+    let total_changed = large_changed + small_changed
+
+    let rcv: u64 = 0
+    while rcv < sent {
+        if (try pool.reply_rx.recv()) is .Ok(.HashChunk { delta, changed }) {
+            total_delta.mix_in(delta)
+            total_changed += changed
+        }
+        rcv += 1
+    }
+
+    std.sync.Shared.release(move sh_dirty)
+    std.sync.Shared.release_atomic(move large_cursor)
+    std.sync.Shared.release_atomic(move small_cursor)
+    match std.sync.Shared.try_unwrap(move sh_store) {
+        .Ok(real_store) => {
+            let back_dummy = std.mem.replace(mut store, move real_store)
+            pool.dummy_store = .Some(move back_dummy)
+        },
+        .Err(still_shared) => {
+            std.sync.Shared.release(move still_shared)
+        },
+    }
+
+    (total_delta, total_changed)
+}

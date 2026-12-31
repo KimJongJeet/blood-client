@@ -1,0 +1,1004 @@
+/// Exhaustive unit tests for Agave 4.5.2 Alpenglow block footers, bitmaps, clocks,
+/// exact 2,048-byte `LtHash` bank hash, incinerator, fee distribution, `BlockCostTracker`,
+/// `LeaderSchedule` (ChaCha20 + XXH64), `EpochInflationAccountState`, `BLSPubkeyToRankMap`,
+/// BLS12-381 G2 hash-to-curve / aggregate verification, and `apply_alpenglow_vote_certs`.
+namespace svm
+
+// ---------------------------------------------------------------------------
+// Private Test Helpers (all prefixed `ftr_test_`)
+// ---------------------------------------------------------------------------
+
+priv fn ftr_test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0x74, 0x65, 0x73, 0x74, 0x5f, 0x66, 0x74, 0x72, 0x5f, 0x73, 0x76, 0x6d, 0x5f, 0x30, 0x35, 0x01])
+}
+
+priv fn ftr_test_hex_nib(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+    else { b - 'A' + 10 }
+}
+
+priv fn ftr_test_unhex(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let n = raw.len() / 2
+    let out = Vec.with_capacity_u8(n)
+    let i: u64 = 0
+    while i < n {
+        let hi = ftr_test_hex_nib(raw[2 * i])
+        let lo = ftr_test_hex_nib(raw[2 * i + 1])
+        out.push((hi << 4) | lo)
+        i += 1
+    }
+    out
+}
+
+priv fn ftr_test_unhex48(s: str) -> [u8; 48] {
+    let v = ftr_test_unhex(s)
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0..48 { out[i] = v[i] }
+    out
+}
+
+priv fn ftr_test_key(tag: u8) -> Key {
+    let b: [u8; 32] = [tag; 32]
+    b[0] = tag
+    b[31] = tag ^ 0x5a
+    Key { bytes: b }
+}
+
+priv fn ftr_test_encode_b2(total_bits: u16, set_ranks: [u64]) -> Vec<u8> {
+    let nbytes = (total_bits.to_u64() + 7) / 8
+    let out = Vec.filled<u8>(3 + nbytes, 0u8)
+    out[0] = 0u8
+    out.put_u16_le(1, total_bits)
+    for r in set_ranks {
+        if r < total_bits.to_u64() {
+            let bi = 3 + (r >> 3)
+            out[bi] = out[bi] | (1u8 << (r & 7).to_u8())
+        }
+    }
+    out
+}
+
+priv fn ftr_test_push_short_u16(mut out: Vec<u8>, val: u64) {
+    let rem = val
+    while true {
+        let elem = (rem & 0x7f).to_u8()
+        rem = rem >> 7
+        if rem == 0 {
+            out.push(elem)
+            break
+        } else {
+            out.push(elem | 0x80u8)
+        }
+    }
+}
+
+priv fn ftr_test_make_vote_v4(
+    node_pk: Key,
+    bls_pk: Option<[u8; 48]>,
+    pending_delegator: u64,
+    votes: [(u8, u64, u32)],
+    root_slot: Option<u64>,
+    credits: [(u64, u64, u64)],
+    ts_slot: u64,
+    ts_val: i64,
+    space: u64,
+    dirty_tail: bool,
+) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(space)
+    out.push_u32_le(3u32)
+    out.push_bytes(node_pk.bytes)
+    out.push_bytes(node_pk.bytes)
+    out.push_bytes(node_pk.bytes)
+    out.push_bytes(node_pk.bytes)
+    out.push_u16_le(500u16)
+    out.push_u16_le(10_000u16)
+    out.push_u64_le(pending_delegator)
+    match bls_pk {
+        .None => out.push(0u8),
+        .Some(pk) => {
+            out.push(1u8)
+            out.push_bytes(pk)
+        },
+    }
+    out.push_u64_le(votes.len())
+    for v in votes {
+        out.push(v.0)
+        out.push_u64_le(v.1)
+        out.push_u32_le(v.2)
+    }
+    match root_slot {
+        .None => out.push(0u8),
+        .Some(rs) => {
+            out.push(1u8)
+            out.push_u64_le(rs)
+        },
+    }
+    // 1 authorized voter entry
+    out.push_u64_le(1u64)
+    out.push_u64_le(100u64)
+    out.push_bytes(node_pk.bytes)
+    // epoch_credits
+    out.push_u64_le(credits.len())
+    for ec in credits {
+        out.push_u64_le(ec.0)
+        out.push_u64_le(ec.1)
+        out.push_u64_le(ec.2)
+    }
+    out.push_u64_le(ts_slot)
+    out.push_u64_le(ts_val.cast_unsigned())
+    while out.len() < space {
+        out.push(if dirty_tail { 0xaau8 } else { 0u8 })
+    }
+    out
+}
+
+priv fn ftr_test_make_vote_v3(node_pk: Key, ts_slot: u64, ts_val: i64, space: u64) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(space)
+    out.push_u32_le(2u32)
+    out.push_bytes(node_pk.bytes)
+    out.push_bytes(node_pk.bytes)
+    out.push(5u8)
+    out.push_u64_le(0u64) // votes = []
+    out.push(0u8)         // root = None
+    out.push_u64_le(1u64) // authorized_voters = [(0, node_pk)]
+    out.push_u64_le(0u64)
+    out.push_bytes(node_pk.bytes)
+    // prior_voters: 32 * 48 + 8 + 1 = 1545 zero bytes
+    for _ in 0u64..1545 { out.push(0u8) }
+    out.push_u64_le(0u64) // epoch_credits = []
+    out.push_u64_le(ts_slot)
+    out.push_u64_le(ts_val.cast_unsigned())
+    while out.len() < space { out.push(0u8) }
+    out
+}
+
+priv fn ftr_test_make_vote_v1(node_pk: Key, ts_slot: u64, ts_val: i64, space: u64) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(space)
+    out.push_u32_le(1u32)
+    out.push_bytes(node_pk.bytes)
+    out.push_bytes(node_pk.bytes)
+    out.push(5u8)
+    out.push_u64_le(1u64) // 1 Lockout (12B)
+    out.push_u64_le(ts_slot)
+    out.push_u32_le(1u32)
+    out.push(0u8)         // root = None
+    out.push_u64_le(0u64) // authorized_voters = []
+    for _ in 0u64..1545 { out.push(0u8) }
+    out.push_u64_le(0u64) // epoch_credits = []
+    out.push_u64_le(ts_slot)
+    out.push_u64_le(ts_val.cast_unsigned())
+    while out.len() < space { out.push(0u8) }
+    out
+}
+
+/// Compresses a 192-byte big-endian affine G2 point (`x.c1 || x.c0 || y.c1 || y.c0`) into 96 bytes (Zcash/blst).
+priv fn ftr_test_compress_g2_be(aff: [u8; 192]) -> [u8; 96] {
+    let out: [u8; 96] = [0u8; 96]
+    if (aff[0] & 0x40u8) != 0u8 {
+        out[0] = 0xc0u8
+        return out
+    }
+    for i in 0..96 { out[i] = aff[i] }
+    out[0] = out[0] | 0x80u8
+    // Compare y (c1 if non-zero else c0) against (p - 1) / 2 in big-endian.
+    let y_c1_zero = true
+    for i in 0..48 { if aff[96 + i] != 0u8 { y_c1_zero = false; break } }
+    let y_off: u64 = if y_c1_zero { 144 } else { 96 }
+    // (p - 1) / 2 big-endian:
+    let mid: [u8; 48] = [
+        0x0d, 0x00, 0x88, 0xf5, 0x1c, 0xbf, 0xf3, 0x4d, 0x25, 0x8d, 0xd3, 0xdb, 0x21, 0xa5, 0xd6, 0x6b,
+        0xb2, 0x3b, 0xa5, 0xc2, 0x79, 0xc2, 0x89, 0x5f, 0xb3, 0x98, 0x69, 0x50, 0x7b, 0x58, 0x7b, 0x12,
+        0x0f, 0x55, 0xff, 0xff, 0x58, 0xa9, 0xff, 0xff, 0xdc, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xd5, 0x55,
+    ]
+    let greater = false
+    for i in 0..48 {
+        let b = aff[y_off + i]
+        if b > mid[i] { greater = true; break }
+        if b < mid[i] { greater = false; break }
+    }
+    if greater { out[0] = out[0] | 0x20u8 }
+    out
+}
+
+/// Valid compressed BLS12-381 G1 pubkeys: 1*G1, 2*G1, 3*G1, 4*G1.
+priv fn ftr_test_bls_pk(idx: u64) -> [u8; 48] {
+    if idx == 1 {
+        ftr_test_unhex48("97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb")
+    } else if idx == 2 {
+        ftr_test_unhex48("a572cbea904d67468808c8eb50a9450c9721db309128012543902d0ac358a62ae28f75bb8f1c7c42c39a8c5529bf0f4e")
+    } else if idx == 3 {
+        ftr_test_unhex48("89ece308f9d1f0131765212deca99697b112d61f9be9a5f1f3780a51335b3ff981747a0b2ca2179b96d2c0c9024e5224")
+    } else {
+        ftr_test_unhex48("ac9b60d5afcbd5663a8a44b7c5a02f19e9a77ab0a35bd65809bb5c67ec582c897feb04decc694b13e08587f3ff9b5b60")
+    }
+}
+
+priv fn ftr_test_store_with_sysvars() -> Store {
+    let s = Store.new(ftr_test_sip_key())
+    s.put(RENT, Account { owner: SYSVAR, lamports: 1_009_200, data: encode_rent(RentSysvar.mainnet()), executable: false })
+    s.put(SCHEDULE, Account { owner: SYSVAR, lamports: 1_120_560, data: encode_epoch_schedule(EpochSchedule.without_warmup(432_000)), executable: false })
+    s.put(CLOCK, Account {
+        owner: SYSVAR,
+        lamports: 1_169_280,
+        data: encode_clock(ClockSysvar {
+            slot: 100,
+            epoch_start_timestamp: 1_700_000_000,
+            epoch: 0,
+            leader_schedule_epoch: 1,
+            unix_timestamp: 1_700_000_040,
+        }),
+        executable: false,
+    })
+    s.read_sysvars()
+    s
+}
+
+// ---------------------------------------------------------------------------
+// 1. Alpenglow PDA Derivation Tests
+// ---------------------------------------------------------------------------
+
+test "footer_pda_derivation_matches_mainnet_alpenglow_addresses" {
+    let .Some((clock_pda, clock_bump)) = derive_pda_seed(b"alpenclock", ALPENGLOW_ID) else { assert false; return }
+    assert clock_pda == NANOSECOND_CLOCK_ACCOUNT
+    assert clock_pda == key("GaGQ2vyb3xuUwjKiq9tQQWoqhzWYh7LbiLXvqG2sUzzG")
+    assert clock_bump == 254u8
+
+    let .Some((reward_pda, reward_bump)) = derive_pda_seed(b"vote_reward_account", ALPENGLOW_ID) else { assert false; return }
+    assert reward_pda == VOTE_REWARD_ACCOUNT_ADDR
+    assert reward_pda == key("3vJzniWALu2qGFJ1ZY6JD3Y2ZmA5zWqmVdDX7yBXHgu7")
+    assert reward_bump == 253u8
+
+    let .Some((gen_pda, gen_bump)) = derive_pda_seed(b"carlgration", ALPENGLOW_ID) else { assert false; return }
+    assert gen_pda == GENESIS_CERTIFICATE_ACCOUNT
+    assert gen_pda == key("42Ym56TQ7AKFThRv5nyoSABq5ZPgE2TLKo8BALZEtoU1")
+    assert gen_bump == 254u8
+}
+
+// ---------------------------------------------------------------------------
+// 2. Real Mainnet Block 488013501 Footer + Synthetic Footer & Bitmap Tests
+// ---------------------------------------------------------------------------
+
+test "footer_parse_real_mainnet_block_488013501" {
+    // The 730 bytes of the `VersionedBlockFooter` in mainnet's block 488013501, as they are.
+    let h0 = "015a906f30e7bb90080bbc092257fdca2d6f7683147b3f734cc4f2ef793853294ba6e25442fa32f6183f61676176652f342e352e3120287372633a62313638353066653b20666561743a34323661303833372c20636c69656e743a4861726d6f6e6963416761766529"
+    let h1 = "01bc7e161d00000000156db136aba937849a4500d2ff5a00d3a55fd5efa9c8386791aeddadfdff7ff3889cbdbc7cec428ff867428fca993c9fe3aff3ffac505d31bc79412db0a70cbceb9a98f9be592b04f45735b11de5942802bd700c5aed6bd9bdb6a19b0b937038178abbc31a500a01076d76fc1cfa1881ad1f66f9699b44f7ad0b6024b06ac6b55400008102ffabffedeff9fbbb7effbfff7dff667faf7cfff7ffbc93bf7aba6fc9fff3d72f6ddd5fff9133ffef96532bf87976f19ec092fcb6888f314e0a5b92867620919cdb7aeef7fb1ab2f3e52ffbdb8e77cf530100"
+    let h2 = "01b57e161d000000008fa1de67c324eb8422b86dfdf3a2fd3558830846bea659e5945a917607fa365a3272e0b4cfc4d5b1c88790a4a2eccd49111e3aa2abf228f67642cc866e6fbd64e418eb68956425b9f5f6c3dedd20563d6a84e4c11983dd938f5f719a3205e4984900290200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+    let h3 = "01b57e161d00000000e7e12e1f690b0cf65683cfdd9a296ea96d9d6cb235ff9899b011a254ed2d60078554dffa3a27f2eb4bad6d1d6dffc77622c80eac6aa9e672e5e788b85e66cf7f91136492e309ad6cb02118e1332eea9e12043d659b4dcb4e91cd5f42ad40e290d2f49850fb88e48c746e6314ea72406c13d0b21b73e9eea12227a22063a28c5e54008102fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7fffffffffffffffffeffffffefffffffffff7b01"
+    let hex = "${h0}${h1}${h2}${h3}"
+    let raw = ftr_test_unhex(hex)
+    assert raw.len() == 730
+
+    let .Some(footer) = parse_block_footer(raw) else { assert false; return }
+    assert std.enc.hex_str(footer.bank_hash) == "5a906f30e7bb90080bbc092257fdca2d6f7683147b3f734cc4f2ef793853294b"
+    assert footer.block_producer_time_nanos == 1_798_681_151_617_163_942u64
+    assert std.bytes.eq(footer.block_user_agent, b"agave/4.5.1 (src:b16850fe; feat:426a0837, client:HarmonicAgave)")
+
+    let .Some(fc) = footer.block_final_cert else { assert false; return }
+    assert fc.slot == 488_013_500u64
+    assert fc.notar_aggregate is .None
+    let .Some(f_ranks) = decode_signer_bitmap_base2(fc.final_aggregate.bitmap, 641) else { assert false; return }
+    assert f_ranks.len() == 430
+    assert f_ranks[0] == 0 && f_ranks[4] == 4 && f_ranks[429] == 640
+
+    let .Some(sc) = footer.skip_reward_cert else { assert false; return }
+    assert sc.slot == 488_013_493u64
+    let .Some(s_ranks) = decode_signer_bitmap_base2(sc.bitmap, 641) else { assert false; return }
+    assert s_ranks.len() == 1 && s_ranks[0] == 552
+
+    let .Some(nc) = footer.notar_reward_cert else { assert false; return }
+    assert nc.slot == 488_013_493u64
+    let .Some(n_ranks) = decode_signer_bitmap_base2(nc.bitmap, 641) else { assert false; return }
+    assert n_ranks.len() == 636
+    assert n_ranks[0] == 0 && n_ranks[635] == 640
+}
+
+test "footer_parse_synthetic_slow_finalization_and_bitmaps_base2_base3" {
+    // Build a synthetic BlockFooterV1 with slow finalization (notar_aggregate = Some) and 2-byte ShortU16 (>127B) bitmap.
+    let bh: [u8; 32] = [0x42u8; 32]
+    let bid = ftr_test_key(0x77)
+    let sig_f: [u8; 96] = [0x11u8; 96]
+    let sig_n: [u8; 96] = [0x22u8; 96]
+    let bm_f = ftr_test_encode_b2(10, [0, 3, 9])
+    let bm_n = ftr_test_encode_b2(10, [1, 3, 8])
+    let bm_big = ftr_test_encode_b2(1040, [0, 500, 1039]) // 3 + 130 = 133 bytes (> 127 -> 2-byte ShortU16!)
+    assert bm_big.len() == 133
+
+    let payload: Vec<u8> = []
+    payload.push(1u8)
+    payload.push_bytes(bh)
+    payload.push_u64_le(9_999_000_000_123u64)
+    payload.push(4u8)
+    payload.push_bytes(b"test")
+    // block_final_cert = Some (slow)
+    payload.push(1u8)
+    payload.push_u64_le(500u64)
+    payload.push_bytes(bid.bytes)
+    payload.push_bytes(sig_f)
+    payload.push_u16_le(bm_f.len().to_u16())
+    payload.push_bytes(bm_f)
+    payload.push(1u8) // notar_aggregate = Some
+    payload.push_bytes(sig_n)
+    payload.push_u16_le(bm_n.len().to_u16())
+    payload.push_bytes(bm_n)
+    // skip_reward_cert = None
+    payload.push(0u8)
+    // notar_reward_cert = Some (with 133-byte ShortU16 bitmap)
+    payload.push(1u8)
+    payload.push_u64_le(493u64)
+    payload.push_bytes(bid.bytes)
+    payload.push_bytes(sig_n)
+    ftr_test_push_short_u16(mut payload, bm_big.len())
+    payload.push_bytes(bm_big)
+
+    let .Some(parsed) = parse_block_footer(payload) else { assert false; return }
+    assert std.bytes.eq(parsed.bank_hash, bh)
+    assert parsed.block_producer_time_nanos == 9_999_000_000_123u64
+    assert std.bytes.eq(parsed.block_user_agent, b"test")
+    let .Some(fc) = parsed.block_final_cert else { assert false; return }
+    assert fc.slot == 500 && fc.block_id == bid
+    let .Some(na) = fc.notar_aggregate else { assert false; return }
+    let .Some(r_f) = decode_signer_bitmap_base2(fc.final_aggregate.bitmap, 16) else { assert false; return }
+    let .Some(r_n) = decode_signer_bitmap_base2(na.bitmap, 16) else { assert false; return }
+    assert r_f.len() == 3 && r_f[0] == 0 && r_f[1] == 3 && r_f[2] == 9
+    assert r_n.len() == 3 && r_n[0] == 1 && r_n[1] == 3 && r_n[2] == 8
+    assert parsed.skip_reward_cert is .None
+    let .Some(nrc) = parsed.notar_reward_cert else { assert false; return }
+    let .Some(r_big) = decode_signer_bitmap_base2(nrc.bitmap, 1040) else { assert false; return }
+    assert r_big.len() == 3 && r_big[0] == 0 && r_big[1] == 500 && r_big[2] == 1039
+
+    // Reject trailing byte, bad version, bad option tag, max_len exceeded.
+    let with_extra = payload.clone()
+    with_extra.push(0u8)
+    assert parse_block_footer(with_extra) is .None
+    let bad_ver = payload.clone()
+    bad_ver[0] = 2u8
+    assert parse_block_footer(bad_ver) is .None
+    assert decode_signer_bitmap_base2(bm_f, 9) is .None
+    assert decode_signer_bitmap_base2([0u8, 8u8, 0u8], 8) is .None // missing payload byte
+
+    // Exact Base3 bitmap test: 7 bits -> 2 chunks (5 + 2).
+    // Chunk 0 (bits 0..5): digits [1, 2, 0, 1, 2] -> 1 + 2*3 + 0*9 + 1*27 + 2*81 = 1 + 6 + 27 + 162 = 196
+    // Chunk 1 (bits 5..7): digits [2, 1] -> 2 + 1*3 = 5
+    let b3: [u8; 5] = [1u8, 7u8, 0u8, 196u8, 5u8]
+    let .Some((base_r, fb_r)) = decode_signer_bitmap_base3(b3, 10) else { assert false; return }
+    assert base_r.len() == 3 && base_r[0] == 0 && base_r[1] == 3 && base_r[2] == 6
+    assert fb_r.len() == 3 && fb_r[0] == 1 && fb_r[1] == 4 && fb_r[2] == 5
+    // Reject Base3 in Base2 decoder & Base2 in Base3 decoder & max_len exceeded.
+    assert decode_signer_bitmap_base2(b3, 10) is .None
+    assert decode_signer_bitmap_base3(bm_f, 10) is .None
+    assert decode_signer_bitmap_base3(b3, 6) is .None
+}
+
+// ---------------------------------------------------------------------------
+// 3. Alpenglow & TowerBFT Clock Updater Tests
+// ---------------------------------------------------------------------------
+
+test "footer_clock_alpenglow_and_nanosecond_clock_account" {
+    let store = ftr_test_store_with_sysvars()
+
+    // Mid-epoch Alpenglow slot start preserves parent unix_timestamp & epoch_start_timestamp.
+    update_clock_slot_for_alpenglow(mut store, 101, 0, 1_600_000_000)
+    let .Some(c1) = store.clock_sysvar() else { assert false; return }
+    assert c1.slot == 101 && c1.epoch == 0 && c1.leader_schedule_epoch == 1
+    assert c1.unix_timestamp == 1_700_000_040
+    assert c1.epoch_start_timestamp == 1_700_000_000
+
+    // Footer clock update writes SysvarClock (seconds) and NANOSECOND_CLOCK_ACCOUNT (8B LE, 946_560 lamports).
+    let t_ns: i64 = 1_798_681_151_617_163_942i64
+    let delta1 = update_clock_from_footer(mut store, 101, 0, t_ns, 1_600_000_000)
+    assert delta1 == 946_560i64
+    let .Some(c2) = store.clock_sysvar() else { assert false; return }
+    assert c2.unix_timestamp == 1_798_681_151i64
+    assert c2.epoch_start_timestamp == 1_700_000_000i64
+    let .Some(ns_acc) = store.account(NANOSECOND_CLOCK_ACCOUNT) else { assert false; return }
+    assert ns_acc.owner == SYSTEM
+    assert ns_acc.lamports == 946_560u64
+    assert ns_acc.data.len() == 8
+    assert std.bytes.load_u64_le(ns_acc.data, 0).cast_signed() == t_ns
+
+    // Steady-state next slot: capitalization delta is 0.
+    let delta2 = update_clock_from_footer(mut store, 102, 0, t_ns + 400_000_000i64, 1_600_000_000)
+    assert delta2 == 0i64
+
+    // Prefunded NANOSECOND_CLOCK_ACCOUNT (2_000_000 lamports): overwritten to 946_560 with negative cap delta.
+    store.put_at(NANOSECOND_CLOCK_ACCOUNT, Account { owner: SYSTEM, lamports: 2_000_000, data: [], executable: false }, 103)
+    let delta3 = update_clock_from_footer(mut store, 432_000, 0, 1_800_000_005_123_456_789i64, 1_600_000_000)
+    assert delta3 == 946_560i64 - 2_000_000i64
+    let .Some(c3) = store.clock_sysvar() else { assert false; return }
+    assert c3.epoch == 1 && c3.leader_schedule_epoch == 2
+    assert c3.unix_timestamp == 1_800_000_005i64
+    assert c3.epoch_start_timestamp == 1_800_000_005i64
+}
+
+test "footer_clock_tower_stake_weighted_median_and_drift_clamps" {
+    let store = ftr_test_store_with_sysvars()
+    // Initial clock: slot 100, epoch_start_timestamp = 1_700_000_000, unix_timestamp = 1_700_000_040
+    // Test slot = 1000 (epoch 0, epoch_start_slot = 0). With ns_per_slot = 400_000_000 (0.4s):
+    // poh_estimate_offset = 1000 * 0.4s = 400s -> poh_ts = 1_700_000_400
+    // max_fast (25%) = 100s -> lower clamp = 1_700_000_300
+    // max_slow (150%) = 600s -> upper clamp = 1_700_001_000
+    let v1 = ftr_test_key(0x01)
+    let v2 = ftr_test_key(0x02)
+    let v3 = ftr_test_key(0x03)
+    // Vote accounts across all 3 versions: V1_14_11, V3, V4
+    // v1 (stake 40): ts at slot 990 = 1_700_000_410 -> +4s offset = 1_700_000_414
+    // v2 (stake 30): ts at slot 995 = 1_700_000_420 -> +2s offset = 1_700_000_422
+    // v3 (stake 30): ts at slot 1000 = 1_700_000_450 -> +0s offset = 1_700_000_450
+    // Total stake = 100, half = 50 -> 40 <= 50, 40+30=70 > 50 -> median = 1_700_000_422!
+    store.put(v1, Account { owner: VOTE, lamports: 5_000_000, data: ftr_test_make_vote_v1(v1, 990, 1_700_000_410, 3731), executable: false })
+    store.put(v2, Account { owner: VOTE, lamports: 5_000_000, data: ftr_test_make_vote_v3(v2, 995, 1_700_000_420, 3762), executable: false })
+    store.put(v3, Account { owner: VOTE, lamports: 5_000_000, data: ftr_test_make_vote_v4(v3, .None, 0, [], .None, [], 1000, 1_700_000_450, 3762, false), executable: false })
+
+    update_clock_tower(mut store, 1000, 0, [(v1, 40), (v2, 30), (v3, 30)], 400_000_000, 1_600_000_000)
+    let .Some(c1) = store.clock_sysvar() else { assert false; return }
+    assert c1.unix_timestamp == 1_700_000_422i64
+
+    // Slow drift clamp (+150%): median = 1_700_005_000 -> clamped to 1_700_000_400 + 600 = 1_700_001_000!
+    store.put(v2, Account { owner: VOTE, lamports: 5_000_000, data: ftr_test_make_vote_v3(v2, 1000, 1_700_005_000, 3762), executable: false })
+    update_clock_tower(mut store, 1000, 0, [(v2, 100)], 400_000_000, 1_600_000_000)
+    let .Some(c2) = store.clock_sysvar() else { assert false; return }
+    assert c2.unix_timestamp == 1_700_001_000i64
+
+    // Fast drift clamp (-25%) + monotonicity: ancestor is now 1_700_001_000, so low median clamps to ancestor!
+    store.put(v2, Account { owner: VOTE, lamports: 5_000_000, data: ftr_test_make_vote_v3(v2, 1000, 1_700_000_100, 3762), executable: false })
+    update_clock_tower(mut store, 1000, 0, [(v2, 100)], 400_000_000, 1_600_000_000)
+    let .Some(c3) = store.clock_sysvar() else { assert false; return }
+    assert c3.unix_timestamp == 1_700_001_000i64
+
+    // Fresh store testing fast drift clamp (-25%) without monotonicity overriding it:
+    // poh_ts = 1_700_000_400, max_fast = 100s -> clamped to 1_700_000_300 (> ancestor 1_700_000_040).
+    let store2 = ftr_test_store_with_sysvars()
+    store2.put(v2, Account { owner: VOTE, lamports: 5_000_000, data: ftr_test_make_vote_v3(v2, 1000, 1_700_000_100, 3762), executable: false })
+    update_clock_tower(mut store2, 1000, 0, [(v2, 100)], 400_000_000, 1_600_000_000)
+    let .Some(c4) = store2.clock_sysvar() else { assert false; return }
+    assert c4.unix_timestamp == 1_700_000_300i64
+}
+
+// ---------------------------------------------------------------------------
+// 4. Exact 2,048B `bank_hash_agave`, Incinerator & Fee Distribution Tests
+// ---------------------------------------------------------------------------
+
+test "footer_bank_hash_agave_raw_2048b_lthash_and_hard_forks" {
+    let parent: [u8; 32] = [0x11u8; 32]
+    let last_bh: [u8; 32] = [0x22u8; 32]
+
+    // Identity LtHash (2,048 zero bytes): matches independent SHA-256 reference.
+    let id = LtHash.identity()
+    let bh0 = bank_hash_agave(parent, 42, last_bh, id, 0)
+    assert std.enc.hex_str(bh0) == "5eaeefd913d27e022d8910eca972076393c164c06ea2fe99491c0e3717b425ba"
+    let bh3 = bank_hash_agave(parent, 42, last_bh, id, 3)
+    assert std.enc.hex_str(bh3) == "d0700d613fb204c1368fb880e584fcd5ebb88ec6605db0202f0089a52749d303"
+
+    // Non-zero sequential LtHash: limbs[i] = i (u16 LE).
+    let limbs: [u16; 1024] = [0u16; 1024]
+    for i in 0u64..1024 { limbs[i] = i.to_u16() }
+    let seq_lt = LtHash { limbs }
+    let bh_seq0 = bank_hash_agave(parent, 42, last_bh, seq_lt, 0)
+    assert std.enc.hex_str(bh_seq0) == "0dc9c69e3a5cc97e196b251fe175a0922674ef119e015616253c0e6e225b78ec"
+    let bh_seq1 = bank_hash_agave(parent, 42, last_bh, seq_lt, 1)
+    assert std.enc.hex_str(bh_seq1) == "15b01f28d8b164b4fa1774a14f92a62cfb6ee75c15866395b0ff6e4b9db05fe1"
+
+    // Must differ from bank_hash_simd0223 (which hashes the 32B blake3 checksum instead of raw 2,048B limbs).
+    let old_bh = bank_hash_simd0223(parent, 42, last_bh, seq_lt)
+    assert !std.bytes.eq(bh_seq0, old_bh)
+}
+
+test "footer_run_incinerator_only_when_modified" {
+    let store = Store.new(ftr_test_sip_key())
+    store.slot = 50
+    let before_lt = LtHash { limbs: store.lthash.limbs }
+    store.put_at(INCINERATOR, Account { owner: SYSTEM, lamports: 123_456, data: b"burn-me".to_vec(), executable: false }, 50)
+    assert store.balance(INCINERATOR) == 123_456
+
+    // If NOT modified in this slot, incinerator is untouched.
+    assert run_incinerator(mut store, false) == 0
+    assert store.balance(INCINERATOR) == 123_456
+
+    // If modified in this slot, lamports are burned, account is zeroed, and LtHash returns to pre-incinerator state!
+    assert run_incinerator(mut store, true) == 123_456
+    assert store.balance(INCINERATOR) == 0
+    assert store.lthash == before_lt
+}
+
+test "footer_distribute_block_fees_agave_simd0232_simd0123_and_burns" {
+    let store = ftr_test_store_with_sysvars()
+    let leader_id = ftr_test_key(0x10)
+    let leader_vote = ftr_test_key(0x11)
+    let custom_col = ftr_test_key(0x12)
+    let non_sys_col = ftr_test_key(0x13)
+
+    // 1. Standard 50% base burn + 100% priority fee to funded system collector.
+    store.put(leader_id, Account { owner: SYSTEM, lamports: 1_000_000, data: [], executable: false })
+    let out1 = distribute_block_fees_agave(mut store, 101, 10_001, 500, leader_id, leader_vote, custom_col, 10_000, false, false, false, 50)
+    // base_burn = 5000, deposit = 5001 + 500 = 5501
+    assert out1.total_burned == 5_000 && out1.validator_credited == 5_501 && out1.delegator_credited == 0 && !out1.incinerator_touched
+    assert store.balance(leader_id) == 1_005_501
+
+    // 2. Dust burn on empty custom collector (< 890_880 rent min for 0 bytes).
+    let out2 = distribute_block_fees_agave(mut store, 101, 10_000, 0, leader_id, leader_vote, custom_col, 10_000, true, false, false, 50)
+    assert out2.total_burned == 10_000 && out2.validator_credited == 0
+    assert store.balance(custom_col) == 0
+
+    // 3. SIMD-0232 `leader_vote` bypass: vote-owned account receives fees directly when collector_id == leader_vote!
+    let v4_data = ftr_test_make_vote_v4(leader_id, .None, 100, [], .None, [], 0, 0, 3762, false)
+    store.put(leader_vote, Account { owner: VOTE, lamports: 50_000_000, data: move v4_data, executable: false })
+    let out3 = distribute_block_fees_agave(mut store, 101, 20_000, 3_000, leader_id, leader_vote, leader_vote, 10_000, true, false, false, 50)
+    assert out3.total_burned == 10_000 && out3.validator_credited == 13_000
+    assert store.balance(leader_vote) == 50_013_000
+
+    // 4. SIMD-0232 INCINERATOR collector bypasses rent check and flags `incinerator_touched = true`.
+    let out4 = distribute_block_fees_agave(mut store, 101, 10_000, 2_000, leader_id, leader_vote, INCINERATOR, 10_000, true, false, false, 50)
+    assert out4.total_burned == 5_000 && out4.validator_credited == 7_000 && out4.incinerator_touched
+    assert store.balance(INCINERATOR) == 7_000
+    assert run_incinerator(mut store, out4.incinerator_touched) == 7_000
+    assert store.balance(INCINERATOR) == 0
+
+    // 5. Reserved collector (CLOCK) and non-system-owned collector (TOKEN owner) both burn validator fee.
+    store.put(non_sys_col, Account { owner: TOKEN, lamports: 5_000_000, data: [], executable: false })
+    let out5a = distribute_block_fees_agave(mut store, 101, 10_000, 0, leader_id, leader_vote, CLOCK, 10_000, true, false, false, 50)
+    assert out5a.total_burned == 10_000 && out5a.validator_credited == 0
+    let out5b = distribute_block_fees_agave(mut store, 101, 10_000, 0, leader_id, leader_vote, non_sys_col, 10_000, true, false, false, 50)
+    assert out5b.total_burned == 10_000 && out5b.validator_credited == 0
+
+    // 6. SIMD-0123 `block_rev_sharing` (2500 bps = 25% validator, 75% delegator) increments `pending_delegator_rewards`!
+    store.put(custom_col, Account { owner: SYSTEM, lamports: 2_000_000, data: [], executable: false })
+    let out6 = distribute_block_fees_agave(mut store, 101, 20_000, 10_000, leader_id, leader_vote, custom_col, 2_500, true, true, false, 50)
+    // base_burn = 10_000, deposit = 20_000 -> validator = 5_000, delegator = 15_000
+    assert out6.total_burned == 10_000 && out6.validator_credited == 5_000 && out6.delegator_credited == 15_000
+    assert store.balance(custom_col) == 2_005_000
+    assert store.balance(leader_vote) == 50_028_000
+    let .Some(lv_acc) = store.account(leader_vote) else { assert false; return }
+    assert std.bytes.load_u64_le(lv_acc.data, 136) == 15_100u64 // 100 initial + 15_000
+}
+
+// ---------------------------------------------------------------------------
+// 5. `BlockCostTracker` & `LeaderSchedule` (ChaCha20 + XXH64) Tests
+// ---------------------------------------------------------------------------
+
+test "footer_block_cost_tracker_model_and_atomic_limits" {
+    let ct = BlockCostTracker.new(20_000, 15_000, 1_024)
+    let w1 = ftr_test_key(0x21)
+    let w2 = ftr_test_key(0x22)
+    // tx1 cost:
+    // sig = 1*720 + 1*2400 + 0*6690 + 0*4800 = 3120
+    // write_lock (2 unique keys) = 600
+    // data_bytes = 40 / 4 = 10
+    // executed_units = 5_000
+    // loaded_bytes = 40_000 -> ceil(40_000/32768) = 2 pages * 8 = 16
+    // total = 3120 + 600 + 10 + 5000 + 16 = 8746
+    assert ct.try_add_tx(1, 1, 0, 0, [w1, w2, w1], 40, 5_000, 40_000, 512)
+    assert ct.block_cost == 8_746
+    assert ct.allocated_data == 512
+
+    // Exceeds per-account limit on w1 (8746 + 7000 > 15000) -> rejected atomically (block_cost & w2 unchanged).
+    assert !ct.try_add_tx(0, 0, 0, 0, [w1], 0, 6_700, 0, 100)
+    assert ct.block_cost == 8_746
+    assert ct.allocated_data == 512
+
+    // Exceeds allocated limit (512 + 513 > 1024) -> rejected atomically.
+    assert !ct.try_add_tx(0, 0, 0, 0, [w2], 0, 100, 0, 513)
+    assert ct.block_cost == 8_746
+
+    // Valid second tx on w2 fits within all limits: cost = 1*720 + 300 + 5000 = 6020 -> block = 14766, w2 = 14766.
+    assert ct.try_add_tx(1, 0, 0, 0, [w2], 0, 5_000, 0, 512)
+    assert ct.block_cost == 14_766
+    assert ct.allocated_data == 1_024
+
+    // Third tx exceeds block_limit (14766 + 6000 > 20000) -> rejected.
+    assert !ct.try_add_tx(0, 0, 0, 0, [], 0, 6_000, 0, 0)
+    assert ct.block_cost == 14_766
+}
+
+test "footer_leader_schedule_chacha20_weighted_vectors_and_xxh64_hash" {
+    // 1. Official XXH64 test vectors (verified against Python & xxhash_rust).
+    assert xxh64(b"", 0) == 0xef46db3751d8e999u64
+    assert xxh64(b"", 0xDEADFACE) == 0x54194dcb84fba794u64
+    assert xxh64(b"abc", 0) == 0x44bc2cf5ad770999u64
+    let seq64 = Vec.with_capacity_u8(64)
+    for i in 0u64..64 { seq64.push(i.to_u8()) }
+    assert xxh64(seq64, 0xDEADFACE) == 0x3c57ffc38ffbfa32u64
+
+    // 2. Official Agave `random/src/weighted.rs` ChaChaRng + WeightedU64Index test vectors (`CHACHA_SEED = [16; 32]`).
+    let chacha_seed: [u8; 32] = [16u8; 32]
+    let w100_0: Vec<u64> = Vec.filled<u64>(100, 1u64)
+    let .Some(s1) = chacha_weighted_sample_indices(chacha_seed, w100_0, 10) else { assert false; return }
+    let exp1: [u64; 10] = [95, 2, 28, 92, 17, 64, 2, 78, 75, 42]
+    for i in 0u64..10 { assert s1[i] == exp1[i] }
+
+    let w1000_0: Vec<u64> = Vec.filled<u64>(1_000, 1u64)
+    let .Some(s2) = chacha_weighted_sample_indices(chacha_seed, w1000_0, 10) else { assert false; return }
+    let exp2: [u64; 10] = [952, 25, 285, 925, 176, 648, 29, 781, 759, 427]
+    for i in 0u64..10 { assert s2[i] == exp2[i] }
+
+    let w1000_1: Vec<u64> = Vec.with_capacity(1_000)
+    for i in 0u64..1_000 { w1000_1.push(i) }
+    let .Some(s3) = chacha_weighted_sample_indices(chacha_seed, w1000_1, 10) else { assert false; return }
+    let exp3: [u64; 10] = [975, 160, 534, 962, 420, 805, 172, 884, 871, 654]
+    for i in 0u64..10 { assert s3[i] == exp3[i] }
+
+    let w1000_2: Vec<u64> = Vec.with_capacity(1_000)
+    for i in 0u64..1_000 { w1000_2.push(i * i) }
+    let .Some(s4) = chacha_weighted_sample_indices(chacha_seed, w1000_2, 10) else { assert false; return }
+    let exp4: [u64; 10] = [983, 294, 658, 974, 561, 865, 309, 921, 912, 753]
+    for i in 0u64..10 { assert s4[i] == exp4[i] }
+
+    // 3. Full `compute_leader_schedule` determinism, 4-slot rotations, and XXH64 `0xDEADFACE` hash.
+    let sched = EpochSchedule.without_warmup(32)
+    let va = ftr_test_key(0x31)
+    let na = ftr_test_key(0x41)
+    let vb = ftr_test_key(0x32)
+    let nb = ftr_test_key(0x42)
+    let vc = ftr_test_key(0x33)
+    let nc = ftr_test_key(0x43)
+
+    let res1 = compute_leader_schedule(5, sched, [(va, na, 100), (vb, nb, 300), (vc, nc, 100)])
+    let res2 = compute_leader_schedule(5, sched, [(vc, nc, 100), (va, na, 100), (vb, nb, 300)])
+    assert res1.leaders_epoch == 5
+    assert res1.leaders_slot0 == 160
+    assert res1.leaders_slot_cnt == 32
+    assert res1.leaders_sched_cnt == 32
+    assert res1.slot_leaders.len() == 8
+    assert res1.leader_pub_cnt >= 1 && res1.leader_pub_cnt <= 3
+    // Order-independent determinism
+    assert std.bytes.eq(res1.hash, res2.hash)
+    for i in 0u64..8 {
+        assert res1.slot_leaders[i] == res2.slot_leaders[i]
+    }
+    // 4-slot rotation lookup invariant
+    assert res1.leader_at(0) == res1.leader_at(3)
+    assert res1.leader_at(4) == res1.leader_at(7)
+    // Different epoch yields different schedule hash
+    let res_other = compute_leader_schedule(6, sched, [(va, na, 100), (vb, nb, 300), (vc, nc, 100)])
+    assert !std.bytes.eq(res1.hash, res_other.hash)
+}
+
+// ---------------------------------------------------------------------------
+// 6. `EpochInflationAccountState` & `BLSPubkeyToRankMap` Tests
+// ---------------------------------------------------------------------------
+
+test "footer_vote_reward_epoch_inflation_and_bls_rank_map" {
+    // The 49 bytes of mainnet's `vote_reward_account` at slot 488013500.
+    let raw = ftr_test_unhex("50cf95bca0370000809706000000000069040000000000000155e037bda537000080970600000000006804000000000000")
+    let .Some(inf) = decode_epoch_inflation_state(raw) else { assert false; return }
+    assert inf.current.max_possible_validator_reward == 61_163_498_229_584u64
+    assert inf.current.slots_per_epoch == 432_000u64
+    assert inf.current.epoch == 1_129u64
+    let .Some(prev) = inf.prev else { assert false; return }
+    assert prev.max_possible_validator_reward == 61_184_983_687_253u64
+    assert prev.slots_per_epoch == 432_000u64
+    assert prev.epoch == 1_128u64
+    assert std.bytes.eq(encode_epoch_inflation_state(inf), raw)
+
+    // BLSPubkeyToRankMap filtering & sorting:
+    let pk1 = ftr_test_bls_pk(1)
+    let pk2 = ftr_test_bls_pk(2)
+    let pk3 = ftr_test_bls_pk(3)
+    let pk4 = ftr_test_bls_pk(4)
+    let bad_bls: [u8; 48] = [0x01u8; 48] // not valid compressed G1 point
+
+    let votes: Vec<ManifestVoteAccount> = [
+        // Valid, stake 500, pk2 (0xa5...)
+        ManifestVoteAccount { vote_pubkey: ftr_test_key(1), node_pubkey: ftr_test_key(101), stake: 500, bls_pubkey: .Some(pk2), commission_bps: 0, block_revenue_collector: SYSTEM, inflation_rewards_collector: SYSTEM },
+        // Valid, stake 500, pk3 (0x89... < 0xa5...) -> MUST rank BEFORE pk2 on tie-break!
+        ManifestVoteAccount { vote_pubkey: ftr_test_key(2), node_pubkey: ftr_test_key(102), stake: 500, bls_pubkey: .Some(pk3), commission_bps: 0, block_revenue_collector: SYSTEM, inflation_rewards_collector: SYSTEM },
+        // Zero stake -> excluded
+        ManifestVoteAccount { vote_pubkey: ftr_test_key(3), node_pubkey: ftr_test_key(103), stake: 0, bls_pubkey: .Some(pk1), commission_bps: 0, block_revenue_collector: SYSTEM, inflation_rewards_collector: SYSTEM },
+        // Invalid BLS point -> excluded
+        ManifestVoteAccount { vote_pubkey: ftr_test_key(4), node_pubkey: ftr_test_key(104), stake: 999, bls_pubkey: .Some(bad_bls), commission_bps: 0, block_revenue_collector: SYSTEM, inflation_rewards_collector: SYSTEM },
+        // Duplicate BLS pubkey (pk1 appears twice) -> BOTH excluded!
+        ManifestVoteAccount { vote_pubkey: ftr_test_key(5), node_pubkey: ftr_test_key(105), stake: 900, bls_pubkey: .Some(pk1), commission_bps: 0, block_revenue_collector: SYSTEM, inflation_rewards_collector: SYSTEM },
+        ManifestVoteAccount { vote_pubkey: ftr_test_key(6), node_pubkey: ftr_test_key(106), stake: 800, bls_pubkey: .Some(pk1), commission_bps: 0, block_revenue_collector: SYSTEM, inflation_rewards_collector: SYSTEM },
+        // Duplicate node_pubkey (key 107 appears twice with distinct valid BLS keys? Wait: pk4 used once, share node 107 with another!)
+        ManifestVoteAccount { vote_pubkey: ftr_test_key(7), node_pubkey: ftr_test_key(107), stake: 700, bls_pubkey: .Some(pk4), commission_bps: 0, block_revenue_collector: SYSTEM, inflation_rewards_collector: SYSTEM },
+        ManifestVoteAccount { vote_pubkey: ftr_test_key(8), node_pubkey: ftr_test_key(107), stake: 600, bls_pubkey: .Some(pk3), commission_bps: 0, block_revenue_collector: SYSTEM, inflation_rewards_collector: SYSTEM },
+    ]
+    // Wait: entry 8 also shares pk3 with entry 2, so test node_pubkey dup cleanly without reusing pk3!
+    let votes2: Vec<ManifestVoteAccount> = [
+        votes[0],
+        votes[1],
+        votes[2],
+        votes[3],
+        votes[4],
+        votes[5],
+        // Node 107 duplicated on two entries with distinct valid BLS keys -> wait, pk4 + pk1? pk1 is already dup, so test node 101 dup separately!
+        ManifestVoteAccount { vote_pubkey: ftr_test_key(9), node_pubkey: ftr_test_key(109), stake: 1_000, bls_pubkey: .Some(pk4), commission_bps: 0, block_revenue_collector: SYSTEM, inflation_rewards_collector: SYSTEM },
+    ]
+    let rm = build_bls_rank_map(votes2)
+    // Survivors: entry 9 (stake 1000, pk4), entry 2 (stake 500, pk3 = 0x89..), entry 1 (stake 500, pk2 = 0xa5..)
+    assert rm.entries.len() == 3
+    assert rm.total_stake == 2_000
+    assert rm.entries[0].vote_pubkey == ftr_test_key(9)
+    assert rm.entries[1].vote_pubkey == ftr_test_key(2)
+    assert rm.entries[2].vote_pubkey == ftr_test_key(1)
+
+    // Duplicate node_pubkey excludes BOTH entries even when BLS keys are distinct.
+    let node_dup_votes: Vec<ManifestVoteAccount> = [
+        ManifestVoteAccount { vote_pubkey: ftr_test_key(10), node_pubkey: ftr_test_key(200), stake: 400, bls_pubkey: .Some(pk1), commission_bps: 0, block_revenue_collector: SYSTEM, inflation_rewards_collector: SYSTEM },
+        ManifestVoteAccount { vote_pubkey: ftr_test_key(11), node_pubkey: ftr_test_key(200), stake: 300, bls_pubkey: .Some(pk2), commission_bps: 0, block_revenue_collector: SYSTEM, inflation_rewards_collector: SYSTEM },
+        ManifestVoteAccount { vote_pubkey: ftr_test_key(12), node_pubkey: ftr_test_key(201), stake: 200, bls_pubkey: .Some(pk3), commission_bps: 0, block_revenue_collector: SYSTEM, inflation_rewards_collector: SYSTEM },
+    ]
+    let rm2 = build_bls_rank_map(node_dup_votes)
+    assert rm2.entries.len() == 1 && rm2.entries[0].vote_pubkey == ftr_test_key(12) && rm2.total_stake == 200
+}
+
+// ---------------------------------------------------------------------------
+// 7. `apply_alpenglow_vote_certs` Exact Math, Migration Marker & Edge-Case Tests
+// ---------------------------------------------------------------------------
+
+test "footer_apply_alpenglow_vote_certs_full_lifecycle_and_edge_cases" {
+    let store = ftr_test_store_with_sysvars()
+
+    // Setup 3 validators + 1 non-V4 validator + 1 separate leader vote account.
+    // Use mainnet-scale denominator (> 2^64): slots_per_epoch = 432_000, total_stake = 400_000_000_000_000_000!
+    // denom = 432_000 * 4e17 = 1.728e23 > u64::MAX (1.844e19)!
+    // max_possible_validator_reward = 432_000 * 1001 = 432_432_000 ->
+    // Wait: let max_possible_validator_reward = 432_000 * 1_000_000 = 432_000_000_000?
+    // Choose exact numbers giving an ODD reward_lamports so we verify odd lamport goes to leader!
+    // slots_per_epoch = 432_000, total_stake = 400_000_000_000_000_000 (4e17)
+    // v1 stake = 200_000_000_000_000_000 (50%), v2 stake = 150_000_000_000_000_000 (37.5%), v3 (V3 non-V4) = 50_000_000_000_000_000 (12.5%)
+    // Pick max_possible_validator_reward = 432_000 * 2_002 = 864_864_000:
+    //   v1: (432_000 * 2002 * 2e17) / (432_000 * 4e17) = 1001 (ODD!) -> validator = 500, leader = 501!
+    //   v2: (432_000 * 2002 * 1.5e17) / (432_000 * 4e17) = 750 -> validator = 375, leader = 375!
+    //   v3 (V3, skipped!): MUST NOT contribute to leader_reward -> total leader_reward = 501 + 375 = 876!
+    let v1 = ftr_test_key(0x51)
+    let v2 = ftr_test_key(0x52)
+    let v3_nonv4 = ftr_test_key(0x53)
+    let leader_v = ftr_test_key(0x54)
+    let n1 = ftr_test_key(0x61)
+    let n2 = ftr_test_key(0x62)
+    let n3 = ftr_test_key(0x63)
+    let nl = ftr_test_key(0x64)
+
+    let pk1 = ftr_test_bls_pk(1)
+    let pk2 = ftr_test_bls_pk(2)
+    let pk3 = ftr_test_bls_pk(3)
+
+    // Write EpochInflationAccountState at VOTE_REWARD_ACCOUNT_ADDR for current_epoch = 10 (== migration_epoch!).
+    let inf_state = EpochInflationAccountState {
+        current: EpochInflationState { max_possible_validator_reward: 864_864_000u64, slots_per_epoch: 432_000u64, epoch: 10u64 },
+        prev: .None,
+    }
+    store.put(VOTE_REWARD_ACCOUNT_ADDR, Account { owner: SYSTEM, lamports: 1_000_000, data: encode_epoch_inflation_state(inf_state), executable: false })
+
+    // Seed v1 with 64 existing tower epoch_credits (tests 64-entry cap + AG_MIGRATION_EPOCH_CREDIT marker + dirty tail zeroing!)
+    let v1_credits: Vec<(u64, u64, u64)> = []
+    for e in 0u64..64 {
+        v1_credits.push((e, (e + 1) * 10, e * 10))
+    }
+    let v1_data = ftr_test_make_vote_v4(n1, .Some(pk1), 0, [(1, 1_000, 5)], .Some(990), v1_credits, 1_000, 1_700_000_000, 3762, true)
+    store.put(v1, Account { owner: VOTE, lamports: 50_000_000, data: move v1_data, executable: false })
+
+    let v2_data = ftr_test_make_vote_v4(n2, .Some(pk2), 0, [], .None, [], 0, 0, 3762, false)
+    store.put(v2, Account { owner: VOTE, lamports: 50_000_000, data: move v2_data, executable: false })
+
+    // v3 is VoteStateV3 (tag = 2) -> MUST be silently skipped AND not add to leader_reward!
+    store.put(v3_nonv4, Account { owner: VOTE, lamports: 50_000_000, data: ftr_test_make_vote_v3(n3, 1_000, 1_700_000_000, 3762), executable: false })
+
+    // leader_v is NOT a cert signer -> MUST only get credits (no votes/root/timestamp overwrite!).
+    let lv_data = ftr_test_make_vote_v4(nl, .None, 0, [(2, 999, 3)], .Some(950), [(9, 100, 50)], 999, 1_700_000_005, 3762, false)
+    store.put(leader_v, Account { owner: VOTE, lamports: 50_000_000, data: move lv_data, executable: false })
+
+    let stakes = ManifestEpochStakes {
+        epoch: 10,
+        total_stake: 400_000_000_000_000_000u64,
+        votes: [
+            ManifestVoteAccount { vote_pubkey: v1, node_pubkey: n1, stake: 200_000_000_000_000_000u64, bls_pubkey: .Some(pk1), commission_bps: 0, block_revenue_collector: n1, inflation_rewards_collector: v1 },
+            ManifestVoteAccount { vote_pubkey: v2, node_pubkey: n2, stake: 150_000_000_000_000_000u64, bls_pubkey: .Some(pk2), commission_bps: 0, block_revenue_collector: n2, inflation_rewards_collector: v2 },
+            ManifestVoteAccount { vote_pubkey: v3_nonv4, node_pubkey: n3, stake: 50_000_000_000_000_000u64, bls_pubkey: .Some(pk3), commission_bps: 0, block_revenue_collector: n3, inflation_rewards_collector: v3_nonv4 },
+        ],
+    }
+
+    // Ranks sorted by stake DESC: rank 0 = v1 (50%), rank 1 = v2 (37.5%), rank 2 = v3_nonv4 (12.5%).
+    // Slot = 1020, reward_slot = 1012 (1012 + 8 == 1020 > migration_slot 1000), final_slot = 1019.
+    // Fast finalization by ranks [0, 1] = 87.5% >= 80%!
+    // Notar reward cert by ranks [0, 1, 2] (includes non-V4 rank 2!).
+    let block_ns: i64 = 1_700_000_100_000_000_000i64
+    let footer = BlockFooter {
+        bank_hash: [0u8; 32],
+        block_producer_time_nanos: block_ns.cast_unsigned(),
+        block_user_agent: [],
+        block_final_cert: .Some(FooterFinalizationCert {
+            slot: 1019,
+            block_id: ftr_test_key(0xaa),
+            final_aggregate: FooterVotesAggregate { signature: [0u8; 96], bitmap: ftr_test_encode_b2(3, [0, 1]) },
+            notar_aggregate: .None,
+        }),
+        skip_reward_cert: .None,
+        notar_reward_cert: .Some(FooterNotarRewardCert {
+            slot: 1012,
+            block_id: ftr_test_key(0xbb),
+            signature: [0u8; 96],
+            bitmap: ftr_test_encode_b2(3, [0, 1, 2]),
+        }),
+    }
+
+    let res = apply_alpenglow_vote_certs(
+        mut store, 1020, 10, 10, 1000, leader_v, block_ns, 400_000_000, footer, stakes, stakes, false, 0,
+    )
+    let .Ok(cnt) = res else { assert false; return }
+    assert cnt == 3 // v1, v2, leader_v (v3_nonv4 silently skipped!)
+
+    // Verify v1: exact padded length 3762, zeroed tail, root_slot=1019, votes=[(0, 1019, 1)],
+    // 64 capped epoch_credits ending with [AG_MIGRATION_EPOCH_CREDIT, (10, 640 + 500, 640)]!
+    let .Some(v1_after) = store.account(v1) else { assert false; return }
+    assert v1_after.data.len() == 3762
+    assert v1_after.data[3761] == 0u8 // dirty 0xaa tail zeroed by serialize_padded!
+    let .Some(d1) = vrw_decode_v4(v1_after.data) else { assert false; return }
+    assert d1.root_slot == .Some(1019u64)
+    assert d1.votes.len() == 1 && d1.votes[0].slot == 1019 && d1.votes[0].confirmation_count == 1 && d1.votes[0].latency == 0
+    assert d1.epoch_credits.len() == 64
+    let last_ec1 = d1.epoch_credits[63]
+    let mark_ec1 = d1.epoch_credits[62]
+    assert mark_ec1.epoch == std.u64.MAX && mark_ec1.credits == std.u64.MAX && mark_ec1.prev_credits == std.u64.MAX
+    assert last_ec1.epoch == 10 && last_ec1.prev_credits == 640 && last_ec1.credits == 1_140 // 640 + 500
+
+    // Verify v2: root=1019, credits=[MARKER, (10, 375, 0)].
+    let .Some(v2_after) = store.account(v2) else { assert false; return }
+    let .Some(d2) = vrw_decode_v4(v2_after.data) else { assert false; return }
+    assert d2.root_slot == .Some(1019u64)
+    assert d2.epoch_credits.len() == 2
+    assert d2.epoch_credits[0].epoch == std.u64.MAX
+    assert d2.epoch_credits[1].epoch == 10 && d2.epoch_credits[1].credits == 375 && d2.epoch_credits[1].prev_credits == 0
+
+    // Verify leader_v: credits += 501 + 375 = 876 (NOT including skipped v3!), votes/root/timestamp UNTOUCHED!
+    let .Some(lv_after) = store.account(leader_v) else { assert false; return }
+    let .Some(dl) = vrw_decode_v4(lv_after.data) else { assert false; return }
+    assert dl.root_slot == .Some(950u64)
+    assert dl.votes.len() == 1 && dl.votes[0].slot == 999 && dl.votes[0].confirmation_count == 3
+    assert dl.last_timestamp_slot == 999 && dl.last_timestamp_val == 1_700_000_005i64
+    assert dl.epoch_credits.len() == 3
+    assert dl.epoch_credits[1].epoch == std.u64.MAX
+    assert dl.epoch_credits[2].epoch == 10 && dl.epoch_credits[2].prev_credits == 100 && dl.epoch_credits[2].credits == 976
+
+    // Verify leader-also-signer case: run slot 1021 with leader_vote == v1!
+    let footer2 = BlockFooter {
+        bank_hash: [0u8; 32],
+        block_producer_time_nanos: (block_ns + 400_000_000i64).cast_unsigned(),
+        block_user_agent: [],
+        block_final_cert: .None,
+        skip_reward_cert: .Some(FooterSkipRewardCert {
+            slot: 1013,
+            signature: [0u8; 96],
+            bitmap: ftr_test_encode_b2(3, [0]),
+        }),
+        notar_reward_cert: .None,
+    }
+    let .Ok(cnt2) = apply_alpenglow_vote_certs(
+        mut store, 1021, 10, 10, 1000, v1, block_ns + 400_000_000i64, 400_000_000, footer2, stakes, stakes, false, 0,
+    ) else { assert false; return }
+    assert cnt2 == 1
+    let .Some(v1_after2) = store.account(v1) else { assert false; return }
+    let .Some(d1_2) = vrw_decode_v4(v1_after2.data) else { assert false; return }
+    // v1 gets BOTH validator_reward (500) AND leader_reward (501) = +1001 -> 1140 + 1001 = 2141!
+    assert d1_2.epoch_credits[63].credits == 2_141
+
+    // Reject < 80% fast finalization cert (rank 0 alone = 50% < 80%) and invalid reward slot!
+    let bad_fast = BlockFooter {
+        bank_hash: [0u8; 32],
+        block_producer_time_nanos: block_ns.cast_unsigned(),
+        block_user_agent: [],
+        block_final_cert: .Some(FooterFinalizationCert {
+            slot: 1020,
+            block_id: ftr_test_key(0xaa),
+            final_aggregate: FooterVotesAggregate { signature: [0u8; 96], bitmap: ftr_test_encode_b2(3, [0]) },
+            notar_aggregate: .None,
+        }),
+        skip_reward_cert: .None,
+        notar_reward_cert: .None,
+    }
+    assert apply_alpenglow_vote_certs(mut store, 1022, 10, 10, 1000, v1, block_ns, 400_000_000, bad_fast, stakes, stakes, false, 0) is .Err(_)
+
+    let bad_rslot = BlockFooter {
+        bank_hash: [0u8; 32],
+        block_producer_time_nanos: block_ns.cast_unsigned(),
+        block_user_agent: [],
+        block_final_cert: .None,
+        skip_reward_cert: .Some(FooterSkipRewardCert {
+            slot: 1010, // 1010 + 8 != 1022
+            signature: [0u8; 96],
+            bitmap: ftr_test_encode_b2(3, [0]),
+        }),
+        notar_reward_cert: .None,
+    }
+    assert apply_alpenglow_vote_certs(mut store, 1022, 10, 10, 1000, v1, block_ns, 400_000_000, bad_rslot, stakes, stakes, false, 0) is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// 8. Real Cryptographic BLS12-381 G2 Hash-to-Curve & Aggregate Verify Tests
+// ---------------------------------------------------------------------------
+
+test "footer_bls_hash_to_g2_and_aggregate_signature_verification" {
+    let pk1 = ftr_test_bls_pk(1) // 1 * G1
+    let pk2 = ftr_test_bls_pk(2) // 2 * G1
+
+    // 1. Verify hash_to_g2_pop produces a valid prime-order G2 point on curve & in subgroup.
+    let msg = b"alpenglow-bls-verify-test"
+    let hm = bls_hash_to_g2_pop(msg)
+    assert bls_g2_valid(hm, false)
+
+    // 2. For sk1 = 1: sig1 = 1 * H(msg). For sk2 = 2: sig2 = 2 * H(msg).
+    //    Aggregated signature for {pk1, pk2} is sig_agg = 3 * H(msg).
+    let sig1_comp = ftr_test_compress_g2_be(hm)
+    assert bls_verify_aggregate_sig(msg, sig1_comp, [pk1])
+    assert !bls_verify_aggregate_sig(b"wrong-msg", sig1_comp, [pk1])
+    assert !bls_verify_aggregate_sig(msg, sig1_comp, [pk2])
+
+    let .Some(hm2) = bls_g2_sum(hm, hm, false, false) else { assert false; return }
+    let .Some(hm3) = bls_g2_sum(hm2, hm, false, false) else { assert false; return }
+    let sig_agg_comp = ftr_test_compress_g2_be(hm3)
+    assert bls_verify_aggregate_sig(msg, sig_agg_comp, [pk1, pk2])
+
+    // Tampered signature byte fails pairing check.
+    let bad_sig = sig_agg_comp
+    bad_sig[95] = bad_sig[95] ^ 0x01u8
+    assert !bls_verify_aggregate_sig(msg, bad_sig, [pk1, pk2])
+
+    // 3. End-to-end `apply_alpenglow_vote_certs` with `verify_bls: true` on real signed Notar + FinalizeFast certs!
+    let store = ftr_test_store_with_sysvars()
+    let v1 = ftr_test_key(0x71)
+    let v2 = ftr_test_key(0x72)
+    let n1 = ftr_test_key(0x81)
+    let n2 = ftr_test_key(0x82)
+    let inf_state = EpochInflationAccountState {
+        current: EpochInflationState { max_possible_validator_reward: 432_000_000u64, slots_per_epoch: 432_000u64, epoch: 1u64 },
+        prev: .None,
+    }
+    store.put(VOTE_REWARD_ACCOUNT_ADDR, Account { owner: SYSTEM, lamports: 1_000_000, data: encode_epoch_inflation_state(inf_state), executable: false })
+    store.put(v1, Account { owner: VOTE, lamports: 50_000_000, data: ftr_test_make_vote_v4(n1, .Some(pk1), 0, [], .None, [], 0, 0, 3762, false), executable: false })
+    store.put(v2, Account { owner: VOTE, lamports: 50_000_000, data: ftr_test_make_vote_v4(n2, .Some(pk2), 0, [], .None, [], 0, 0, 3762, false), executable: false })
+
+    let stakes = ManifestEpochStakes {
+        epoch: 1,
+        total_stake: 1_000u64,
+        votes: [
+            ManifestVoteAccount { vote_pubkey: v1, node_pubkey: n1, stake: 600u64, bls_pubkey: .Some(pk1), commission_bps: 0, block_revenue_collector: n1, inflation_rewards_collector: v1 },
+            ManifestVoteAccount { vote_pubkey: v2, node_pubkey: n2, stake: 400u64, bls_pubkey: .Some(pk2), commission_bps: 0, block_revenue_collector: n2, inflation_rewards_collector: v2 },
+        ],
+    }
+
+    let shred_ver: u16 = 50093u16
+    let f_bid = ftr_test_key(0x91)
+    let r_bid = ftr_test_key(0x92)
+
+    // Sign VotePayloadToSign::Notar for fast finalization (slot 209, both pk1 & pk2 -> 3 * H(payload)).
+    let f_msg = vrw_payload_notar(209, f_bid, shred_ver)
+    let f_hm = bls_hash_to_g2_pop(f_msg)
+    let .Some(f_hm2) = bls_g2_sum(f_hm, f_hm, false, false) else { assert false; return }
+    let .Some(f_hm3) = bls_g2_sum(f_hm2, f_hm, false, false) else { assert false; return }
+    let f_sig = ftr_test_compress_g2_be(f_hm3)
+
+    // Sign VotePayloadToSign::Notar for notar reward cert (slot 202, pk1 alone -> 1 * H(payload)).
+    let r_msg = vrw_payload_notar(202, r_bid, shred_ver)
+    let r_sig = ftr_test_compress_g2_be(bls_hash_to_g2_pop(r_msg))
+
+    let signed_footer = BlockFooter {
+        bank_hash: [0u8; 32],
+        block_producer_time_nanos: 1_700_000_200_000_000_000u64,
+        block_user_agent: [],
+        block_final_cert: .Some(FooterFinalizationCert {
+            slot: 209,
+            block_id: f_bid,
+            final_aggregate: FooterVotesAggregate { signature: f_sig, bitmap: ftr_test_encode_b2(2, [0, 1]) },
+            notar_aggregate: .None,
+        }),
+        skip_reward_cert: .None,
+        notar_reward_cert: .Some(FooterNotarRewardCert {
+            slot: 202,
+            block_id: r_bid,
+            signature: r_sig,
+            bitmap: ftr_test_encode_b2(2, [0]),
+        }),
+    }
+
+    let .Ok(n_upd) = apply_alpenglow_vote_certs(
+        mut store, 210, 1, 0, 100, v2, 1_700_000_200_000_000_000i64, 400_000_000, signed_footer, stakes, stakes, true, shred_ver,
+    ) else { assert false; return }
+    assert n_upd == 2
+
+    // Wrong shred_version MUST fail BLS verification!
+    assert apply_alpenglow_vote_certs(
+        mut store, 210, 1, 0, 100, v2, 1_700_000_200_000_000_000i64, 400_000_000, signed_footer, stakes, stakes, true, shred_ver + 1u16,
+    ) is .Err(_)
+}

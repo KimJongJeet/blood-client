@@ -1,0 +1,515 @@
+/// Store-held memory accounting, non-rewardable Stake
+/// account eviction, and 60-second cooldown-gated bounded memory pressure eviction.
+///
+/// Replaces `/proc/self/statm` RSS-triggered per-block full-store scans with:
+///   1. Exact Store-held byte accounting (`lre_store_held_bytes` and O(1) `LreStoreMemoryTracker`),
+///      which remains accurate even after `Store.settle()` resets `store.weight` to `0` and drops
+///      immediately upon eviction regardless of OS allocator RSS retention.
+///   2. Consensus-safe non-rewardable Stake classification (`lre_stake_is_evictable`,
+///      `lre_is_protected_account_v2`) so undelegated, zero-stake, `act == deact` (non-bootstrap),
+///      and fully cooled-down deactivated Stake accounts can be evicted while active, warming-up,
+///      deactivating, cooling-down, and bootstrap stakes stay protected.
+///   3. Cooldown-gated pressure eviction (`LrePressureEvictGate`, `lre_evict_accounts_bounded`,
+///      `lre_evict_accounts_bounded_tracked`) running full-store pressure eviction at most once
+///      per `LRE_PRESSURE_EVICT_COOLDOWN_NS` (60 seconds), falling back to O(1)-bounded
+///      incremental idle scans on all other ticks while preserving `store.lthash` invariance.
+///
+/// 100% pure Blood 0.0.28. All private symbols are prefixed with `lmem_` / `LMEM_` / `Lmem`.
+namespace svm
+
+// ---------------------------------------------------------------------------
+// 1. Public Constants
+// ---------------------------------------------------------------------------
+
+/// Minimum interval between full-store memory-pressure scans (60 seconds: at most once per minute).
+pub const LRE_PRESSURE_EVICT_COOLDOWN_NS: u64 = 60_000_000_000
+
+/// Conservative per-entry memory overhead estimate in bytes covering `Store.kept` (`Kept`),
+/// `Store.places`, `last_used_ns`, `last_changed_slot`, and `LreHttpMirrorState.mirror`.
+pub const LRE_STORE_ENTRY_OVERHEAD_BYTES: u64 = 512
+
+// ---------------------------------------------------------------------------
+// 2. Store-Held Memory Accounting (Independent of `/proc/self/statm` & `Store.settle`)
+// ---------------------------------------------------------------------------
+
+/// Sums exact live `Account.data` bytes currently held inside `store`.
+/// Unlike `store.weight` (which `Store.settle()` zeroes after snapshot seeding and which can
+/// undercount when seeded accounts are removed), this always reflects actual held account data.
+pub fn lre_compute_store_data_bytes(store: Store) -> u64 {
+    let total: u64 = 0
+    for i in 0..store.kept.len() {
+        let dlen = store.kept[i].account.data.len()
+        if dlen > 0 && store.place(store.kept[i].key) == i {
+            total = total.saturating_add(dlen)
+        }
+    }
+    total
+}
+
+/// Sums decoded SBPF program bytecode (`text`) and rodata (`data`) bytes held in `store.programs`.
+pub fn lre_compute_store_program_bytes(store: Store) -> u64 {
+    let total: u64 = 0
+    for i in 0..store.programs.len() {
+        let text_b = store.programs[i].program.text.len().saturating_mul(8)
+        let data_b = store.programs[i].program.data.len()
+        total = total.saturating_add(text_b).saturating_add(data_b)
+    }
+    total
+}
+
+/// Returns total logical memory bytes currently held by `store`:
+/// exact live `Account.data` bytes + loaded program bytes +
+/// `store.len() * LRE_STORE_ENTRY_OVERHEAD_BYTES`.
+///
+/// Counts what the store actually holds rather than process RSS (`/proc/self/statm`), so
+/// evicting accounts immediately lowers the reported byte total.
+pub fn lre_store_held_bytes(store: Store) -> u64 {
+    let data_bytes = lre_compute_store_data_bytes(store)
+    let prog_bytes = lre_compute_store_program_bytes(store)
+    let entry_bytes = store.len().saturating_mul(LRE_STORE_ENTRY_OVERHEAD_BYTES)
+    data_bytes.saturating_add(prog_bytes).saturating_add(entry_bytes)
+}
+
+/// O(1) incremental mirror of `lre_store_held_bytes(store)` for per-block hot paths.
+/// Seed once via `LreStoreMemoryTracker.from_store(store)` after snapshot load/settle, then
+/// maintain incrementally via `on_insert`, `on_update`, `on_remove`, `sync_programs`, or `resync`.
+@derive(Eq, Show)
+pub struct LreStoreMemoryTracker {
+    live_accounts: u64 = 0
+    account_data_bytes: u64 = 0
+    program_bytes: u64 = 0
+}
+
+/// Initializes an exact `LreStoreMemoryTracker` from `store` in a single pass.
+pub fn LreStoreMemoryTracker.from_store(store: Store) -> LreStoreMemoryTracker {
+    LreStoreMemoryTracker {
+        live_accounts: store.len(),
+        account_data_bytes: lre_compute_store_data_bytes(store),
+        program_bytes: lre_compute_store_program_bytes(store),
+    }
+}
+
+/// Re-synchronizes all tracked counters exactly from `store`.
+pub fn LreStoreMemoryTracker.resync(mut t: LreStoreMemoryTracker, store: Store) {
+    t.live_accounts = store.len()
+    t.account_data_bytes = lre_compute_store_data_bytes(store)
+    t.program_bytes = lre_compute_store_program_bytes(store)
+}
+
+/// Refreshes loaded program bytecode/rodata bytes from `store.programs`.
+pub fn LreStoreMemoryTracker.sync_programs(mut t: LreStoreMemoryTracker, store: Store) {
+    t.program_bytes = lre_compute_store_program_bytes(store)
+}
+
+/// Records insertion of one new key into `store` with `data_len` bytes of `Account.data`.
+pub fn LreStoreMemoryTracker.on_insert(mut t: LreStoreMemoryTracker, data_len: u64) {
+    t.live_accounts = t.live_accounts.saturating_add(1)
+    t.account_data_bytes = t.account_data_bytes.saturating_add(data_len)
+}
+
+/// Records an in-place data-length change on an already-known key in `store`.
+pub fn LreStoreMemoryTracker.on_update(mut t: LreStoreMemoryTracker, old_data_len: u64, new_data_len: u64) {
+    if new_data_len >= old_data_len {
+        t.account_data_bytes = t.account_data_bytes.saturating_add(new_data_len - old_data_len)
+    } else {
+        t.account_data_bytes = t.account_data_bytes.saturating_sub(old_data_len - new_data_len)
+    }
+}
+
+/// Records removal/eviction of one key from `store` that previously held `old_data_len` data bytes.
+pub fn LreStoreMemoryTracker.on_remove(mut t: LreStoreMemoryTracker, old_data_len: u64) {
+    t.live_accounts = t.live_accounts.saturating_sub(1)
+    t.account_data_bytes = t.account_data_bytes.saturating_sub(old_data_len)
+}
+
+/// Returns current store-held bytes in O(1), matching `lre_store_held_bytes(store)`.
+pub fn LreStoreMemoryTracker.held_bytes(t: view LreStoreMemoryTracker) -> u64 {
+    t.account_data_bytes
+        .saturating_add(t.program_bytes)
+        .saturating_add(t.live_accounts.saturating_mul(LRE_STORE_ENTRY_OVERHEAD_BYTES))
+}
+
+// ---------------------------------------------------------------------------
+// 3. Non-Rewardable Stake Classification & Account Protection v2
+// ---------------------------------------------------------------------------
+
+/// Returns the safe stake-eviction epoch horizon.
+/// During the ~508-block partitioned-rewards distribution window at the start of `current_epoch`
+/// (`rewards_active == true`), stakes that deactivated in `current_epoch - 1` still earned
+/// rewards for `current_epoch - 1` and remain queued for payout; using `current_epoch - 1`
+/// keeps them protected until distribution finishes.
+pub fn lre_stake_evict_epoch(current_epoch: u64, rewards_active: bool) -> u64 {
+    if rewards_active { current_epoch.saturating_sub(1) } else { current_epoch }
+}
+
+/// Returns `true` ONLY when a `STAKE_PROGRAM_ID` account CANNOT earn a reward or contribute
+/// non-zero effective/activating/deactivating stake to `StakeHistory` at `current_epoch` or
+/// any future epoch (unless mutated by a future transaction, which fetches it from the door first).
+///
+/// Evictable cases:
+///   - `acc.lamports == 0` (closed)
+///   - `decode_stake_account_delegation(acc.data)` is `.None` (Uninitialized tag 0, Initialized
+///     undelegated tag 1, RewardsPool tag 3, or `< 197` bytes)
+///   - `del.stake == 0`
+///   - `del.activation_epoch == del.deactivation_epoch` (excluding genesis/bootstrap stakes where
+///     `activation_epoch == std.u64.MAX`)
+///   - `del.deactivation_epoch < current_epoch` AND `stake_history` covers `del.deactivation_epoch`
+///     AND `stake_activating_and_deactivating_v2` yields `(effective == 0, activating == 0, deactivating == 0)`.
+///
+/// All active, warming-up, currently-deactivating (`deactivation_epoch >= current_epoch`),
+/// still-cooling-down, and genesis/bootstrap stakes return `false` (protected).
+pub fn lre_stake_is_evictable(
+    acc: view Account,
+    current_epoch: u64,
+    stake_history: view StakeHistoryData,
+    new_rate_epoch: Option<u64>,
+) -> bool {
+    if acc.lamports == 0 { return true }
+    if acc.owner != STAKE_PROGRAM_ID { return false }
+    let .Some(del) = decode_stake_account_delegation(acc.data) else {
+        return true
+    }
+    if del.stake == 0 { return true }
+    if del.activation_epoch == del.deactivation_epoch && del.activation_epoch != std.u64.MAX {
+        return true
+    }
+    if del.deactivation_epoch < current_epoch {
+        // Conservative guard: never assume cooldown completed if `stake_history` is missing
+        // or has not yet recorded `del.deactivation_epoch`.
+        if stake_history.entries.is_empty() || del.deactivation_epoch > stake_history.entries[0].epoch {
+            return false
+        }
+        let st = stake_activating_and_deactivating_v2(del, current_epoch, stake_history, new_rate_epoch)
+        return st.effective == 0 && st.activating == 0 && st.deactivating == 0
+    }
+    false
+}
+
+/// Account protection predicate v2:
+///   - For `STAKE_PROGRAM_ID` accounts: returns `!lre_stake_is_evictable(...)` EVEN IF `key`
+///     was previously added to `protected_set` during the background Stake sweep.
+///   - For all non-Stake accounts: protects keys in `protected_set` as well as every account
+///     owned by `VOTE`, `FEATURE_PROGRAM_ID`, `SYSVAR`, or `NATIVE_LOADER`.
+pub fn lre_is_protected_account_v2(
+    key: Key,
+    acc: view Account,
+    protected_set: view std.SecureMap<Key, bool>,
+    current_epoch: u64,
+    stake_history: view StakeHistoryData,
+    new_rate_epoch: Option<u64>,
+) -> bool {
+    let o = acc.owner
+    if o == STAKE_PROGRAM_ID {
+        return !lre_stake_is_evictable(acc, current_epoch, stake_history, new_rate_epoch)
+    }
+    if protected_set.contains(key) { return true }
+    o == VOTE || o == FEATURE_PROGRAM_ID || o == SYSVAR || o == NATIVE_LOADER
+}
+
+// ---------------------------------------------------------------------------
+// 4. Cooldown Gate for Full Memory-Pressure Eviction
+// ---------------------------------------------------------------------------
+
+/// Cooldown gate preventing full-store memory-pressure scans from running more than once per
+/// `cooldown_ns` (default `LRE_PRESSURE_EVICT_COOLDOWN_NS = 60s`), even when protected accounts
+/// keep held memory above `max_memory_bytes`.
+pub struct LrePressureEvictGate {
+    last_pressure_ns: u64 = 0
+    cooldown_ns: u64 = LRE_PRESSURE_EVICT_COOLDOWN_NS
+    pressure_runs: u64 = 0
+}
+
+/// Creates a fresh `LrePressureEvictGate` with the given cooldown duration in nanoseconds.
+pub fn LrePressureEvictGate.new(cooldown_ns: u64 = LRE_PRESSURE_EVICT_COOLDOWN_NS) -> LrePressureEvictGate {
+    LrePressureEvictGate {
+        last_pressure_ns: 0,
+        cooldown_ns,
+        pressure_runs: 0,
+    }
+}
+
+/// Returns `true` iff `max_memory_bytes > 0`, `held_bytes > max_memory_bytes`, and either no
+/// pressure scan has run yet or at least `g.cooldown_ns` nanoseconds have elapsed since the last run.
+pub fn LrePressureEvictGate.should_run(
+    g: view LrePressureEvictGate,
+    now_ns: u64,
+    held_bytes: u64,
+    max_memory_bytes: u64,
+) -> bool {
+    if max_memory_bytes == 0 || held_bytes <= max_memory_bytes { return false }
+    if g.pressure_runs == 0 && g.last_pressure_ns == 0 { return true }
+    now_ns.saturating_sub(g.last_pressure_ns) >= g.cooldown_ns
+}
+
+/// Records that a full memory-pressure scan ran at `now_ns`.
+pub fn LrePressureEvictGate.record_run(mut g: LrePressureEvictGate, now_ns: u64) {
+    g.last_pressure_ns = now_ns
+    g.pressure_runs = g.pressure_runs.saturating_add(1)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Cooldown-Gated Bounded Eviction (Full Pressure + O(1) Incremental Idle)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct LmemEvictCand {
+    key: Key
+    used_ns: u64
+    bytes_est: u64
+}
+
+priv fn lmem_collect_pressure_evictions(
+    store: Store,
+    now_ns: u64,
+    evict_idle_secs: u64,
+    max_memory_bytes: u64,
+    held_bytes: u64,
+    last_door_exact_slot: u64,
+    current_epoch: u64,
+    stake_history: view StakeHistoryData,
+    new_rate_epoch: Option<u64>,
+    protected_set: view std.SecureMap<Key, bool>,
+    last_used_ns: view std.SecureMap<Key, u64>,
+    last_changed_slot: view std.SecureMap<Key, u64>,
+) -> Vec<Key> {
+    let idle_ns = evict_idle_secs.saturating_mul(1_000_000_000)
+    let to_evict: Vec<Key> = []
+    let freed_est: u64 = 0
+    let pressure_cands: Vec<LmemEvictCand> = []
+
+    for i in 0..store.kept.len() {
+        let k = store.kept[i].key
+        if store.place(k) != i { continue }
+        let acc: view Account = store.kept[i].account
+        if lre_is_protected_account_v2(k, acc, protected_set, current_epoch, stake_history, new_rate_epoch) {
+            continue
+        }
+        let chg = last_changed_slot.get_cloned(k) ?? store.kept[i].changed
+        if chg > last_door_exact_slot { continue }
+        let used = last_used_ns.get_cloned(k) ?? 0u64
+        let est = acc.data.len().saturating_add(LRE_STORE_ENTRY_OVERHEAD_BYTES)
+        if now_ns.saturating_sub(used) >= idle_ns {
+            to_evict.push(k)
+            freed_est = freed_est.saturating_add(est)
+        } else {
+            pressure_cands.push(LmemEvictCand { key: k, used_ns: used, bytes_est: est })
+        }
+    }
+
+    if held_bytes.saturating_sub(freed_est) > max_memory_bytes && !pressure_cands.is_empty() {
+        let target_mem = (max_memory_bytes / 100).saturating_mul(85)
+        pressure_cands.sort_by({ a, b =>
+            if a.used_ns < b.used_ns { .Less }
+            else if a.used_ns > b.used_ns { .Greater }
+            else { .Equal }
+        })
+        for cand in pressure_cands {
+            if held_bytes.saturating_sub(freed_est) <= target_mem { break }
+            to_evict.push(cand.key)
+            freed_est = freed_est.saturating_add(cand.bytes_est)
+        }
+    }
+
+    to_evict
+}
+
+priv fn lmem_collect_incremental_idle_evictions(
+    store: Store,
+    now_ns: u64,
+    evict_idle_secs: u64,
+    last_door_exact_slot: u64,
+    current_epoch: u64,
+    stake_history: view StakeHistoryData,
+    new_rate_epoch: Option<u64>,
+    protected_set: view std.SecureMap<Key, bool>,
+    last_used_ns: view std.SecureMap<Key, u64>,
+    last_changed_slot: view std.SecureMap<Key, u64>,
+    mut cursor: u64,
+    max_scan: u64,
+    max_evict: u64,
+) -> Vec<Key> {
+    let total = store.kept.len()
+    if total == 0 || max_scan == 0 || max_evict == 0 { return [] }
+    let idle_ns = evict_idle_secs.saturating_mul(1_000_000_000)
+    let to_evict: Vec<Key> = []
+    let scanned: u64 = 0
+    let budget = std.num.min(total, max_scan)
+    let pos = if cursor < total { cursor } else { 0u64 }
+    while scanned < budget && to_evict.len() < max_evict {
+        let k = store.kept[pos].key
+        if store.place(k) == pos {
+            let acc: view Account = store.kept[pos].account
+            if !lre_is_protected_account_v2(k, acc, protected_set, current_epoch, stake_history, new_rate_epoch) {
+                let chg = last_changed_slot.get_cloned(k) ?? store.kept[pos].changed
+                if chg <= last_door_exact_slot {
+                    let used = last_used_ns.get_cloned(k) ?? 0u64
+                    if now_ns.saturating_sub(used) >= idle_ns {
+                        to_evict.push(k)
+                    }
+                }
+            }
+        }
+        pos += 1
+        if pos >= total { pos = 0 }
+        scanned += 1
+    }
+    cursor = pos
+    to_evict
+}
+
+priv fn lmem_apply_evictions(
+    mut store: Store,
+    evict_keys: [Key],
+    mut protected_set: std.SecureMap<Key, bool>,
+    mut last_used_ns: std.SecureMap<Key, u64>,
+    mut last_changed_slot: std.SecureMap<Key, u64>,
+) {
+    if evict_keys.is_empty() { return }
+    let was_track = store.track_lthash
+    store.track_lthash = false
+    for k in evict_keys {
+        store.remove(k)
+        let _ = protected_set.remove(k)
+        let _ = last_used_ns.remove(k)
+        let _ = last_changed_slot.remove(k)
+    }
+    store.track_lthash = was_track
+}
+
+/// Cooldown-gated bounded memory & idle eviction using `lre_is_protected_account_v2` and
+/// store-held bytes (`held_bytes`, never `/proc/self/statm` RSS):
+///   - Triggers a full pressure scan ONLY when `gate.should_run(now_ns, held_bytes, max_memory_bytes)`
+///     returns `true`, immediately calling `gate.record_run(now_ns)` so pressure eviction runs
+///     at most once per `gate.cooldown_ns` (default 60s).
+///   - On all other ticks (below cap OR inside cooldown), runs an O(1)-bounded incremental idle
+///     scan inspecting at most `max_scan` entries from `cursor` and evicting at most `max_evict`
+///     eligible accounts (including non-rewardable Stake accounts).
+///   - Disables `store.track_lthash` during removal so `store.lthash` stays strictly invariant,
+///     and removes evicted keys from `protected_set`, `last_used_ns`, and `last_changed_slot`.
+pub fn lre_evict_accounts_bounded(
+    mut store: Store,
+    now_ns: u64,
+    evict_idle_secs: u64,
+    max_memory_bytes: u64,
+    held_bytes: u64,
+    last_door_exact_slot: u64,
+    current_epoch: u64,
+    stake_history: view StakeHistoryData,
+    new_rate_epoch: Option<u64>,
+    mut gate: LrePressureEvictGate,
+    mut protected_set: std.SecureMap<Key, bool>,
+    mut last_used_ns: std.SecureMap<Key, u64>,
+    mut last_changed_slot: std.SecureMap<Key, u64>,
+    mut cursor: u64,
+    max_scan: u64,
+    max_evict: u64,
+) -> Vec<Key> {
+    let to_evict = if gate.should_run(now_ns, held_bytes, max_memory_bytes) {
+        gate.record_run(now_ns)
+        lmem_collect_pressure_evictions(
+            store,
+            now_ns,
+            evict_idle_secs,
+            max_memory_bytes,
+            held_bytes,
+            last_door_exact_slot,
+            current_epoch,
+            stake_history,
+            new_rate_epoch,
+            protected_set,
+            last_used_ns,
+            last_changed_slot,
+        )
+    } else {
+        lmem_collect_incremental_idle_evictions(
+            store,
+            now_ns,
+            evict_idle_secs,
+            last_door_exact_slot,
+            current_epoch,
+            stake_history,
+            new_rate_epoch,
+            protected_set,
+            last_used_ns,
+            last_changed_slot,
+            mut cursor,
+            max_scan,
+            max_evict,
+        )
+    }
+    lmem_apply_evictions(mut store, to_evict, mut protected_set, mut last_used_ns, mut last_changed_slot)
+    to_evict
+}
+
+/// Same as `lre_evict_accounts_bounded`, while also maintaining an O(1) `LreStoreMemoryTracker`
+/// in lockstep (`tracker.on_remove(old_data_len)` before each `store.remove(k)`) and reading
+/// `held_bytes` directly from `tracker.held_bytes()`.
+pub fn lre_evict_accounts_bounded_tracked(
+    mut store: Store,
+    now_ns: u64,
+    evict_idle_secs: u64,
+    max_memory_bytes: u64,
+    mut tracker: LreStoreMemoryTracker,
+    last_door_exact_slot: u64,
+    current_epoch: u64,
+    stake_history: view StakeHistoryData,
+    new_rate_epoch: Option<u64>,
+    mut gate: LrePressureEvictGate,
+    mut protected_set: std.SecureMap<Key, bool>,
+    mut last_used_ns: std.SecureMap<Key, u64>,
+    mut last_changed_slot: std.SecureMap<Key, u64>,
+    mut cursor: u64,
+    max_scan: u64,
+    max_evict: u64,
+) -> Vec<Key> {
+    let held_bytes = tracker.held_bytes()
+    let to_evict = if gate.should_run(now_ns, held_bytes, max_memory_bytes) {
+        gate.record_run(now_ns)
+        lmem_collect_pressure_evictions(
+            store,
+            now_ns,
+            evict_idle_secs,
+            max_memory_bytes,
+            held_bytes,
+            last_door_exact_slot,
+            current_epoch,
+            stake_history,
+            new_rate_epoch,
+            protected_set,
+            last_used_ns,
+            last_changed_slot,
+        )
+    } else {
+        lmem_collect_incremental_idle_evictions(
+            store,
+            now_ns,
+            evict_idle_secs,
+            last_door_exact_slot,
+            current_epoch,
+            stake_history,
+            new_rate_epoch,
+            protected_set,
+            last_used_ns,
+            last_changed_slot,
+            mut cursor,
+            max_scan,
+            max_evict,
+        )
+    }
+    if to_evict.is_empty() { return [] }
+    let was_track = store.track_lthash
+    store.track_lthash = false
+    for k in to_evict {
+        let place = store.place(k)
+        if place != NO_PLACE {
+            let old_len = store.kept[place].account.data.len()
+            store.remove(k)
+            tracker.on_remove(old_len)
+        }
+        let _ = protected_set.remove(k)
+        let _ = last_used_ns.remove(k)
+        let _ = last_changed_slot.remove(k)
+    }
+    store.track_lthash = was_track
+    to_evict
+}

@@ -1,0 +1,732 @@
+/// Comprehensive unit, persistence, extractor, and latency tests for `svm/live_rewards.blood`
+/// (`POST /replay/rewards/<epoch>`).
+///
+/// All private helpers are prefixed `lrwt_` / `LRWT_` to avoid collisions across `namespace svm`.
+namespace svm
+
+priv fn lrwt_key(tag: u8, n: u64) -> Key {
+    let buf: [u8; 10] = [0u8; 10]
+    buf[0] = 0x52u8
+    buf[1] = tag
+    std.bytes.store_u64_le_slice(mut buf, 2, n)
+    Key { bytes: std.crypto.sha256(buf) }
+}
+
+priv fn lrwt_sip() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x6c, 0x72, 0x77, 0x74, 0x5f, 0x74, 0x65, 0x73,
+        0x74, 0x5f, 0x6b, 0x65, 0x79, 0x00, 0x01, 0x02,
+    ])
+}
+
+priv fn lrwt_make_stake_account(lamports: u64, voter: Key, stake_amt: u64) -> Account {
+    let data = Vec.filled<u8>(200, 0u8)
+    data.put_u32_le(0, 2u32) // StakeStateV2::Stake
+    let del = StakeDelegationState {
+        voter_pubkey: voter,
+        stake: stake_amt,
+        activation_epoch: 100,
+        deactivation_epoch: std.u64.MAX,
+        warmup_cooldown_rate_bits: 0x3fd0_0000_0000_0000u64,
+        credits_observed: 500,
+        flags: 0u8,
+    }
+    let _ = update_stake_account_bytes(mut data, del)
+    Account { owner: STAKE_PROGRAM_ID, lamports, data: move data, executable: false }
+}
+
+priv fn lrwt_make_vote_snap(vote_pk: Key, comm_bps: u16) -> EpochVoteSnapshot {
+    EpochVoteSnapshot {
+        vote_pubkey: vote_pk,
+        node_pubkey: lrwt_key(99, 1),
+        stake: 1_000_000,
+        lamports: 5_000_000,
+        commission_bps: comm_bps,
+        inflation_rewards_collector: vote_pk,
+        block_revenue_collector: vote_pk,
+        block_revenue_commission_bps: 0,
+        pending_delegator_rewards: 0,
+        has_bls_pubkey: true,
+        is_v4: true,
+        epoch_credits: [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Path & Body Parser Tests
+// ---------------------------------------------------------------------------
+
+test "live_rewards parse_replay_rewards_path parses valid paths and rejects malformed ones" {
+    assert parse_replay_rewards_path(b"/replay/rewards/1129") == .Some(1129u64)
+    assert parse_replay_rewards_path(b"/replay/rewards/0") == .Some(0u64)
+    assert parse_replay_rewards_path(b"/replay/rewards/1129?format=json&debug=1") == .Some(1129u64)
+    assert parse_replay_rewards_path(b"/replay/rewards/18446744073709551615") == .Some(std.u64.MAX)
+
+    // Invalid paths
+    assert parse_replay_rewards_path(b"/replay/rewards") is .None
+    assert parse_replay_rewards_path(b"/replay/rewards/") is .None
+    assert parse_replay_rewards_path(b"/replay/rewards/?foo=1") is .None
+    assert parse_replay_rewards_path(b"/replay/rewards/1129/") is .None
+    assert parse_replay_rewards_path(b"/replay/rewards/1129/extra") is .None
+    assert parse_replay_rewards_path(b"/replay/rewards/-1") is .None
+    assert parse_replay_rewards_path(b"/replay/rewards/+1129") is .None
+    assert parse_replay_rewards_path(b"/replay/rewards/abc") is .None
+    assert parse_replay_rewards_path(b"/replay/rewards/1129x") is .None
+    assert parse_replay_rewards_path(b"/replay/rewards/99999999999999999999999") is .None
+    assert parse_replay_rewards_path(b"/replay/accounts") is .None
+    assert parse_replay_rewards_path(b"/replay/blocks/1129") is .None
+    assert parse_replay_rewards_path(b"") is .None
+}
+
+test "live_rewards parse_rewards_bin_filename and parse_replay_rewards_body" {
+    assert parse_rewards_bin_filename("rewards-1129.bin") == .Some(1129u64)
+    assert parse_rewards_bin_filename("rewards-0.bin") == .Some(0u64)
+    assert parse_rewards_bin_filename("rewards-1129.bin.tmp") is .None
+    assert parse_rewards_bin_filename(".rewards-1129.bin.tmp.999") is .None
+    assert parse_rewards_bin_filename("rewards-01129.bin") is .None
+    assert parse_rewards_bin_filename("rewards-.bin") is .None
+    assert parse_rewards_bin_filename("rewards-abc.bin") is .None
+    assert parse_rewards_bin_filename("other-1129.bin") is .None
+
+    let k1 = lrwt_key(1, 1)
+    let k2 = lrwt_key(1, 2)
+    let body = "${k1.text()}\r\n  \n\t${k2.text()}  \n"
+    match parse_replay_rewards_body(std.bytes.of_str(body)) {
+        .Ok(parsed) => {
+            assert parsed.len() == 2
+            assert parsed[0] == k1
+            assert parsed[1] == k2
+        },
+        .Err(_) => assert false,
+    }
+
+    assert parse_replay_rewards_body(b"not-a-valid-key-0OIl\n") is .Err(_)
+
+    // Enforce max 1,000 addresses
+    let over = std.bytes.Bytes.with_capacity(50_000)
+    let i: u64 = 0
+    while i < 1_001 {
+        over.push_str(lrwt_key(2, i).text())
+        over.push_byte('\n')
+        i += 1
+    }
+    assert parse_replay_rewards_body(over.view_of()) is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// 2. JSON Formatting & Accumulation Tests
+// ---------------------------------------------------------------------------
+
+test "live_rewards format_replay_rewards_json writes exactly the documented fields" {
+    let store = LreEpochRewardsStore.new(3)
+    let vote_k = lrwt_key(10, 1)
+    let stake_k = lrwt_key(10, 2)
+    let custom_k = lrwt_key(10, 3)
+    let zero_k = lrwt_key(10, 4)
+    let miss_k = lrwt_key(10, 5)
+
+    // Unknown epoch returns effectiveSlot=0, complete=false, all nulls.
+    let unknown_raw = format_replay_rewards_json(store, 1129, [vote_k, stake_k])
+    let unknown_str = Vec.into_str(move unknown_raw) ?? ""
+    assert unknown_str == "{\"epoch\":1129,\"effectiveSlot\":0,\"complete\":false,\"rewards\":[null,null]}"
+
+    // Empty request on unknown epoch returns empty rewards array.
+    let empty_raw = format_replay_rewards_json(store, 1129, [])
+    let empty_str = Vec.into_str(move empty_raw) ?? ""
+    assert empty_str == "{\"epoch\":1129,\"effectiveSlot\":0,\"complete\":false,\"rewards\":[]}"
+
+    // Begin epoch 1129 at boundary slot 488_160_000 (complete_from_start = true, not finished yet).
+    store.begin_epoch(1129, 488_160_000, true)
+    store.record_batch(1129, [
+        EpochRewardRow {
+            address: vote_k,
+            amount: 500_000_000,
+            post_balance: 2_500_000_000,
+            effective_slot: 488_160_000,
+            commission: 5u8,
+        },
+        EpochRewardRow {
+            address: stake_k,
+            amount: 1_234_567,
+            post_balance: 100_002_282_880,
+            effective_slot: 488_160_042,
+            commission: 10u8,
+        },
+        // Shared custom collector receiving two separate commissions -> must accumulate amount and take latest post_balance!
+        EpochRewardRow {
+            address: custom_k,
+            amount: 100_000,
+            post_balance: 1_100_000,
+            effective_slot: 488_160_000,
+            commission: LRW_COMMISSION_NONE,
+        },
+        EpochRewardRow {
+            address: custom_k,
+            amount: 250_000,
+            post_balance: 1_350_000,
+            effective_slot: 488_160_000,
+            commission: LRW_COMMISSION_NONE,
+        },
+        // Zero-amount row must be skipped and return null!
+        EpochRewardRow {
+            address: zero_k,
+            amount: 0,
+            post_balance: 9_999_999,
+            effective_slot: 488_160_001,
+            commission: 0u8,
+        },
+    ])
+
+    // Before finish_epoch / mark_complete_in_memory, `complete` MUST be false.
+    let in_progress_raw = format_replay_rewards_json(store, 1129, [vote_k, miss_k])
+    let in_progress_str = Vec.into_str(move in_progress_raw) ?? ""
+    assert in_progress_str == "{\"epoch\":1129,\"effectiveSlot\":488160000,\"complete\":false,\"rewards\":[{\"amount\":\"500000000\",\"postBalance\":\"2500000000\",\"effectiveSlot\":488160000,\"commission\":5},null]}"
+
+    // Mark complete and verify full schema including string amount/postBalance, int effectiveSlot,
+    // int commission, null commission, zero-reward null, and absent-address null.
+    assert store.mark_complete_in_memory(1129)
+    let done_raw = format_replay_rewards_json(store, 1129, [vote_k, stake_k, custom_k, zero_k, miss_k])
+    let done_str = Vec.into_str(move done_raw) ?? ""
+    let expected = "{\"epoch\":1129,\"effectiveSlot\":488160000,\"complete\":true,\"rewards\":[{\"amount\":\"500000000\",\"postBalance\":\"2500000000\",\"effectiveSlot\":488160000,\"commission\":5},{\"amount\":\"1234567\",\"postBalance\":\"100002282880\",\"effectiveSlot\":488160042,\"commission\":10},{\"amount\":\"350000\",\"postBalance\":\"1350000\",\"effectiveSlot\":488160000,\"commission\":null},null,null]}"
+    assert done_str == expected
+}
+
+// ---------------------------------------------------------------------------
+// 3. Binary Codec & Persistence Round-Trip Tests (Last 3 Epochs + Restart)
+// ---------------------------------------------------------------------------
+
+test "live_rewards binary codec round-trip and corruption rejection" {
+    let k1 = lrwt_key(20, 1)
+    let k2 = lrwt_key(20, 2)
+    let store = LreEpochRewardsStore.new(3)
+    store.begin_epoch(1129, 488_160_000, true)
+    store.record_batch(1129, [
+        EpochRewardRow { address: k1, amount: 987_654_321_012, post_balance: 5_000_987_654_321, effective_slot: 488_160_000, commission: 0u8 },
+        EpochRewardRow { address: k2, amount: 42_000, post_balance: 10_042_000, effective_slot: 488_160_508, commission: LRW_COMMISSION_NONE },
+    ])
+    assert store.mark_complete_in_memory(1129)
+
+    let bin = encode_epoch_rewards_bin(store.epochs[0])
+    assert bin.len() == LRW_BIN_HEADER_BYTES + 2 * LRW_BIN_ROW_BYTES
+
+    let .Ok(dec) = decode_epoch_rewards_bin(bin) else { assert false; return }
+    assert dec.epoch == 1129
+    assert dec.effective_slot == 488_160_000
+    assert dec.complete
+    assert dec.complete_from_start
+    assert dec.len() == 2
+    assert dec.get(k1) == .Some(EpochRewardRow { address: k1, amount: 987_654_321_012, post_balance: 5_000_987_654_321, effective_slot: 488_160_000, commission: 0u8 })
+    assert dec.get(k2) == .Some(EpochRewardRow { address: k2, amount: 42_000, post_balance: 10_042_000, effective_slot: 488_160_508, commission: LRW_COMMISSION_NONE })
+
+    // Corrupt magic
+    let bad_magic = bin.clone()
+    bad_magic[0] = 'X'
+    assert decode_epoch_rewards_bin(bad_magic) is .Err(_)
+
+    // Corrupt version
+    let bad_ver = bin.clone()
+    bad_ver[6] = 2u8
+    assert decode_epoch_rewards_bin(bad_ver) is .Err(_)
+
+    // Corrupt complete byte
+    let bad_comp = bin.clone()
+    bad_comp[23] = 2u8
+    assert decode_epoch_rewards_bin(bad_comp) is .Err(_)
+
+    // Truncated body
+    assert decode_epoch_rewards_bin(bin.view_of()[0..bin.len() - 1]) is .Err(_)
+
+    // Invalid commission (e.g. 101)
+    let bad_comm = bin.clone()
+    bad_comm[LRW_BIN_HEADER_BYTES + 56] = 101u8
+    assert decode_epoch_rewards_bin(bad_comm) is .Err(_)
+}
+
+test "live_rewards persistence keeps only last 3 epochs across restart and survives exact values" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood-live-rewards-persist-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let stake_a = lrwt_key(30, 1)
+        let vote_b = lrwt_key(30, 2)
+
+        // Write 4 epochs directly on disk (`rewards-1127.bin` .. `rewards-1130.bin`) to verify
+        // `load_from_dir` selects and retains ONLY the newest 3 (`1128`, `1129`, `1130`).
+        let wide = LreEpochRewardsStore.new(4)
+        for ep in [1127u64, 1128u64, 1129u64, 1130u64] {
+            let boundary = ep * 432_000
+            wide.begin_epoch(ep, boundary, true)
+            wide.record_batch(ep, [
+                EpochRewardRow {
+                    address: stake_a,
+                    amount: ep * 1_000 + 7,
+                    post_balance: ep * 100_000 + 7,
+                    effective_slot: boundary + 17,
+                    commission: (ep % 100).to_u8(),
+                },
+                EpochRewardRow {
+                    address: vote_b,
+                    amount: ep * 500,
+                    post_balance: ep * 50_000,
+                    effective_slot: boundary,
+                    commission: LRW_COMMISSION_NONE,
+                },
+            ])
+            let .Ok(.Some(saved)) = wide.finish_epoch(ep, dir) else { assert false; return }
+            assert saved == "$dir/rewards-$ep.bin"
+        }
+
+        // Also drop an unrelated temp file to ensure `load_from_dir` ignores it.
+        std.sys.Fs.write("$dir/.rewards-1131.bin.tmp.12345", b"partial")?
+
+        assert (try std.sys.Fs.exists("$dir/rewards-1127.bin")) == .Ok(true)
+        assert (try std.sys.Fs.exists("$dir/rewards-1130.bin")) == .Ok(true)
+
+        // Reload into a fresh default store (`max_epochs = 3`).
+        let reloaded = LreEpochRewardsStore.new()
+        let count = reloaded.load_from_dir(dir)
+        assert count == 3u64
+        assert reloaded.epoch_count() == 3u64
+        assert reloaded.find_epoch(1127) is .None
+        assert reloaded.find_epoch(1128) is .Some(_)
+        assert reloaded.find_epoch(1129) is .Some(_)
+        assert reloaded.find_epoch(1130) is .Some(_)
+
+        // Disk pruning removed epoch 1127 while keeping 1128, 1129, 1130.
+        assert (try std.sys.Fs.exists("$dir/rewards-1127.bin")) == .Ok(false)
+        assert (try std.sys.Fs.exists("$dir/rewards-1128.bin")) == .Ok(true)
+        assert (try std.sys.Fs.exists("$dir/rewards-1129.bin")) == .Ok(true)
+        assert (try std.sys.Fs.exists("$dir/rewards-1130.bin")) == .Ok(true)
+
+        // Verify exact row fidelity survived restart for every retained epoch.
+        for ep in [1128u64, 1129u64, 1130u64] {
+            let boundary = ep * 432_000
+            let expected_a = EpochRewardRow {
+                address: stake_a,
+                amount: ep * 1_000 + 7,
+                post_balance: ep * 100_000 + 7,
+                effective_slot: boundary + 17,
+                commission: (ep % 100).to_u8(),
+            }
+            let expected_b = EpochRewardRow {
+                address: vote_b,
+                amount: ep * 500,
+                post_balance: ep * 50_000,
+                effective_slot: boundary,
+                commission: LRW_COMMISSION_NONE,
+            }
+            assert reloaded.get_row(ep, stake_a) == .Some(expected_a)
+            assert reloaded.get_row(ep, vote_b) == .Some(expected_b)
+        }
+
+        // Now finish epoch 1131 through `reloaded` (`max_epochs = 3`) and verify both memory and
+        // disk prune epoch 1128 automatically.
+        reloaded.begin_epoch(1131, 1131 * 432_000, true)
+        reloaded.record_batch(1131, [
+            EpochRewardRow {
+                address: stake_a,
+                amount: 999_999,
+                post_balance: 500_999_999,
+                effective_slot: 1131 * 432_000 + 3,
+                commission: 7u8,
+            },
+        ])
+        let .Ok(.Some(saved_1131)) = reloaded.finish_epoch(1131, dir) else { assert false; return }
+        assert saved_1131 == "$dir/rewards-1131.bin"
+        assert reloaded.epoch_count() == 3u64
+        assert reloaded.find_epoch(1128) is .None
+        assert reloaded.find_epoch(1129) is .Some(_)
+        assert reloaded.find_epoch(1130) is .Some(_)
+        assert reloaded.find_epoch(1131) is .Some(_)
+        assert (try std.sys.Fs.exists("$dir/rewards-1128.bin")) == .Ok(false)
+        assert (try std.sys.Fs.exists("$dir/rewards-1131.bin")) == .Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Mid-Paying Start Test (`complete_from_start = false`)
+// ---------------------------------------------------------------------------
+
+test "live_rewards mid-paying start stays incomplete and never overwrites a complete file" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood-live-rewards-midpay-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let k_early = lrwt_key(40, 1)
+        let k_late = lrwt_key(40, 2)
+
+        // Step 1: Write a complete `rewards-1129.bin` from a clean full run.
+        let clean = LreEpochRewardsStore.new(3)
+        clean.begin_epoch(1129, 488_160_000, true)
+        clean.record_batch(1129, [
+            EpochRewardRow { address: k_early, amount: 111_111, post_balance: 5_111_111, effective_slot: 488_160_001, commission: 5u8 },
+            EpochRewardRow { address: k_late, amount: 222_222, post_balance: 6_222_222, effective_slot: 488_160_508, commission: 5u8 },
+        ])
+        let .Ok(.Some(_)) = clean.finish_epoch(1129, dir) else { assert false; return }
+
+        // Step 2: Simulate a fresh run starting mid-paying (`complete_from_start = false`) that
+        // only observes the late partition (`k_late`).
+        let mid = LreEpochRewardsStore.new(3)
+        mid.begin_epoch(1129, 488_160_000, false)
+        mid.record_batch(1129, [
+            EpochRewardRow { address: k_late, amount: 222_222, post_balance: 6_222_222, effective_slot: 488_160_508, commission: 5u8 },
+        ])
+        // `finish_epoch` MUST keep `complete == false` and return `.Ok(.None)` without writing!
+        let .Ok(saved_opt) = mid.finish_epoch(1129, dir) else { assert false; return }
+        assert saved_opt is .None
+        assert !mid.mark_complete_in_memory(1129)
+
+        let mid_json = Vec.into_str(format_replay_rewards_json(mid, 1129, [k_early, k_late])) ?? ""
+        assert mid_json == "{\"epoch\":1129,\"effectiveSlot\":488160000,\"complete\":false,\"rewards\":[null,{\"amount\":\"222222\",\"postBalance\":\"6222222\",\"effectiveSlot\":488160508,\"commission\":5}]}"
+
+        // Step 3: Reloading from `dir` proves the original complete `rewards-1129.bin` was NOT overwritten!
+        let verify = LreEpochRewardsStore.new(3)
+        assert verify.load_from_dir(dir) == 1u64
+        assert verify.get_row(1129, k_early) == .Some(EpochRewardRow { address: k_early, amount: 111_111, post_balance: 5_111_111, effective_slot: 488_160_001, commission: 5u8 })
+        assert verify.get_row(1129, k_late) == .Some(EpochRewardRow { address: k_late, amount: 222_222, post_balance: 6_222_222, effective_slot: 488_160_508, commission: 5u8 })
+
+        // Calling `begin_epoch(1129, ..., false)` on a store that already has complete 1129 must NOT clobber it!
+        verify.begin_epoch(1129, 488_160_000, false)
+        assert verify.epochs[0].complete
+        assert verify.get_row(1129, k_early) is .Some(_)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Pure Row Extractors (`lrw_collect_vote_commission_rows` & `lrw_collect_partition_stake_rows`)
+// ---------------------------------------------------------------------------
+
+test "live_rewards extractors collect exact vote commission and stake+block reward rows from Store" {
+    let sip = lrwt_sip()
+    let store = Store.new(sip)
+
+    let vote_a = lrwt_key(50, 1)
+    let vote_b = lrwt_key(50, 2)
+    let custom_coll = lrwt_key(50, 3)
+    let bad_coll = lrwt_key(50, 4)
+    let stake_1 = lrwt_key(50, 10)
+    let stake_2 = lrwt_key(50, 11)
+    let stake_zero = lrwt_key(50, 12)
+    let stake_closed = lrwt_key(50, 13)
+
+    // Seed post-credit accounts into Store.
+    store.put_at(vote_a, Account { owner: VOTE, lamports: 5_500_000_000, data: Vec.filled<u8>(3762, 0u8), executable: false }, 488_160_000)
+    store.put_at(custom_coll, Account { owner: SYSTEM, lamports: 1_200_000_000, data: [], executable: false }, 488_160_000)
+    // Non-system custom collector (would have been rejected/burned by `begin_partitioned_rewards`).
+    store.put_at(bad_coll, Account { owner: TOKEN, lamports: 9_000_000, data: [], executable: false }, 488_160_000)
+
+    store.put_at(stake_1, lrwt_make_stake_account(100_002_282_880, vote_a, 100_000_000_000), 488_160_001)
+    store.put_at(stake_2, lrwt_make_stake_account(50_000_999_000, vote_b, 50_000_000_000), 488_160_001)
+    store.put_at(stake_zero, lrwt_make_stake_account(10_000_000_000, vote_a, 10_000_000_000), 488_160_001)
+    store.put_empty_at(stake_closed, 488_160_001)
+
+    // Delayed commission precedence: snapshot (550 bps -> 5%) overrides rewarded (800 bps) & dist (1000 bps).
+    // vote_b has commission_bps = 65535 -> null (255).
+    let comm_map = lrw_build_commission_bps_map(
+        [lrwt_make_vote_snap(vote_a, 550u16)],
+        [lrwt_make_vote_snap(vote_a, 800u16), lrwt_make_vote_snap(vote_b, LRW_COMMISSION_BPS_NONE)],
+        [lrwt_make_vote_snap(vote_a, 1000u16)],
+    )
+    assert lrw_commission_bps_to_pct(0u16) == 0u8
+    assert lrw_commission_bps_to_pct(550u16) == 5u8
+    assert lrw_commission_bps_to_pct(10_000u16) == 100u8
+    assert lrw_commission_bps_to_pct(LRW_COMMISSION_BPS_NONE) == LRW_COMMISSION_NONE
+
+    let comms: Vec<(Key, u64, u64, bool)> = [
+        (vote_a, 450_000_000, 0, true),
+        (custom_coll, 120_000_000, 0, false),
+        (bad_coll, 80_000_000, 0, false),        // non-system non-vote -> excluded
+        (INCINERATOR, 90_000_000, 0, false),     // incinerator -> excluded
+        (vote_b, 0, 0, true),                    // zero amount -> excluded
+    ]
+    let comm_rows = lrw_collect_vote_commission_rows(store, 488_160_000, comms, comm_map)
+    assert comm_rows.len() == 2
+    assert comm_rows[0] == EpochRewardRow {
+        address: vote_a,
+        amount: 450_000_000,
+        post_balance: 5_500_000_000,
+        effective_slot: 488_160_000,
+        commission: 5u8,
+    }
+    assert comm_rows[1] == EpochRewardRow {
+        address: custom_coll,
+        amount: 120_000_000,
+        post_balance: 1_200_000_000,
+        effective_slot: 488_160_000,
+        commission: LRW_COMMISSION_NONE,
+    }
+
+    let del_a = StakeDelegationState {
+        voter_pubkey: vote_a,
+        stake: 100_000_000_000,
+        activation_epoch: 100,
+        deactivation_epoch: std.u64.MAX,
+        warmup_cooldown_rate_bits: 0,
+        credits_observed: 501,
+        flags: 0,
+    }
+    let del_b = StakeDelegationState {
+        voter_pubkey: vote_b,
+        stake: 50_000_000_000,
+        activation_epoch: 100,
+        deactivation_epoch: std.u64.MAX,
+        warmup_cooldown_rate_bits: 0,
+        credits_observed: 501,
+        flags: 0,
+    }
+    let items: Vec<PartitionedStakeRewardItem> = [
+        // Both inflation stake_reward AND SIMD-0123 block_reward -> amount = sum!
+        PartitionedStakeRewardItem { stake_pubkey: stake_1, updated_delegation: del_a, stake_reward: 1_000_000, block_reward: 234_567 },
+        // Block reward only, commission_bps == 65535 -> commission == null!
+        PartitionedStakeRewardItem { stake_pubkey: stake_2, updated_delegation: del_b, stake_reward: 0, block_reward: 999_000 },
+        // Both zero -> omitted!
+        PartitionedStakeRewardItem { stake_pubkey: stake_zero, updated_delegation: del_a, stake_reward: 0, block_reward: 0 },
+        // Closed account (burned during distribution) -> omitted!
+        PartitionedStakeRewardItem { stake_pubkey: stake_closed, updated_delegation: del_a, stake_reward: 500_000, block_reward: 100_000 },
+    ]
+    let stake_rows = lrw_collect_partition_stake_rows(store, 488_160_001, items, comm_map)
+    assert stake_rows.len() == 2
+    assert stake_rows[0] == EpochRewardRow {
+        address: stake_1,
+        amount: 1_234_567,
+        post_balance: 100_002_282_880,
+        effective_slot: 488_160_001,
+        commission: 5u8,
+    }
+    assert stake_rows[1] == EpochRewardRow {
+        address: stake_2,
+        amount: 999_000,
+        post_balance: 50_000_999_000,
+        effective_slot: 488_160_001,
+        commission: LRW_COMMISSION_NONE,
+    }
+
+    // Verify zero-copy `lrw_collect_partition_rows_for_height` works even after `state.active = false`
+    // (final partition block).
+    let rt = EpochRewardsRuntimeState {
+        active: false,
+        distribution_starting_block_height: 100,
+        num_partitions: 2,
+        parent_blockhash: lrwt_key(50, 99),
+        rewards: move items,
+        partitioned: true,
+        partition_indices: [[0u64, 2u64], [1u64, 3u64]],
+    }
+    let p0 = lrw_collect_partition_rows_for_height(store, 488_160_001, 100, rt, comm_map)
+    assert p0.len() == 1 && p0[0].address == stake_1 && p0[0].amount == 1_234_567
+    store.put_at(stake_2, lrwt_make_stake_account(50_000_999_000, vote_b, 50_000_000_000), 488_160_002)
+    let p1 = lrw_collect_partition_rows_for_height(store, 488_160_002, 101, rt, comm_map)
+    assert p1.len() == 1 && p1[0].address == stake_2 && p1[0].amount == 999_000 && p1[0].effective_slot == 488_160_002
+    assert lrw_collect_partition_rows_for_height(store, 488_160_003, 102, rt, comm_map).is_empty()
+}
+
+test "live_rewards end-to-end with begin_partitioned_rewards and distribute_partitioned_epoch_rewards" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood-live-rewards-e2e-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let sip = lrwt_sip()
+        let store = Store.new(sip)
+        let boundary_slot: u64 = 488_160_000
+        let boundary_height: u64 = 1_000
+        let rewarded_epoch: u64 = 1129
+        let current_epoch: u64 = 1130
+        let schedule = EpochSchedule {
+            slots_per_epoch: 432_000,
+            leader_schedule_slot_offset: 432_000,
+            warmup: false,
+            first_normal_epoch: 0,
+            first_normal_slot: 0,
+        }
+        let parent_bh = lrwt_key(60, 1)
+        let vote_a = lrwt_key(60, 2)
+        let custom_ok = lrwt_key(60, 3)
+        let custom_subrent = lrwt_key(60, 4)
+        let stake_1 = lrwt_key(60, 10)
+        let stake_2 = lrwt_key(60, 11)
+        let stake_zero = lrwt_key(60, 12)
+
+        // Seed sysvars, V4 vote account (with 500_000 pending_delegator_rewards), collectors, and stakes.
+        let rent = RentSysvar.mainnet()
+        let _ = update_sysvar_account_with_rent(mut store, boundary_slot - 1, 0, RENT, RENT_BYTES, encode_rent(rent), false, rent)
+        store.put_empty_at(REWARDS, boundary_slot - 1)
+
+        let v4_data = Vec.filled<u8>(VOTE_STATE_V4_SIZE, 0u8)
+        v4_data.put_u32_le(0, 3u32)
+        v4_data.put_u64_le(136, 500_000u64) // pending_delegator_rewards swept during begin_partitioned_rewards
+        store.put_at(vote_a, Account { owner: VOTE, lamports: 10_000_000_000, data: move v4_data, executable: false }, boundary_slot - 1)
+        store.put_at(custom_ok, Account { owner: SYSTEM, lamports: 2_000_000_000, data: [], executable: false }, boundary_slot - 1)
+        // Below rent-exempt minimum (100 + 50 < 890_880) -> will be burned by begin_partitioned_rewards!
+        store.put_at(custom_subrent, Account { owner: SYSTEM, lamports: 100, data: [], executable: false }, boundary_slot - 1)
+
+        store.put_at(stake_1, lrwt_make_stake_account(100_000_000_000, vote_a, 99_000_000_000), boundary_slot - 1)
+        store.put_at(stake_2, lrwt_make_stake_account(50_000_000_000, vote_a, 49_000_000_000), boundary_slot - 1)
+        store.put_at(stake_zero, lrwt_make_stake_account(20_000_000_000, vote_a, 19_000_000_000), boundary_slot - 1)
+
+        let del1 = StakeDelegationState { voter_pubkey: vote_a, stake: 99_001_500_000, activation_epoch: 100, deactivation_epoch: std.u64.MAX, warmup_cooldown_rate_bits: 0, credits_observed: 501, flags: 0 }
+        let del2 = StakeDelegationState { voter_pubkey: vote_a, stake: 49_000_400_000, activation_epoch: 100, deactivation_epoch: std.u64.MAX, warmup_cooldown_rate_bits: 0, credits_observed: 501, flags: 0 }
+        let delz = StakeDelegationState { voter_pubkey: vote_a, stake: 19_000_000_000, activation_epoch: 100, deactivation_epoch: std.u64.MAX, warmup_cooldown_rate_bits: 0, credits_observed: 501, flags: 0 }
+
+        let calc = CalculatedEpochRewards {
+            point_value_rewards: 3_000_000,
+            point_value_points_hi: 0,
+            point_value_points_lo: 1,
+            commissions: [
+                (vote_a, 300_000, 0, true),
+                (custom_ok, 150_000, 0, false),
+                (custom_subrent, 50, 0, false),
+            ],
+            stake_rewards: [
+                PartitionedStakeRewardItem { stake_pubkey: stake_1, updated_delegation: del1, stake_reward: 1_500_000, block_reward: 300_000 },
+                PartitionedStakeRewardItem { stake_pubkey: stake_2, updated_delegation: del2, stake_reward: 400_000, block_reward: 200_000 },
+                PartitionedStakeRewardItem { stake_pubkey: stake_zero, updated_delegation: delz, stake_reward: 0, block_reward: 0 },
+            ],
+            total_stake_rewards_lamports: 1_900_000,
+        }
+        let reds = RewardEpochDelegatedStakesData { epoch: rewarded_epoch, entries: [(vote_a, 167_000_000_000)] }
+        let comm_map = lrw_build_commission_bps_map([lrwt_make_vote_snap(vote_a, 500u16)], [], [])
+
+        let (rt, _tot_rew, cap, _incin) = begin_partitioned_rewards(
+            mut store,
+            boundary_slot,
+            boundary_height,
+            current_epoch,
+            schedule,
+            parent_bh,
+            1u64, // stores_per_block = 1 -> 3 partitions!
+            calc,
+            reds,
+            [vote_a],
+            true,
+            true,
+            false,
+            1_000_000_000_000,
+        )
+        assert rt.active && rt.num_partitions == 3
+
+        let rw_store = LreEpochRewardsStore.new(3)
+        rw_store.begin_epoch(rewarded_epoch, boundary_slot, true)
+        let comm_rows = lrw_collect_vote_commission_rows(store, boundary_slot, calc.commissions, comm_map)
+        rw_store.record_batch(rewarded_epoch, comm_rows)
+
+        // Sub-rent collector was burned and NOT written at boundary_slot -> excluded!
+        assert rw_store.get_row(rewarded_epoch, custom_subrent) is .None
+        // Vote account balance reflects +300_000 commission AND -500_000 swept block rewards!
+        let vote_post = (store.account(vote_a) ?? Account { owner: SYSTEM, lamports: 0, data: [], executable: false }).lamports
+        assert vote_post == 9_999_800_000
+        assert rw_store.get_row(rewarded_epoch, vote_a) == .Some(EpochRewardRow {
+            address: vote_a,
+            amount: 300_000,
+            post_balance: 9_999_800_000,
+            effective_slot: boundary_slot,
+            commission: 5u8,
+        })
+
+        // Distribute all 3 partitions across 3 blocks and record each partition's rows.
+        let p: u64 = 0
+        while p < 3 {
+            let slot = boundary_slot + 1 + p
+            let bh = boundary_height + 1 + p
+            let was_active = rt.active
+            cap = distribute_partitioned_epoch_rewards(mut store, slot, bh, current_epoch, false, true, mut rt, cap)
+            let part_rows = lrw_collect_partition_rows_for_height(store, slot, bh, rt, comm_map)
+            rw_store.record_batch(rewarded_epoch, part_rows)
+            if was_active && !rt.active {
+                let .Ok(.Some(saved_path)) = rw_store.finish_epoch(rewarded_epoch, dir) else { assert false; return }
+                assert saved_path == "$dir/rewards-1129.bin"
+            }
+            p += 1
+        }
+        assert !rt.active
+
+        // Reload into a fresh store after simulated restart and verify JSON matches real Store balances!
+        let restarted = LreEpochRewardsStore.new(3)
+        assert restarted.load_from_dir(dir) == 1u64
+
+        let s1_post = (store.account(stake_1) ?? Account { owner: SYSTEM, lamports: 0, data: [], executable: false }).lamports
+        let s2_post = (store.account(stake_2) ?? Account { owner: SYSTEM, lamports: 0, data: [], executable: false }).lamports
+        assert s1_post == 100_001_800_000
+        assert s2_post == 50_000_600_000
+
+        let .Some(r1) = restarted.get_row(rewarded_epoch, stake_1) else { assert false; return }
+        let .Some(r2) = restarted.get_row(rewarded_epoch, stake_2) else { assert false; return }
+        assert r1.amount == 1_800_000 && r1.post_balance == s1_post && r1.commission == 5u8
+        assert r1.effective_slot >= boundary_slot + 1 && r1.effective_slot <= boundary_slot + 3
+        assert r2.amount == 600_000 && r2.post_balance == s2_post && r2.commission == 5u8
+        assert r2.effective_slot >= boundary_slot + 1 && r2.effective_slot <= boundary_slot + 3
+        assert restarted.get_row(rewarded_epoch, stake_zero) is .None
+        assert restarted.get_row(rewarded_epoch, custom_subrent) is .None
+
+        let json_out = Vec.into_str(format_replay_rewards_json(restarted, rewarded_epoch, [vote_a, custom_ok, custom_subrent, stake_1, stake_zero])) ?? ""
+        let expected_json = "{\"epoch\":1129,\"effectiveSlot\":488160000,\"complete\":true,\"rewards\":[{\"amount\":\"300000\",\"postBalance\":\"9999800000\",\"effectiveSlot\":488160000,\"commission\":5},{\"amount\":\"150000\",\"postBalance\":\"2000150000\",\"effectiveSlot\":488160000,\"commission\":null},null,{\"amount\":\"1800000\",\"postBalance\":\"100001800000\",\"effectiveSlot\":${r1.effective_slot},\"commission\":5},null]}"
+        assert json_out == expected_json
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Scale & Latency Test (10,000 rows + 1,000-address lookup < 5 ms)
+// ---------------------------------------------------------------------------
+
+test "live_rewards scale check: 10000 reward rows and 1000-address lookup completes under 5 ms" {
+    let store = LreEpochRewardsStore.new(3)
+    store.begin_epoch(1129, 488_160_000, true)
+
+    let batch: Vec<EpochRewardRow> = Vec.with_capacity(10_000)
+    let i: u64 = 0
+    while i < 10_000 {
+        batch.push(EpochRewardRow {
+            address: lrwt_key(70, i),
+            amount: 10_000 + i * 37,
+            post_balance: 50_000_000_000 + i * 1_000,
+            effective_slot: 488_160_001 + (i % 508),
+            commission: if i % 17 == 0 { LRW_COMMISSION_NONE } else { (i % 101).to_u8() },
+        })
+        i += 1
+    }
+    store.record_batch(1129, batch)
+    assert store.mark_complete_in_memory(1129)
+
+    // Mix 800 rewarded keys + 200 absent keys = 1,000-address request.
+    let req_keys: Vec<Key> = Vec.with_capacity(1_000)
+    let j: u64 = 0
+    while j < 800 {
+        req_keys.push(lrwt_key(70, j * 12))
+        j += 1
+    }
+    while j < 1_000 {
+        req_keys.push(lrwt_key(71, j))
+        j += 1
+    }
+
+    let t0 = std.perf.now_ns()
+    let json_bytes = format_replay_rewards_json(store, 1129, req_keys)
+    let elapsed_ns = std.perf.now_ns().saturating_sub(t0)
+
+    assert json_bytes.len() > 40_000
+    assert elapsed_ns < 5_000_000 // < 5 ms!
+
+    // Spot-check JSON validity via `std.json.Cursor` and verify entry count == 1,000.
+    let parsed_ok = try {
+        let c = std.json.Cursor.new(json_bytes)
+        let ep = c.field("epoch")?.as_u64()?
+        let eff = c.field("effectiveSlot")?.as_u64()?
+        let comp = c.field("complete")?.as_bool()?
+        let arr = c.field("rewards")?
+        let n: u64 = 0
+        let non_null: u64 = 0
+        let idx: u64 = 0
+        while idx < 1_000 {
+            let elem = arr.index(idx)?
+            if !(elem.kind()? is .Null) {
+                non_null += 1
+            }
+            n += 1
+            idx += 1
+        }
+        ep == 1129 && eff == 488_160_000 && comp && n == 1_000 && non_null == 800
+    }
+    assert parsed_ok == .Ok(true)
+}

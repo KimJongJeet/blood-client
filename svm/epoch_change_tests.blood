@@ -1,0 +1,1244 @@
+/// Comprehensive unit & integration tests for `svm/epoch_rewards.blood` and `svm/epoch_change.blood`:
+/// SipHash-1-3 partitioning, `StakeHistory` + Warmup/Cooldown v2, Float & SIMD-0607/0550 Integer Inflation,
+/// `SlotParamsArchive`, SIMD-0437/0438 Feature Activations, SIMD-0357 VAT Filtering & Burn,
+/// `RewardEpochDelegatedStakes` PDA/codec, SIMD-0123 Block Revenue Sharing, SIMD-0232 Custom Commission
+/// Collector, SIMD-0392 Rent Delegation Adjustment, SIMD-0599 Inert Eviction, Tower/Migration/Alpenglow
+/// `process_new_epoch`, and Multi-Block `distribute_partitioned_epoch_rewards` + Recalculation.
+namespace svm
+
+priv fn ect_eq<T: Eq>(a: T, b: T) {
+    assert a == b
+}
+
+priv fn ect_make_key(seed: u8) -> Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = seed
+    b[31] = seed ^ 0x5au8
+    Key { bytes: b }
+}
+
+priv fn ect_make_key_u64(lo: u64, hi_tag: u8) -> Key {
+    let b: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 8 {
+        b[i] = ((lo >> (i * 8)) & 0xffu64).to_u8()
+        i += 1
+    }
+    b[31] = hi_tag
+    Key { bytes: b }
+}
+
+priv fn ect_make_stake_bytes(
+    voter: Key,
+    stake: u64,
+    activation_epoch: u64,
+    deactivation_epoch: u64,
+    credits_observed: u64,
+) -> Vec<u8> {
+    let data = Vec.filled<u8>(200u64, 0u8)
+    data.put_u32_le(0, 2u32) // StakeStateV2::Stake
+    let i: u64 = 0
+    while i < 32 {
+        data[124 + i] = voter.bytes[i]
+        i += 1
+    }
+    data.put_u64_le(156, stake)
+    data.put_u64_le(164, activation_epoch)
+    data.put_u64_le(172, deactivation_epoch)
+    data.put_u64_le(180, 0x3fd0_0000_0000_0000u64) // 0.25f64 legacy field
+    data.put_u64_le(188, credits_observed)
+    data[196] = 0u8
+    data
+}
+
+priv fn ect_make_v4_vote_bytes(
+    node_pubkey: Key,
+    inflation_collector: Key,
+    commission_bps: u16,
+    pending_delegator_rewards: u64,
+    with_bls: bool,
+    epoch_credits: [VoteEpochCredit],
+) -> Vec<u8> {
+    let vs = VoteStateV4 {
+        node_pubkey,
+        authorized_withdrawer: node_pubkey,
+        inflation_rewards_collector: inflation_collector,
+        block_revenue_collector: node_pubkey,
+        inflation_rewards_commission_bps: commission_bps,
+        block_revenue_commission_bps: 10_000u16,
+        pending_delegator_rewards,
+        bls_pubkey_compressed: if with_bls { .Some([7u8; 48]) } else { .None },
+        votes: [],
+        root_slot: .None,
+        authorized_voters: [],
+        epoch_credits: [],
+        last_timestamp: VoteBlockTimestamp { slot: 0, timestamp: 0 },
+    }
+    for ec in epoch_credits { vs.epoch_credits.push(ec) }
+    encode_vote_state_v4(vs, VOTE_STATE_V4_SIZE) ?? []
+}
+
+priv fn ect_make_vote_snap(id: u8, stake: u64, lam: u64, pend: u64, bls: bool) -> EpochVoteSnapshot {
+    EpochVoteSnapshot {
+        vote_pubkey: ect_make_key(id),
+        node_pubkey: ect_make_key(id + 50),
+        stake,
+        lamports: lam,
+        commission_bps: 500,
+        inflation_rewards_collector: ect_make_key(id),
+        block_revenue_collector: ect_make_key(id + 50),
+        block_revenue_commission_bps: 10_000,
+        pending_delegator_rewards: pend,
+        has_bls_pubkey: bls,
+        is_v4: true,
+        epoch_credits: [],
+    }
+}
+
+priv fn ect_setup_base_store(schedule: EpochSchedule, rent: RentSysvar) -> Store {
+    let store = Store.new(std.crypto.SipKey.from_bytes([41; 16]))
+    store.track_lthash = true
+    store.put(
+        SCHEDULE,
+        Account { owner: SYSVAR, lamports: 1_000_000, data: encode_epoch_schedule(schedule), executable: false },
+    )
+    store.put(
+        RENT,
+        Account { owner: SYSVAR, lamports: 1_000_920, data: encode_rent(rent), executable: false },
+    )
+    let sh_empty = Vec.filled<u8>(STAKE_HISTORY_BYTES, 0u8)
+    store.put(
+        STAKE_HISTORY,
+        Account { owner: SYSVAR, lamports: 114_979_200, data: move sh_empty, executable: false },
+    )
+    store.read_sysvars()
+    store
+}
+
+// ---------------------------------------------------------------------------
+// 1. SipHash-1-3 & `epoch_rewards_partition_index`
+// ---------------------------------------------------------------------------
+
+test "epoch_change: siphash13 standard vectors and partition range" {
+    // Official Rust `siphasher 1.0.5` SipHasher13 test vectors (`k0 = 0x0706050403020100`, `k1 = 0x0f0e0d0c0b0a0908`)
+    let k0: u64 = 0x0706_0504_0302_0100u64
+    let k1: u64 = 0x0f0e_0d0c_0b0a_0908u64
+    ect_eq(siphash13(k0, k1, b""), 0xabac_0158_050f_c4dcu64)
+    let msg1: [u8; 1] = [0]
+    ect_eq(siphash13(k0, k1, msg1), 0xc9f4_9bf3_7d57_ca93u64)
+    let msg8: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+    ect_eq(siphash13(k0, k1, msg8), 0x3690_9511_8d29_9a8eu64)
+    let msg15: [u8; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    ect_eq(siphash13(k0, k1, msg15), 0xd320_d86d_2a51_9956u64)
+    let msg63 = Vec.with_capacity_u8(63)
+    let m: u64 = 0
+    while m < 63 {
+        msg63.push(m.to_u8())
+        m += 1
+    }
+    ect_eq(siphash13(k0, k1, msg63), 0x9d19_9062_b7bb_b3a8u64)
+
+    // Partition index invariants
+    let pbh = ect_make_key(1)
+    ect_eq(epoch_rewards_partition_index(pbh, ect_make_key(2), 1), 0)
+    ect_eq(epoch_rewards_partition_index(pbh, ect_make_key(2), 0), 0)
+
+    let seen: [u64; 8] = [0u64; 8]
+    let i: u64 = 0
+    while i < 200 {
+        let sk = ect_make_key_u64(i + 1, 0x33u8)
+        let p = epoch_rewards_partition_index(pbh, sk, 8)
+        assert(p < 8)
+        // Determinism check
+        ect_eq(p, epoch_rewards_partition_index(pbh, sk, 8))
+        seen[p] += 1
+        i += 1
+    }
+    // Every bucket receives hits across 200 keys
+    let b: u64 = 0
+    while b < 8 {
+        assert(seen[b] > 0)
+        b += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `StakeHistoryData` & Warmup/Cooldown v2
+// ---------------------------------------------------------------------------
+
+test "epoch_change: stake history codec, descending add, direct get, and 512 cap" {
+    let sh = StakeHistoryData.empty()
+    sh.add(10, StakeHistoryEntry { effective: 1000, activating: 100, deactivating: 50 })
+    sh.add(12, StakeHistoryEntry { effective: 1200, activating: 200, deactivating: 0 })
+    sh.add(11, StakeHistoryEntry { effective: 1100, activating: 150, deactivating: 25 })
+    // Overwrite existing epoch 11
+    sh.add(11, StakeHistoryEntry { effective: 1111, activating: 155, deactivating: 20 })
+
+    ect_eq(sh.entries.len(), 3)
+    ect_eq(sh.entries[0].epoch, 12)
+    ect_eq(sh.entries[1].epoch, 11)
+    ect_eq(sh.entries[2].epoch, 10)
+    ect_eq(sh.get(12), .Some(StakeHistoryEntry { effective: 1200, activating: 200, deactivating: 0 }))
+    ect_eq(sh.get(11), .Some(StakeHistoryEntry { effective: 1111, activating: 155, deactivating: 20 }))
+    ect_eq(sh.get(10), .Some(StakeHistoryEntry { effective: 1000, activating: 100, deactivating: 50 }))
+    ect_eq(sh.get(13), .None)
+    ect_eq(sh.get(9), .None)
+
+    // Codec roundtrip
+    let enc = encode_stake_history(sh)
+    let dec = decode_stake_history(enc)
+    ect_eq(dec.entries.len(), 3)
+    ect_eq(dec.get(11), sh.get(11))
+
+    // Verify 512 cap drops oldest epochs
+    let big = StakeHistoryData.empty()
+    let e: u64 = 0
+    while e < 520 {
+        big.add(e, StakeHistoryEntry { effective: e * 10, activating: 0, deactivating: 0 })
+        e += 1
+    }
+    ect_eq(big.entries.len(), STAKE_HISTORY_MAX_ENTRIES)
+    ect_eq(big.entries[0].epoch, 519)
+    ect_eq(big.entries[511].epoch, 8)
+    ect_eq(big.get(7), .None)
+}
+
+test "epoch_change: stake warmup and cooldown v2 original vs reduced rate" {
+    let voter = ect_make_key(10)
+    let sh = StakeHistoryData.empty()
+    // Epoch 5: cluster effective = 10_000, activating = 10_000
+    // Epoch 6: cluster effective = 12_500, activating = 7_500
+    sh.add(5, StakeHistoryEntry { effective: 10_000, activating: 10_000, deactivating: 0 })
+    sh.add(6, StakeHistoryEntry { effective: 12_500, activating: 7_500, deactivating: 0 })
+
+    // Bootstrap delegation (activation_epoch == u64::MAX) is immediately effective.
+    let boot = StakeDelegationState {
+        voter_pubkey: voter,
+        stake: 500,
+        activation_epoch: std.u64.MAX,
+        deactivation_epoch: std.u64.MAX,
+        warmup_cooldown_rate_bits: 0,
+        credits_observed: 0,
+        flags: 0,
+    }
+    ect_eq(stake_activating_and_deactivating_v2(boot, 5, sh, .None), StakeHistoryEntry { effective: 500, activating: 0, deactivating: 0 })
+
+    // Instant deactivate (activation == deactivation) has 0 effective & 0 activating (inert!).
+    let inst = StakeDelegationState {
+        voter_pubkey: voter,
+        stake: 500,
+        activation_epoch: 5,
+        deactivation_epoch: 5,
+        warmup_cooldown_rate_bits: 0,
+        credits_observed: 0,
+        flags: 0,
+    }
+    ect_eq(stake_activating_and_deactivating_v2(inst, 6, sh, .None), StakeHistoryEntry.zero())
+    assert(is_stake_delegation_inert(inst, 6, sh, .None))
+
+    // Normal warmup: stake = 1000 activated at epoch 5.
+    let del = StakeDelegationState {
+        voter_pubkey: voter,
+        stake: 1_000,
+        activation_epoch: 5,
+        deactivation_epoch: std.u64.MAX,
+        warmup_cooldown_rate_bits: 0,
+        credits_observed: 0,
+        flags: 0,
+    }
+    // At epoch 5: (0, 1000, 0)
+    ect_eq(stake_activating_and_deactivating_v2(del, 5, sh, .None), StakeHistoryEntry { effective: 0, activating: 1_000, deactivating: 0 })
+    // At epoch 6 with original 25% rate: 1000 * 10000 * 2500 / (10000 * 10000) = 250 effective, 750 activating.
+    ect_eq(stake_activating_and_deactivating_v2(del, 6, sh, .None), StakeHistoryEntry { effective: 250, activating: 750, deactivating: 0 })
+    // At epoch 6 with reduced 9% rate (new_rate_epoch = Some(6)): 1000 * 10000 * 900 / (10000 * 10000) = 90 effective, 910 activating.
+    ect_eq(stake_activating_and_deactivating_v2(del, 6, sh, .Some(6)), StakeHistoryEntry { effective: 90, activating: 910, deactivating: 0 })
+
+    // Cooldown test: fully active stake 1000 deactivating at epoch 10 with cluster effective=1000, deactivating=1000.
+    let sh_cool = StakeHistoryData.empty()
+    sh_cool.add(10, StakeHistoryEntry { effective: 1_000, activating: 0, deactivating: 1_000 })
+    let del_cool = StakeDelegationState {
+        voter_pubkey: voter,
+        stake: 1_000,
+        activation_epoch: 1,
+        deactivation_epoch: 10,
+        warmup_cooldown_rate_bits: 0,
+        credits_observed: 0,
+        flags: 0,
+    }
+    // At epoch 10: effective=1000, deactivating=1000
+    ect_eq(stake_activating_and_deactivating_v2(del_cool, 10, sh_cool, .None), StakeHistoryEntry { effective: 1_000, activating: 0, deactivating: 1_000 })
+    // At epoch 11 (25% cooldown): 250 deactivated -> 750 remaining effective/deactivating
+    ect_eq(stake_activating_and_deactivating_v2(del_cool, 11, sh_cool, .None), StakeHistoryEntry { effective: 750, activating: 0, deactivating: 750 })
+    // At epoch 11 (9% cooldown): 90 deactivated -> 910 remaining
+    ect_eq(stake_activating_and_deactivating_v2(del_cool, 11, sh_cool, .Some(11)), StakeHistoryEntry { effective: 910, activating: 0, deactivating: 910 })
+}
+
+// ---------------------------------------------------------------------------
+// 3. `SlotParamsArchive` & Float / SIMD-0607 / SIMD-0550 Integer Inflation
+// ---------------------------------------------------------------------------
+
+test "epoch_change: the years before the slots got shorter keep their length, as in mainnet's change to epoch 1130" {
+    let sched = EpochSchedule.without_warmup(432_000)
+    let active: Vec<FeatureActivation> = [
+        FeatureActivation { id: FEAT_PICO_INFLATION, slot: 57_456_000 },
+        FeatureActivation { id: FEAT_FULL_INFLATION_VOTE, slot: 64_800_004 },
+        FeatureActivation { id: FEAT_FULL_INFLATION_ENABLE, slot: 64_800_004 },
+        FeatureActivation { id: FEAT_SLOT_350MS, slot: 440_208_000 },
+        FeatureActivation { id: FEAT_SLOT_300MS, slot: 441_936_000 },
+        FeatureActivation { id: FEAT_SLOT_250MS, slot: 447_552_000 },
+        FeatureActivation { id: FEAT_SLOT_200MS, slot: 454_464_000 },
+    ]
+    let inflation = InflationParams { initial: 0.08, terminal: 0.015, taper: 0.15, foundation: 0.0, foundation_term: 0.0 }
+
+    // A snapshot of epoch 1129 says 200 ms. The history begins with the 400 ms of the genesis all the same.
+    let baseline = restored_baseline_ns_per_slot(active, sched, 488_159_554, 200_000_000)
+    assert baseline == 400_000_000
+    // Until the first shorter slot time is in effect (epoch 1020), what the snapshot says holds.
+    assert restored_baseline_ns_per_slot(active, sched, 440_639_999, 399_000_000) == 399_000_000
+    assert restored_baseline_ns_per_slot(active, sched, 440_640_000, 350_000_000) == 400_000_000
+
+    // At slot 488,160,000 the chain wrote 61,142.011373561 SOL into 3vJzniWALu2qGFJ1ZY6JD3Y2ZmA5zWqmVdDX7yBXHgu7: the most that epoch 1130 can
+    // pay. It counts all SOL there is, with the 61,064.670809389 SOL that epoch 1129 paid.
+    let capitalization: u64 = 640_157_763_215_222_768 + 61_064_670_809_389
+    let right = build_slot_params_archive(active, sched, SlotParams.baseline(baseline))
+    assert calculate_epoch_inflation_rewards(active, inflation, sched, right, 1130, capitalization, 1130) == 61_142_011_373_561
+    // With 200 ms for all of the years it would be half as much again.
+    let short = build_slot_params_archive(active, sched, SlotParams.baseline(200_000_000))
+    assert calculate_epoch_inflation_rewards(active, inflation, sched, short, 1130, capitalization, 1130) > 90_000_000_000_000
+}
+
+test "epoch_change: slot params archive transitions and SIMD-0525 cost limits" {
+    let sched = EpochSchedule.without_warmup(100)
+    // Activate 350ms at slot 100 (epoch 1 -> effective at slot 200, epoch 2)
+    // Activate 250ms at slot 250 (epoch 2 -> effective at slot 300, epoch 3)
+    let active: Vec<FeatureActivation> = [
+        FeatureActivation { id: FEAT_SLOT_350MS, slot: 100 },
+        FeatureActivation { id: FEAT_SLOT_250MS, slot: 250 },
+    ]
+    let ar = build_slot_params_archive(active, sched, SlotParams.legacy())
+    // Epoch 0 & 1 -> 400ms
+    ect_eq(ar.params_at_slot(0).ns_per_slot, 400_000_000)
+    ect_eq(ar.params_at_slot(199).ns_per_slot, 400_000_000)
+    // Epoch 2 -> 350ms
+    ect_eq(ar.params_at_slot(200).ns_per_slot, 350_000_000)
+    ect_eq(ar.params_at_slot(299).ns_per_slot, 350_000_000)
+    // Epoch 3+ -> 250ms
+    ect_eq(ar.params_at_slot(300).ns_per_slot, 250_000_000)
+
+    // SIMD-0525 cost limit scaling (`raise_block_limits_to_100m`)
+    ect_eq(SlotParams.legacy().cost_limits(false), (24_000_000, 60_000_000, 100_000_000))
+    ect_eq(SlotParams.legacy().cost_limits(true), (40_000_000, 100_000_000, 100_000_000))
+    ect_eq(SlotParams.ms350().cost_limits(true), (35_000_000, 87_500_000, 87_500_000))
+    ect_eq(SlotParams.ms200().cost_limits(true), (20_000_000, 50_000_000, 50_000_000))
+
+    // Baseline ns_per_slot == 0 skips all slower slot-time reduction gates & yields 0 float inflation.
+    let ar_zero = build_slot_params_archive(active, sched, SlotParams.baseline(0))
+    ect_eq(ar_zero.params_at_slot(300).ns_per_slot, 0)
+    ect_eq(ar_zero.params_at_slot(300).vat_to_burn_per_epoch, 1_600_000_000)
+    let r_zero = calculate_epoch_inflation_rewards(
+        [],
+        InflationParams.default_solana(),
+        sched,
+        ar_zero,
+        3,
+        1_000_000_000_000,
+        3,
+    )
+    ect_eq(r_zero, 0)
+}
+
+test "epoch_change: SIMD-0607 and SIMD-0550 integer inflation math" {
+    // 0 slots leaves anchor rate intact
+    ect_eq(inflation_decayed_rate_u64(INFLATION_INITIAL_RATE, 15, 100, 400_000_000, 0), .Some(INFLATION_INITIAL_RATE))
+    // Invalid ns_per_slot == 0 returns None
+    ect_eq(inflation_decayed_rate_u64(INFLATION_INITIAL_RATE, 15, 100, 0, 100), .None)
+
+    // 1 year at 400ms (~78_892_315 slots) with 15% taper decays 8.0% -> ~6.8% (68_000_000_000_000)
+    let .Some(r1yr) = inflation_decayed_rate_u64(INFLATION_INITIAL_RATE, 15, 100, 400_000_000, 78_892_315) else {
+        assert(false)
+        return
+    }
+    assert(r1yr > 67_999_000_000_000 && r1yr < 68_001_000_000_000)
+
+    // SIMD-0550 30% taper decays strictly faster than 15% taper
+    let .Some(r30) = inflation_decayed_rate_u64(INFLATION_INITIAL_RATE, 30, 100, 400_000_000, 78_892_315) else {
+        assert(false)
+        return
+    }
+    assert(r30 > 55_999_000_000_000 && r30 < 56_001_000_000_000)
+    assert(r30 < r1yr)
+
+    // Integer epoch reward (exact two-floor arithmetic)
+    let .Some(ep_rew) = inflation_epoch_reward_integer(500_000_000_000_000_000, INFLATION_INITIAL_RATE, 432_000, 400_000_000) else {
+        assert(false)
+        return
+    }
+    assert(ep_rew > 219_000_000_000_000 && ep_rew < 220_000_000_000_000)
+
+    // Full `calculate_epoch_inflation_rewards` integer path with double_disinflation_rate
+    let sched = EpochSchedule.without_warmup(432_000)
+    let act15: Vec<FeatureActivation> = [FeatureActivation { id: FEAT_REMOVE_RUNTIME_FLOAT_OPS, slot: 0 }]
+    let act30: Vec<FeatureActivation> = [
+        FeatureActivation { id: FEAT_REMOVE_RUNTIME_FLOAT_OPS, slot: 0 },
+        FeatureActivation { id: FEAT_DOUBLE_DISINFLATION_RATE, slot: 432_000 * 10 },
+    ]
+    let ar15 = build_slot_params_archive(act15, sched, SlotParams.legacy())
+    let ar30 = build_slot_params_archive(act30, sched, SlotParams.legacy())
+    let rew15 = calculate_epoch_inflation_rewards(act15, InflationParams.full(), sched, ar15, 200, 100_000_000_000_000, 200)
+    let rew30 = calculate_epoch_inflation_rewards(act30, InflationParams.full(), sched, ar30, 200, 100_000_000_000_000, 200)
+    assert(rew30 < rew15)
+    assert(rew30 > 0)
+}
+
+// ---------------------------------------------------------------------------
+// 4. SIMD-0437 / SIMD-0438 Feature Activations & Unknown Feature Ignore
+// ---------------------------------------------------------------------------
+
+test "epoch_change: pending feature activation, SIMD-0437/0438 rent gates, and unknown feature ignored" {
+    let sched = EpochSchedule.without_warmup(128)
+    let init_rent = RentSysvar {
+        lamports_per_byte_year: 6_960,
+        exemption_threshold_bits: 0x3ff0_0000_0000_0000u64, // 1.0f64 (SIMD-0194)
+        burn_percent: 50,
+    }
+    let store = ect_setup_base_store(sched, init_rent)
+
+    // Pending SIMD-0437 gate: set_lamports_per_byte_to_6333
+    let gate_6333 = ect_make_key_u64(FEAT_SET_LPB_6333, 0x01u8)
+    store.put(gate_6333, Account { owner: FEATURE_PROGRAM_ID, lamports: 100_000_000, data: Vec.filled<u8>(9, 0u8), executable: false })
+
+    // Unknown removed historical feature gate (must be ignored!)
+    let unknown_gate = ect_make_key_u64(0x1111_2222_3333_4444u64, 0x02u8)
+    assert(!is_known_agave_feature(0x1111_2222_3333_4444u64))
+    store.put(unknown_gate, Account { owner: FEATURE_PROGRAM_ID, lamports: 100_000_000, data: Vec.filled<u8>(9, 0u8), executable: false })
+
+    let res = compute_and_apply_new_feature_activations(
+        mut store,
+        128,
+        10_000_000_000,
+        sched,
+        SlotParams.legacy(),
+        [],
+        InflationParams.default_solana(),
+        50,
+    )
+    ect_eq(res.newly_activated.len(), 1)
+    ect_eq(res.newly_activated[0], FEAT_SET_LPB_6333)
+
+    // Feature account updated to activated_at = Some(128)
+    let .Some(g_acc) = store.account(gate_6333) else { assert(false); return }
+    ect_eq(g_acc.data[0], 1u8)
+    ect_eq(std.bytes.load_u64_le(g_acc.data, 1), 128u64)
+
+    // Unknown feature account untouched
+    let .Some(u_acc) = store.account(unknown_gate) else { assert(false); return }
+    ect_eq(u_acc.data[0], 0u8)
+
+    // SysvarRent updated to 6333, preserving exemption_threshold = 1.0f64 and burn_percent = 50
+    let updated_rent = store.rent_sysvar()
+    ect_eq(updated_rent.lamports_per_byte_year, 6_333)
+    ect_eq(updated_rent.exemption_threshold_bits, 0x3ff0_0000_0000_0000u64)
+    ect_eq(updated_rent.burn_percent, 50)
+
+    // SIMD-0438 safeguard override: both 5080 and 6960 pending in same epoch -> 6960 wins!
+    let gate_5080 = ect_make_key_u64(FEAT_SET_LPB_5080, 0x03u8)
+    let gate_6960 = ect_make_key_u64(FEAT_SET_LPB_6960, 0x04u8)
+    store.put(gate_5080, Account { owner: FEATURE_PROGRAM_ID, lamports: 100_000_000, data: Vec.filled<u8>(9, 0u8), executable: false })
+    store.put(gate_6960, Account { owner: FEATURE_PROGRAM_ID, lamports: 100_000_000, data: Vec.filled<u8>(9, 0u8), executable: false })
+
+    let res2 = compute_and_apply_new_feature_activations(
+        mut store,
+        256,
+        res.cap,
+        sched,
+        SlotParams.legacy(),
+        res.active_features,
+        res.inflation,
+        res.burn_percent,
+    )
+    ect_eq(res2.newly_activated.len(), 2)
+    ect_eq(read_rent_sysvar_raw(store).lamports_per_byte_year, 6_960)
+}
+
+test "epoch_change: raw SysvarRent preserves burn_percent > 100 and tops up SysvarRent with new lpb" {
+    let sched = EpochSchedule.without_warmup(128)
+    // Exact rent parameters from rent_sysvar_topup_lamports_per_byte_gate_1..3:
+    // lpb = 3826, threshold = 1.8619309264114947, burn_percent = 177 (> 100)
+    let thr_bits = std.f64.to_bits(1.8619309264114947)
+    let raw_rent = RentSysvar {
+        lamports_per_byte_year: 3_826,
+        exemption_threshold_bits: thr_bits,
+        burn_percent: 177u8,
+    }
+    let store = ect_setup_base_store(sched, raw_rent)
+    // Initial SysvarRent balance = 1_032_943 (exact rent at lpb=3826)
+    let init_min = rent_minimum_balance_agave(raw_rent, RENT_BYTES)
+    ect_eq(init_min, 1_032_943)
+    store.put(RENT, Account { owner: SYSVAR, lamports: init_min, data: encode_rent(raw_rent), executable: false })
+    store.read_sysvars()
+
+    // Pending set_lamports_per_byte_to_6333 gate
+    let gate_6333 = ect_make_key_u64(FEAT_SET_LPB_6333, 0x09u8)
+    store.put(gate_6333, Account { owner: FEATURE_PROGRAM_ID, lamports: 100_000_000, data: Vec.filled<u8>(9, 0u8), executable: false })
+
+    let start_cap: u64 = 10_000_000_000
+    let res = compute_and_apply_new_feature_activations(
+        mut store,
+        128,
+        start_cap,
+        sched,
+        SlotParams.legacy(),
+        [],
+        InflationParams.default_solana(),
+        50,
+    )
+    let post_rent = read_rent_sysvar_raw(store)
+    ect_eq(post_rent.lamports_per_byte_year, 6_333)
+    ect_eq(post_rent.exemption_threshold_bits, thr_bits)
+    ect_eq(post_rent.burn_percent, 177u8)
+    // SysvarRent itself is topped up using the NEW lpb (6333): 1_709_783 - 1_032_943 = +676_840!
+    ect_eq(store.balance(RENT), 1_709_783)
+    ect_eq(res.cap - start_cap, 676_840)
+}
+
+// ---------------------------------------------------------------------------
+// 5. SIMD-0357 VAT Filtering, Burn & `REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT` PDA
+// ---------------------------------------------------------------------------
+
+test "epoch_change: REWARD_EPOCH_DELEGATED_STAKES PDA, codec, and SIMD-0357 VAT filter/burn" {
+    // Verify PDA derivation matches hardcoded constant
+    let .Some((derived_pda, _bump)) = derive_pda_seed(b"reward_epoch_delegated_stakes", ALPENGLOW_ID) else {
+        assert(false)
+        return
+    }
+    ect_eq(derived_pda, REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT)
+
+    // Codec roundtrip enforces ascending pubkey order
+    let k_hi = ect_make_key(0xffu8)
+    let k_lo = ect_make_key(0x01u8)
+    let reds = RewardEpochDelegatedStakesData { epoch: 7, entries: [(k_hi, 500), (k_lo, 900)] }
+    let encoded = encode_reward_epoch_delegated_stakes(reds)
+    let .Some(decoded) = decode_reward_epoch_delegated_stakes(encoded) else { assert(false); return }
+    ect_eq(decoded.epoch, 7)
+    ect_eq(decoded.entries.len(), 2)
+    ect_eq(decoded.entries[0], (k_lo, 900))
+    ect_eq(decoded.entries[1], (k_hi, 500))
+
+    // SIMD-0357 VAT filtering:
+    // - v1: BLS, stake=500, lamports=2_000_000_000, pending=0 -> PASS
+    // - v2: no BLS -> DROP
+    // - v3: BLS, stake=0 -> DROP
+    // - v4: BLS, stake=400, lamports=2_000_000_000, pending=500_000_000 -> avail=1_500_000_000 < 1_650_000_000 -> DROP under block_revenue_sharing
+    // - v5 & v6: BLS, tied stake=300 -> when max_vote_accounts=2, cutoff is 300 so BOTH tied accounts are dropped (strict `> floor_stake`)!
+    let all_votes: Vec<EpochVoteSnapshot> = [
+        ect_make_vote_snap(1, 500, 2_000_000_000, 0, true),
+        ect_make_vote_snap(2, 600, 2_000_000_000, 0, false),
+        ect_make_vote_snap(3, 0, 2_000_000_000, 0, true),
+        ect_make_vote_snap(4, 400, 2_000_000_000, 500_000_000, true),
+        ect_make_vote_snap(5, 300, 2_000_000_000, 0, true),
+        ect_make_vote_snap(6, 300, 2_000_000_000, 0, true),
+    ]
+    let filtered = filter_vote_accounts_for_vat(all_votes, 2, 1_650_000_000, true)
+    // Only v1 survives (`stake = 500 > floor_stake = 300`; both tied `300` accounts excluded!)
+    ect_eq(filtered.len(), 1)
+    ect_eq(filtered[0].vote_pubkey, ect_make_key(1))
+
+    // Burn VAT from filtered vote accounts -> transfers exact VAT to INCINERATOR
+    let store = ect_setup_base_store(EpochSchedule.without_warmup(128), RentSysvar.mainnet())
+    store.put(ect_make_key(1), Account { owner: VOTE, lamports: 2_000_000_000, data: [], executable: false })
+    let (vat_burned, touched) = burn_vat_from_staked_accounts(mut store, 128, true, filtered, 1_600_000_000)
+    assert(touched)
+    ect_eq(vat_burned, 1_600_000_000)
+    ect_eq(store.balance(ect_make_key(1)), 400_000_000)
+    ect_eq(store.balance(INCINERATOR), 1_600_000_000)
+}
+
+// ---------------------------------------------------------------------------
+// 6. End-to-End Tower `process_new_epoch` + Multi-Block Partitioned Distribution
+// ---------------------------------------------------------------------------
+
+test "epoch_change: Tower process_new_epoch and multi-block partitioned distribution" {
+    let sched = EpochSchedule.without_warmup(1_000)
+    let rent = RentSysvar {
+        lamports_per_byte_year: 6_960,
+        exemption_threshold_bits: 0x3ff0_0000_0000_0000u64,
+        burn_percent: 50,
+    }
+    let store = ect_setup_base_store(sched, rent)
+
+    let vote_pk = ect_make_key(20)
+    let node_pk = ect_make_key(21)
+    let stake1_pk = ect_make_key(22)
+    let stake2_pk = ect_make_key(23)
+
+    // Vote account with 10% commission (1000 bps), BLS pubkey, and 1000 credits earned in epoch 0.
+    let v_bytes = ect_make_v4_vote_bytes(
+        node_pk,
+        vote_pk,
+        1_000u16,
+        0u64,
+        true,
+        [VoteEpochCredit { epoch: 0, credits: 1_000, prev_credits: 0 }],
+    )
+    store.put(vote_pk, Account { owner: VOTE, lamports: 5_000_000_000, data: move v_bytes, executable: false })
+
+    // Two bootstrap active stake accounts (each 100 SOL delegated)
+    store.put(
+        stake1_pk,
+        Account {
+            owner: STAKE_PROGRAM_ID,
+            lamports: 100_000_000_000 + rent.minimum_balance(200),
+            data: ect_make_stake_bytes(vote_pk, 100_000_000_000, std.u64.MAX, std.u64.MAX, 0),
+            executable: false,
+        },
+    )
+    store.put(
+        stake2_pk,
+        Account {
+            owner: STAKE_PROGRAM_ID,
+            lamports: 100_000_000_000 + rent.minimum_balance(200),
+            data: ect_make_stake_bytes(vote_pk, 100_000_000_000, std.u64.MAX, std.u64.MAX, 0),
+            executable: false,
+        },
+    )
+
+    let parent_cap: u64 = 1_000_000_000_000_000 // 1,000,000 SOL
+    let parent_bh = ect_make_key(99)
+    let ctx = EpochChangeContext {
+        slot: 1_000,
+        parent_slot: 999,
+        block_height: 1_000,
+        parent_capitalization: parent_cap,
+        parent_blockhash: parent_bh,
+        ns_per_slot: 400_000_000,
+        schedule: sched,
+        active_features: [],
+        inflation: InflationParams.full(),
+        burn_percent: 50,
+        epoch_stakes: [],
+        pre_evicted_inert_stakes: [],
+    }
+
+    let out = process_new_epoch(mut store, ctx)
+    // Commission paid immediately to vote account (10% of total epoch inflation rewards)
+    assert(store.balance(vote_pk) > 5_000_000_000)
+    assert(out.total_epoch_rewards > 0)
+    assert(out.rewards_state.active)
+    ect_eq(out.rewards_state.distribution_starting_block_height, 1_001)
+    ect_eq(out.rewards_state.rewards.len(), 2)
+
+    // SysvarEpochRewards is active
+    let .Some(er_acc) = store.account(REWARDS) else { assert(false); return }
+    let .Some(er) = decode_epoch_rewards_sysvar(er_acc.data) else { assert(false); return }
+    assert(er.active)
+    ect_eq(er.parent_blockhash, parent_bh)
+    ect_eq(er.distribution_starting_block_height, 1_001)
+    assert(er.total_rewards > 0)
+    assert(er.distributed_rewards > 0)
+
+    // Update StakeHistory sysvar & verify epoch 0 recorded 200 SOL effective
+    let cap_after = update_stake_history_sysvar(mut store, 1_000, out.capitalization, out.stake_history)
+    ect_eq(out.stake_history.get(0), .Some(StakeHistoryEntry { effective: 200_000_000_000, activating: 0, deactivating: 0 }))
+
+    // Distribute partition at block_height 1001
+    let rt = move out.rewards_state
+    let cap_final = distribute_partitioned_epoch_rewards(
+        mut store,
+        1_001,
+        1_001,
+        1,
+        false,
+        false,
+        mut rt,
+        cap_after,
+    )
+    assert(!rt.active)
+    assert(cap_final > cap_after)
+
+    // Both stake accounts received equal staker rewards & credits_observed == 1000
+    let .Some(s1) = store.account(stake1_pk) else { assert(false); return }
+    let .Some(s2) = store.account(stake2_pk) else { assert(false); return }
+    let .Some(d1) = decode_stake_account_delegation(s1.data) else { assert(false); return }
+    let .Some(d2) = decode_stake_account_delegation(s2.data) else { assert(false); return }
+    ect_eq(d1.credits_observed, 1_000)
+    ect_eq(d2.credits_observed, 1_000)
+    ect_eq(d1.stake, d2.stake)
+    assert(d1.stake > 100_000_000_000)
+
+    // SysvarEpochRewards is now deactivated
+    let .Some(er_done_acc) = store.account(REWARDS) else { assert(false); return }
+    let .Some(er_done) = decode_epoch_rewards_sysvar(er_done_acc.data) else { assert(false); return }
+    assert(!er_done.active)
+}
+
+// ---------------------------------------------------------------------------
+// 7. Alpenglow + SIMD-0123 Block Revenue Sharing + SIMD-0232 Custom Collector + SIMD-0599 Eviction
+// ---------------------------------------------------------------------------
+
+test "epoch_change: Alpenglow VAT, REDS, EpochInflationAccountState, SIMD-0123, SIMD-0232, SIMD-0599" {
+    let sched = EpochSchedule.without_warmup(128)
+    let rent = RentSysvar {
+        lamports_per_byte_year: 6_960,
+        exemption_threshold_bits: 0x3ff0_0000_0000_0000u64,
+        burn_percent: 50,
+    }
+    let store = ect_setup_base_store(sched, rent)
+
+    // Alpenglow genesis certificate at slot 0 (epoch 0 -> epoch 1 is pure Alpenglow!)
+    let gcert = Vec.filled<u8>(240u64, 0u8)
+    gcert.put_u64_le(0, 0u64)
+    store.put(GENESIS_CERTIFICATE_ACCOUNT, Account { owner: SYSTEM, lamports: 2_561_280, data: move gcert, executable: false })
+
+    // Existing EpochInflationAccountState for epoch 1 (rewarded_epoch = 1 at transition 1 -> 2)
+    let prev_ei = EpochInflationAccountState {
+        current: EpochInflationState { max_possible_validator_reward: 50_000_000_000, slots_per_epoch: 128, epoch: 1 },
+        prev: .None,
+    }
+    let prev_ei_bytes = encode_epoch_inflation_state(prev_ei)
+    store.put(
+        VOTE_REWARD_ACCOUNT_ADDR,
+        Account { owner: SYSTEM, lamports: rent.minimum_balance(prev_ei_bytes.len()), data: move prev_ei_bytes, executable: false },
+    )
+
+    let vote_pk = ect_make_key(30)
+    let node_pk = ect_make_key(31)
+    let custom_coll = ect_make_key(32)
+    let stake_active_pk = ect_make_key(33)
+    let stake_inert_pk = ect_make_key(34)
+
+    // Custom commission collector (rent-exempt system account)
+    store.put(custom_coll, Account { owner: SYSTEM, lamports: 1_000_000, data: [], executable: false })
+
+    // Vote account with 20% commission (2000 bps), 10_000_000 pending block rewards, earned 10_000_000 in epoch 1
+    let v_bytes = ect_make_v4_vote_bytes(
+        node_pk,
+        custom_coll,
+        2_000u16,
+        10_000_000u64,
+        true,
+        [VoteEpochCredit { epoch: 1, credits: 10_000_000, prev_credits: 0 }],
+    )
+    store.put(vote_pk, Account { owner: VOTE, lamports: 5_000_000_000, data: move v_bytes, executable: false })
+
+    // Active stake (100 SOL) + inert stake (activation == deactivation == 0)
+    store.put(
+        stake_active_pk,
+        Account {
+            owner: STAKE_PROGRAM_ID,
+            lamports: 100_000_000_000 + rent.minimum_balance(200),
+            data: ect_make_stake_bytes(vote_pk, 100_000_000_000, std.u64.MAX, std.u64.MAX, 0),
+            executable: false,
+        },
+    )
+    store.put(
+        stake_inert_pk,
+        Account {
+            owner: STAKE_PROGRAM_ID,
+            lamports: 1_000_000_000,
+            data: ect_make_stake_bytes(vote_pk, 1_000_000_000, 0, 0, 0),
+            executable: false,
+        },
+    )
+
+    let active_feats: Vec<FeatureActivation> = [
+        FeatureActivation { id: FEAT_ALPENGLOW, slot: 0 },
+        FeatureActivation { id: FEAT_CUSTOM_COMMISSION_COLLECTOR, slot: 0 },
+        FeatureActivation { id: FEAT_BLOCK_REVENUE_SHARING, slot: 0 },
+        FeatureActivation { id: FEAT_REMOVE_INACTIVE_STAKES, slot: 0 },
+        FeatureActivation { id: FEAT_RELAX_POST_EXEC_MIN_BALANCE, slot: 0 },
+    ]
+
+    let parent_cap: u64 = 500_000_000_000_000
+    let ctx = EpochChangeContext {
+        slot: 256, // epoch 2
+        parent_slot: 255, // epoch 1
+        block_height: 256,
+        parent_capitalization: parent_cap,
+        parent_blockhash: ect_make_key(88),
+        ns_per_slot: 400_000_000,
+        schedule: sched,
+        active_features: move active_feats,
+        inflation: InflationParams.full(),
+        burn_percent: 50,
+        epoch_stakes: [],
+        pre_evicted_inert_stakes: [],
+    }
+
+    let out = process_new_epoch(mut store, ctx)
+
+    // 1. VAT burned from vote account -> INCINERATOR
+    ect_eq(out.total_vat_burned, 1_600_000_000)
+    assert(out.incinerator_touched)
+    ect_eq(store.balance(INCINERATOR), 1_600_000_000)
+
+    // 2. SIMD-0123 swept 10_000_000 pending_delegator_rewards from vote account into SysvarEpochRewards
+    ect_eq(store.balance(vote_pk), 5_000_000_000 - 1_600_000_000 - 10_000_000)
+
+    // 3. SIMD-0232 paid 20% commission (2_000_000) to custom_coll
+    ect_eq(store.balance(custom_coll), 1_000_000 + 2_000_000)
+
+    // 4. REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT created with rent(80_016)
+    let .Some(reds_acc) = store.account(REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT) else { assert(false); return }
+    ect_eq(reds_acc.lamports, rent.minimum_balance(REWARD_EPOCH_DELEGATED_STAKES_MAX_BYTES))
+    let .Some(reds_dec) = decode_reward_epoch_delegated_stakes(reds_acc.data) else { assert(false); return }
+    ect_eq(reds_dec.epoch, 1)
+    ect_eq(reds_dec.get(vote_pk), .Some(100_000_000_000))
+
+    // 5. EpochInflationAccountState rotated `current` (epoch 2) and `prev` (epoch 1)
+    let .Some(ei_acc) = store.account(VOTE_REWARD_ACCOUNT_ADDR) else { assert(false); return }
+    let .Some(ei_dec) = decode_epoch_inflation_state(ei_acc.data) else { assert(false); return }
+    ect_eq(ei_dec.current.epoch, 2)
+    ect_eq(ei_dec.prev, .Some(prev_ei.current))
+
+    // 6. SIMD-0599 inert stake evicted
+    ect_eq(out.evicted_inert_stakes.len(), 1)
+    ect_eq(out.evicted_inert_stakes[0], stake_inert_pk)
+
+    // 7. Distribute at block_height 257: active stake receives 8_000_000 inflation + 10_000_000 block reward!
+    let rt = move out.rewards_state
+    let cap2 = distribute_partitioned_epoch_rewards(
+        mut store,
+        257,
+        257,
+        2,
+        true,
+        true,
+        mut rt,
+        out.capitalization,
+    )
+    assert(!rt.active)
+    ect_eq(cap2, out.capitalization + 8_000_000)
+    let .Some(sa) = store.account(stake_active_pk) else { assert(false); return }
+    ect_eq(sa.lamports, 100_000_000_000 + rent.minimum_balance(200) + 8_000_000 + 10_000_000)
+    let .Some(da) = decode_stake_account_delegation(sa.data) else { assert(false); return }
+    // Delegation grows only by inflation stake_reward (8_000_000), NOT block_reward
+    ect_eq(da.stake, 100_000_000_000 + 8_000_000)
+    ect_eq(da.credits_observed, 10_000_000)
+
+    // SysvarEpochRewards deactivated & lamports reset to rent(81) (no leftover escrow)
+    let .Some(er_end) = store.account(REWARDS) else { assert(false); return }
+    ect_eq(er_end.lamports, rent.minimum_balance(EPOCH_REWARDS_SYSVAR_BYTES))
+}
+
+// ---------------------------------------------------------------------------
+// 8. Same-Epoch Snapshot-Restored Mid-Distribution & Past-End Deactivation
+// ---------------------------------------------------------------------------
+
+test "epoch_change: prepare_and_distribute_epoch_rewards recalculates and handles past-end deactivation" {
+    let sched = EpochSchedule.without_warmup(128)
+    let rent = RentSysvar {
+        lamports_per_byte_year: 6_960,
+        exemption_threshold_bits: 0x3ff0_0000_0000_0000u64,
+        burn_percent: 50,
+    }
+    let store = ect_setup_base_store(sched, rent)
+
+    // Alpenglow genesis cert at slot 0 -> epoch 5 is Alpenglow (rewarded_epoch = 4)
+    let gcert = Vec.filled<u8>(240u64, 0u8)
+    store.put(GENESIS_CERTIFICATE_ACCOUNT, Account { owner: SYSTEM, lamports: 2_561_280, data: move gcert, executable: false })
+
+    let vote_pk = ect_make_key(40)
+    let node_pk = ect_make_key(41)
+    let stake_pk = ect_make_key(42)
+
+    // Stake account with credits_observed = 100
+    store.put(
+        stake_pk,
+        Account {
+            owner: STAKE_PROGRAM_ID,
+            lamports: 50_000_000_000 + rent.minimum_balance(200),
+            data: ect_make_stake_bytes(vote_pk, 50_000_000_000, std.u64.MAX, std.u64.MAX, 100),
+            executable: false,
+        },
+    )
+
+    // RewardEpochDelegatedStakes for epoch 4
+    let reds = RewardEpochDelegatedStakesData { epoch: 4, entries: [(vote_pk, 50_000_000_000)] }
+    store.put(
+        REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT,
+        Account { owner: SYSTEM, lamports: rent.minimum_balance(REWARD_EPOCH_DELEGATED_STAKES_MAX_BYTES), data: encode_reward_epoch_delegated_stakes(reds), executable: false },
+    )
+
+    // Active SysvarEpochRewards starting at block_height 641, num_partitions = 1
+    let er = EpochRewardsSysvar {
+        distribution_starting_block_height: 641,
+        num_partitions: 1,
+        parent_blockhash: ect_make_key(77),
+        total_points_lo: 0,
+        total_points_hi: 0,
+        total_rewards: 1_000_000,
+        distributed_rewards: 500_000,
+        active: true,
+    }
+    store.put(
+        REWARDS,
+        Account { owner: SYSVAR, lamports: rent.minimum_balance(81), data: encode_epoch_rewards_sysvar(er), executable: false },
+    )
+    store.read_sysvars()
+
+    // Distribution epoch vote snapshot at leader_schedule_epoch = 6 (`epoch_stakes[6]`): 100% commission, credits = 500
+    let dist_vote = EpochVoteSnapshot {
+        vote_pubkey: vote_pk,
+        node_pubkey: node_pk,
+        stake: 50_000_000_000,
+        lamports: 1,
+        commission_bps: 10_000u16,
+        inflation_rewards_collector: vote_pk,
+        block_revenue_collector: node_pk,
+        block_revenue_commission_bps: 10_000u16,
+        pending_delegator_rewards: 0,
+        has_bls_pubkey: false,
+        is_v4: true,
+        epoch_credits: [VoteEpochCredit { epoch: 4, credits: 500, prev_credits: 100 }],
+    }
+
+    let dist_out = prepare_and_distribute_epoch_rewards(
+        mut store,
+        EpochRewardsDistributionContext {
+            slot: 641, // epoch 5
+            block_height: 641,
+            capitalization: 100_000_000_000,
+            schedule: sched,
+            active_features: [FeatureActivation { id: FEAT_ALPENGLOW, slot: 0 }],
+            epoch_stakes: [EpochStakesEntry { epoch: 6, votes: [move dist_vote] }],
+            pre_evicted_inert_stakes: [],
+        },
+    )
+    assert(dist_out.did_run)
+    assert(!dist_out.rewards_state.active)
+    // 100% commission => 0 staker reward minted, credits_observed advanced 100 -> 500!
+    ect_eq(dist_out.capitalization, 100_000_000_000)
+    let .Some(s_after) = store.account(stake_pk) else { assert(false); return }
+    let .Some(d_after) = decode_stake_account_delegation(s_after.data) else { assert(false); return }
+    ect_eq(d_after.credits_observed, 500)
+    let .Some(er_after_acc) = store.account(REWARDS) else { assert(false); return }
+    let .Some(er_after) = decode_epoch_rewards_sysvar(er_after_acc.data) else { assert(false); return }
+    assert(!er_after.active)
+
+    // Past-end deactivation (`block_height >= dist_end`) cleanly deactivates without touching stakes
+    let er_past = EpochRewardsSysvar {
+        distribution_starting_block_height: 10,
+        num_partitions: 1,
+        parent_blockhash: ect_make_key(77),
+        total_points_lo: 0,
+        total_points_hi: 0,
+        total_rewards: 0,
+        distributed_rewards: 0,
+        active: true,
+    }
+    store.put(REWARDS, Account { owner: SYSVAR, lamports: rent.minimum_balance(81), data: encode_epoch_rewards_sysvar(er_past), executable: false })
+    store.read_sysvars()
+    let past_out = prepare_and_distribute_epoch_rewards(
+        mut store,
+        EpochRewardsDistributionContext {
+            slot: 642,
+            block_height: 500,
+            capitalization: 100_000_000_000,
+            schedule: sched,
+            active_features: [FeatureActivation { id: FEAT_ALPENGLOW, slot: 0 }],
+            epoch_stakes: [],
+            pre_evicted_inert_stakes: [],
+        },
+    )
+    assert(past_out.did_run)
+    let .Some(er_p_acc) = store.account(REWARDS) else { assert(false); return }
+    let .Some(er_p) = decode_epoch_rewards_sysvar(er_p_acc.data) else { assert(false); return }
+    assert(!er_p.active)
+}
+
+// ---------------------------------------------------------------------------
+// 9. Migration Epoch (`AG_MIGRATION_EPOCH_CREDIT`) & Mixed Tower + Alpenglow Points
+// ---------------------------------------------------------------------------
+
+test "epoch_change: migration epoch combines weighted tower and alpenglow points" {
+    let sched = EpochSchedule.without_warmup(100)
+    let rent = RentSysvar {
+        lamports_per_byte_year: 6_960,
+        exemption_threshold_bits: 0x3ff0_0000_0000_0000u64,
+        burn_percent: 50,
+    }
+    let store = ect_setup_base_store(sched, rent)
+
+    // Alpenglow migration slot = 149 (midway through epoch 1: slots 100..199 -> 50 tower slots, 50 ag slots!)
+    let gcert = Vec.filled<u8>(240u64, 0u8)
+    gcert.put_u64_le(0, 149u64)
+    store.put(GENESIS_CERTIFICATE_ACCOUNT, Account { owner: SYSTEM, lamports: 2_561_280, data: move gcert, executable: false })
+
+    // EpochInflationAccountState for epoch 1: max_possible_validator_reward = 20_000_000
+    let ei = EpochInflationAccountState {
+        current: EpochInflationState { max_possible_validator_reward: 20_000_000, slots_per_epoch: 100, epoch: 1 },
+        prev: .None,
+    }
+    let ei_bytes = encode_epoch_inflation_state(ei)
+    store.put(
+        VOTE_REWARD_ACCOUNT_ADDR,
+        Account { owner: SYSTEM, lamports: rent.minimum_balance(ei_bytes.len()), data: move ei_bytes, executable: false },
+    )
+
+    let vote_pk = ect_make_key(60)
+    let node_pk = ect_make_key(61)
+    let stake_pk = ect_make_key(62)
+
+    // Vote account has Tower credits before sentinel + AG_MIGRATION_EPOCH_CREDIT sentinel + Alpenglow credits after!
+    let marker = std.u64.MAX
+    let v_bytes = ect_make_v4_vote_bytes(
+        node_pk,
+        vote_pk,
+        0u16, // 0% commission so staker receives 100%
+        0u64,
+        true,
+        [
+            VoteEpochCredit { epoch: 1, credits: 50, prev_credits: 0 },
+            VoteEpochCredit { epoch: marker, credits: marker, prev_credits: marker },
+            VoteEpochCredit { epoch: 1, credits: 3_000_000, prev_credits: 50 },
+        ],
+    )
+    store.put(vote_pk, Account { owner: VOTE, lamports: 5_000_000_000, data: move v_bytes, executable: false })
+
+    store.put(
+        stake_pk,
+        Account {
+            owner: STAKE_PROGRAM_ID,
+            lamports: 100_000_000_000 + rent.minimum_balance(200),
+            data: ect_make_stake_bytes(vote_pk, 100_000_000_000, std.u64.MAX, std.u64.MAX, 0),
+            executable: false,
+        },
+    )
+
+    // Verify classification: 50 tower slots, 50 ag slots
+    let kind = detect_alpenglow_epoch_kind(store, sched, 1)
+    ect_eq(kind, .Migration { num_tower_slots: 50, num_ag_slots: 50, migration_epoch: 1 })
+
+    let ctx = EpochChangeContext {
+        slot: 200, // epoch 2
+        parent_slot: 199, // epoch 1
+        block_height: 200,
+        parent_capitalization: 100_000_000_000_000,
+        parent_blockhash: ect_make_key(63),
+        ns_per_slot: 400_000_000,
+        schedule: sched,
+        active_features: [FeatureActivation { id: FEAT_ALPENGLOW, slot: 0 }],
+        inflation: InflationParams.full(),
+        burn_percent: 50,
+        epoch_stakes: [],
+        pre_evicted_inert_stakes: [],
+    }
+    let out = process_new_epoch(mut store, ctx)
+    // Weighted Tower share = 20_000_000 * 50 / 100 = 10_000_000; Alpenglow earned = (3_000_000 - 50) = 2_999_950!
+    ect_eq(out.rewards_state.rewards.len(), 1)
+    ect_eq(out.rewards_state.rewards[0].stake_reward, 10_000_000 + 2_999_950)
+    ect_eq(out.rewards_state.rewards[0].updated_delegation.credits_observed, 3_000_000)
+}
+
+// ---------------------------------------------------------------------------
+// 10. SIMD-0232 Invalid / Incinerator Collectors & SIMD-0392 Rent Clamp Deactivation
+// ---------------------------------------------------------------------------
+
+test "epoch_change: SIMD-0232 incinerator/invalid collector burn and SIMD-0392 rent clamp" {
+    let sched = EpochSchedule.without_warmup(100)
+    let rent = RentSysvar {
+        lamports_per_byte_year: 6_960,
+        exemption_threshold_bits: 0x3ff0_0000_0000_0000u64,
+        burn_percent: 50,
+    }
+    let store = ect_setup_base_store(sched, rent)
+
+    let gcert = Vec.filled<u8>(240u64, 0u8)
+    store.put(GENESIS_CERTIFICATE_ACCOUNT, Account { owner: SYSTEM, lamports: 2_561_280, data: move gcert, executable: false })
+
+    let ei = EpochInflationAccountState {
+        current: EpochInflationState { max_possible_validator_reward: 50_000_000, slots_per_epoch: 100, epoch: 1 },
+        prev: .None,
+    }
+    let ei_bytes = encode_epoch_inflation_state(ei)
+    store.put(
+        VOTE_REWARD_ACCOUNT_ADDR,
+        Account { owner: SYSTEM, lamports: rent.minimum_balance(ei_bytes.len()), data: move ei_bytes, executable: false },
+    )
+
+    // Vote 1: commission collector = INCINERATOR (valid, marks incinerator_touched)
+    // Vote 2: commission collector = CLOCK (reserved sysvar -> invalid -> commission burned!)
+    let v1_pk = ect_make_key(70)
+    let v2_pk = ect_make_key(71)
+    let s1_pk = ect_make_key(72)
+    let s2_pk = ect_make_key(73)
+
+    store.put(
+        v1_pk,
+        Account {
+            owner: VOTE,
+            lamports: 5_000_000_000,
+            data: ect_make_v4_vote_bytes(ect_make_key(80), INCINERATOR, 5_000u16, 0, true, [VoteEpochCredit { epoch: 1, credits: 1_000_000, prev_credits: 0 }]),
+            executable: false,
+        },
+    )
+    store.put(
+        v2_pk,
+        Account {
+            owner: VOTE,
+            lamports: 5_000_000_000,
+            data: ect_make_v4_vote_bytes(ect_make_key(81), CLOCK, 5_000u16, 0, true, [VoteEpochCredit { epoch: 1, credits: 1_000_000, prev_credits: 0 }]),
+            executable: false,
+        },
+    )
+
+    // Stake 1: normal rent-exempt stake
+    store.put(
+        s1_pk,
+        Account {
+            owner: STAKE_PROGRAM_ID,
+            lamports: 10_000_000_000 + rent.minimum_balance(200),
+            data: ect_make_stake_bytes(v1_pk, 10_000_000_000, std.u64.MAX, std.u64.MAX, 0),
+            executable: false,
+        },
+    )
+    // Stake 2: under-funded relative to rent(200) = 2_282_880 -> even after +500_000 reward,
+    // lamports = 1_500_000 < 2_282_880, so SIMD-0392 clamps delegation to 0 and sets deactivation_epoch = 1!
+    store.put(
+        s2_pk,
+        Account {
+            owner: STAKE_PROGRAM_ID,
+            lamports: 1_000_000,
+            data: ect_make_stake_bytes(v2_pk, 500_000, std.u64.MAX, std.u64.MAX, 0),
+            executable: false,
+        },
+    )
+
+    let ctx = EpochChangeContext {
+        slot: 200,
+        parent_slot: 199,
+        block_height: 200,
+        parent_capitalization: 100_000_000_000_000,
+        parent_blockhash: ect_make_key(75),
+        ns_per_slot: 400_000_000,
+        schedule: sched,
+        active_features: [
+            FeatureActivation { id: FEAT_ALPENGLOW, slot: 0 },
+            FeatureActivation { id: FEAT_CUSTOM_COMMISSION_COLLECTOR, slot: 0 },
+            FeatureActivation { id: FEAT_RELAX_POST_EXEC_MIN_BALANCE, slot: 0 },
+        ],
+        inflation: InflationParams.full(),
+        burn_percent: 50,
+        epoch_stakes: [],
+        pre_evicted_inert_stakes: [],
+    }
+    let out = process_new_epoch(mut store, ctx)
+    assert(out.incinerator_touched)
+    // INCINERATOR received 2 * VAT (3_200_000_000) + v1 commission (500_000)
+    ect_eq(store.balance(INCINERATOR), 3_200_000_000 + 500_000)
+    // SysvarEpochRewards.distributed_rewards accounts for incinerator (500_000) + burned v2 commission (500_000)
+    let .Some(er_acc) = store.account(REWARDS) else { assert(false); return }
+    let .Some(er) = decode_epoch_rewards_sysvar(er_acc.data) else { assert(false); return }
+    ect_eq(er.distributed_rewards, 1_000_000)
+
+    // Distribute at block_height 201 -> Stake 2 gets clamped to 0 and deactivated at rewarded_epoch = 1!
+    let rt = move out.rewards_state
+    let _cap_end = distribute_partitioned_epoch_rewards(mut store, 201, 201, 2, true, false, mut rt, out.capitalization)
+    let .Some(s2_after) = store.account(s2_pk) else { assert(false); return }
+    let .Some(d2_after) = decode_stake_account_delegation(s2_after.data) else { assert(false); return }
+    ect_eq(d2_after.stake, 0)
+    ect_eq(d2_after.deactivation_epoch, 1)
+}
+
+test "epoch rewards divide wide numbers as if it were done bit by bit" {
+    let dice: u64 = 0x2545_f491_4f6c_dd1d
+    for round in 0u64..20_000 {
+        let parts: Vec<u64> = []
+        for _ in 0u64..3 {
+            dice = dice ^ (dice << 13)
+            dice = dice ^ (dice >> 7)
+            dice = dice ^ (dice << 17)
+            // Short and long ones, and ones with only zeros or only ones at an end.
+            parts.push(match (dice >> 3) & 7 { 0 => dice >> 60, 1 => dice >> 33, 2 => std.u64.MAX, 3 => dice | 0xffff_ffff, 4 => dice & 0xffff_ffff_0000_0000, _ => dice })
+        }
+        let n = ErwU128 { hi: parts[0], lo: parts[1] }
+        for d in [ErwU128 { hi: 0, lo: parts[2] }, ErwU128 { hi: 0, lo: (parts[2] >> (round & 63)) | 1 }, ErwU128 { hi: parts[2] & 0xff, lo: parts[0] }] {
+            assert erw_u128_div(n, d) == erw_u128_div_by_bits(n, d)
+        }
+        let small = ErwU128 { hi: 0, lo: parts[1] }
+        assert erw_u128_div(small, erw_u128(parts[2] | 1)) == erw_u128_div_by_bits(small, erw_u128(parts[2] | 1))
+    }
+    assert erw_u128_div(erw_u128(5), erw_u128(0)) is .None
+}
+
+/// Seventy thousand stakes behind 37 vote accounts: five pieces of stakes and two of accounts.
+priv fn ect_wide_store(sched: EpochSchedule, rent: RentSysvar) -> Store {
+    let store = ect_setup_base_store(sched, rent)
+    let cert = Vec.filled<u8>(240u64, 0u8)
+    store.put(GENESIS_CERTIFICATE_ACCOUNT, Account { owner: SYSTEM, lamports: 2_561_280, data: move cert, executable: false })
+    let earned = encode_epoch_inflation_state(EpochInflationAccountState {
+        current: EpochInflationState { max_possible_validator_reward: 50_000_000_000, slots_per_epoch: 128, epoch: 1 }, prev: .None,
+    })
+    store.put(VOTE_REWARD_ACCOUNT_ADDR, Account { owner: SYSTEM, lamports: rent.minimum_balance(earned.len()), data: move earned, executable: false })
+    for v in 0u64..37u64 {
+        let collector = ect_make_key_u64(v, 3u8)
+        store.put(collector, Account { owner: SYSTEM, lamports: 1_000_000, data: [], executable: false })
+        let data = ect_make_v4_vote_bytes(
+            ect_make_key_u64(v, 2u8), collector, (100u64 * v).to_u16(), 1_000u64 * v, true,
+            [VoteEpochCredit { epoch: 1, credits: 10_000_000 + 1_000 * v, prev_credits: 0 }],
+        )
+        store.put(ect_make_key_u64(v, 1u8), Account { owner: VOTE, lamports: 5_000_000_000, data: move data, executable: false })
+    }
+    store.track_lthash = false
+    for i in 0u64..70_000u64 {
+        let stake = 1_000_000_000 + 7_919 * i
+        // Every fifth one is gone since epoch 0, every seventh one only comes in now.
+        let from = if i % 5 == 0 { 0u64 } else if i % 7 == 0 { 1u64 } else { std.u64.MAX }
+        let until = if i % 5 == 0 { 0u64 } else { std.u64.MAX }
+        store.put(ect_make_key_u64(i, 4u8), Account {
+            owner: STAKE_PROGRAM_ID, lamports: stake + rent.minimum_balance(200),
+            data: ect_make_stake_bytes(ect_make_key_u64(i % 37, 1u8), stake, from, until, 0), executable: false,
+        })
+    }
+    store.track_lthash = true
+    store
+}
+
+test "epoch_change: sixteen threads give what one gives" {
+    let sched = EpochSchedule.without_warmup(128)
+    let rent = RentSysvar { lamports_per_byte_year: 6_960, exemption_threshold_bits: 0x3ff0_0000_0000_0000u64, burn_percent: 50 }
+    let ctx = EpochChangeContext {
+        slot: 256, parent_slot: 255, block_height: 256, parent_capitalization: 500_000_000_000_000, parent_blockhash: ect_make_key(88),
+        ns_per_slot: 400_000_000, schedule: sched, inflation: InflationParams.full(), burn_percent: 50, epoch_stakes: [],
+        pre_evicted_inert_stakes: [ect_make_key_u64(10, 4u8)],
+        active_features: [
+            FeatureActivation { id: FEAT_ALPENGLOW, slot: 0 }, FeatureActivation { id: FEAT_CUSTOM_COMMISSION_COLLECTOR, slot: 0 },
+            FeatureActivation { id: FEAT_BLOCK_REVENUE_SHARING, slot: 0 }, FeatureActivation { id: FEAT_REMOVE_INACTIVE_STAKES, slot: 0 },
+            FeatureActivation { id: FEAT_RELAX_POST_EXEC_MIN_BALANCE, slot: 0 },
+        ],
+    }
+    let one = ect_wide_store(sched, rent)
+    let many = ect_wide_store(sched, rent)
+    let a = process_new_epoch(mut one, ctx)
+    provide { std.sys.Threads.Live } {
+        let pool = StrictWorkerPool.start(16u64)
+        defer { pool.shutdown() }
+        let b = process_new_epoch_in(mut pool, mut many, ctx)
+        assert a.rewards_state.rewards.len() == 56_000 && a.rewards_state.rewards == b.rewards_state.rewards
+        // Ten thousand at most go at once, beside the one that was gone before.
+        assert a.evicted_inert_stakes.len() == 10_001 && a.evicted_inert_stakes == b.evicted_inert_stakes
+        assert a.capitalization == b.capitalization && a.total_epoch_rewards == b.total_epoch_rewards && a.total_epoch_rewards > 0
+        assert a.stake_history.entries == b.stake_history.entries
+        assert a.filtered_distribution_votes.len() == 37 && b.filtered_distribution_votes.len() == 37
+        for v in 0u64..37u64 {
+            assert a.filtered_distribution_votes[v].vote_pubkey == b.filtered_distribution_votes[v].vote_pubkey
+            assert a.filtered_distribution_votes[v].stake == b.filtered_distribution_votes[v].stake
+        }
+        assert one.lthash.limbs == many.lthash.limbs
+        assert many.kept.len() == one.kept.len()
+
+        // The blocks that pay name every stake that they write to.
+        let cap = a.capitalization
+        let height: u64 = 257
+        let paid: u64 = 0
+        while a.rewards_state.active {
+            cap = distribute_partitioned_epoch_rewards(mut one, height, height, 2, true, true, mut a.rewards_state, cap)
+            let named = a.rewards_state.paid_at(height)
+            let accounts = EpochWork.over_accounts(.Changed, one, height)
+            for k in epoch_keys(pool.epoch_pass(mut one, mut accounts)) { assert k == REWARDS || named.contains(k) }
+            paid += named.len()
+            height += 1
+        }
+        assert paid == 56_000
+    }
+}

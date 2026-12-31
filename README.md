@@ -82,14 +82,14 @@ The engine behind the prices holds only the accounts that blocks have named sinc
 
 It has run beside the live chain since 31 December 2026. Its longest stretch so far is 22,845 blocks in a row without a difference. That one ended the same day at 10:27 UTC, when Solana went into epoch 1130 and our hash was another one than the chain's. Two faults were behind it: how the program counted the years of Solana's inflation, and what it told programs that ask for the stake of the epoch. Both are repaired, and it gets all 1,300 blocks right that we have recorded around that change. It has not been through a live one since.
 
-Prices and RPC answers do not come from it yet, and its source is not in this repository yet.
+Prices and RPC answers do not come from it yet. Its source is in `svm/`, and [svm/README.md](svm/README.md#every-block-in-full) says how to run it over recorded blocks or beside a node of your own, and what it does not do.
 
 ## What is in here
 
 | Folder | Written in | |
 | --- | --- | --- |
 | [`node/`](node) | Blood | The node: gossip, Turbine, repair, every check of a block, and the way of a transaction to the leader. Nothing but Blood's standard library |
-| [`svm/`](svm) | Blood | The virtual machine for Solana programs, on top of it the engine behind prices, candles and quotes, and the JIT |
+| [`svm/`](svm) | Blood | The virtual machine for Solana programs, on top of it the engine behind prices, candles and quotes, the JIT, and the program that runs every block in full |
 | [`state/`](state) | Rust | Accounts, blocks and transactions in RocksDB, and the RPC, WebSocket and gRPC servers |
 | [`web/`](web) | TypeScript, Next.js | The site and the screener |
 | [`amm/`](amm) | Blood | The swap program on mainnet |
@@ -125,13 +125,13 @@ The package refuses every signer that you have not named. Name the leader of the
 
 ## The virtual machine
 
-Solana's two validator clients, Agave and Firedancer, both have to pass the [test vectors](https://github.com/firedancer-io/test-vectors) that Firedancer keeps for them. All 7,576 of them for system calls agree with ours: the error, the result, the compute units that are left, and the hash of every piece of memory. So do all 1,955 for the loader, which puts a program's file together. One command fetches them from Firedancer's repository and runs them:
+Solana's two validator clients, Agave and Firedancer, both have to pass the [test vectors](https://github.com/firedancer-io/test-vectors) that Firedancer keeps for them. We run 64,768 of the 72,488: those for the loader, which puts a program's file together, for system calls, and for whole instructions, transactions and blocks. All of them agree with ours. For a system call that means the error, the result, the compute units that are left and the hash of every piece of memory, for a transaction its fee and every account that it has changed as well, and for a block the bank hash. One command fetches them from Firedancer's repository and runs them:
 
 ```sh
 node svm/conformance/official.mjs
 ```
 
-The vectors for whole instructions, transactions and blocks are not run yet. [svm/conformance](svm/conformance/README.md) says what exactly is compared.
+[svm/conformance](svm/conformance/README.md) says what exactly is compared, and what is not.
 
 ## The JIT
 
@@ -198,7 +198,7 @@ starts a node of your own and the site on http://localhost:4710. The node finds 
 
 ```sh
 bash node/blood.sh test                                # the node
-bash svm/blood.sh test                                 # the virtual machine and the engine
+bash svm/blood.sh test                                 # the virtual machine, the engine, and every block in full
 node svm/conformance/official.mjs                      # the virtual machine: Firedancer's vectors
 node svm/conformance/runner.mjs                        # the same with 62 vectors of our own
 bash svm/sbpf-suite/run.sh                             # the JIT in Solana's own sBPF test suite

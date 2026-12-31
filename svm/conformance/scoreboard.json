@@ -1,13 +1,13 @@
 {
   "engine": "Blood SVM (native blood build)",
   "sourceMode": "golden-protosol-suite",
-  "bloodSourcesHash": "61a2d93045b34029",
+  "bloodSourcesHash": "d65e4825c6e1d333",
   "blake3FeatureId": "0xe994a4b8eeea84f4",
-  "timestamp": "2026-12-30T07:06:18.491Z",
+  "timestamp": "2026-12-31T16:09:58.866Z",
   "timingMs": {
-    "buildCheck": 266,
-    "bloodExecution": 580,
-    "total": 861
+    "buildCheck": 250,
+    "bloodExecution": 661,
+    "total": 916
   },
   "summary": {
     "total": 62,
@@ -39,6 +39,24 @@
       "entrypoint": "sol_compat_syscall_v1",
       "total": 18,
       "passed": 18,
+      "failed": 0
+    },
+    "instr": {
+      "entrypoint": "sol_compat_instr_execute_v1",
+      "total": 0,
+      "passed": 0,
+      "failed": 0
+    },
+    "txn": {
+      "entrypoint": "sol_compat_txn_execute_v1",
+      "total": 0,
+      "passed": 0,
+      "failed": 0
+    },
+    "block": {
+      "entrypoint": "sol_compat_block_execute_v1",
+      "total": 0,
+      "passed": 0,
       "failed": 0
     }
   },
@@ -97,7 +115,7 @@
       "schema": "elf_loader",
       "entrypoint": "sol_compat_elf_loader_v1",
       "category": "elf_loader",
-      "wireBytes": 178,
+      "wireBytes": 194,
       "status": "PASS",
       "diffs": []
     },
@@ -106,7 +124,7 @@
       "schema": "elf_loader",
       "entrypoint": "sol_compat_elf_loader_v1",
       "category": "elf_loader",
-      "wireBytes": 270,
+      "wireBytes": 276,
       "status": "PASS",
       "diffs": []
     },
@@ -115,7 +133,7 @@
       "schema": "elf_loader",
       "entrypoint": "sol_compat_elf_loader_v1",
       "category": "elf_loader",
-      "wireBytes": 1075,
+      "wireBytes": 1093,
       "status": "PASS",
       "diffs": []
     },
@@ -124,7 +142,7 @@
       "schema": "elf_loader",
       "entrypoint": "sol_compat_elf_loader_v1",
       "category": "elf_loader",
-      "wireBytes": 939,
+      "wireBytes": 957,
       "status": "PASS",
       "diffs": []
     },
@@ -133,7 +151,7 @@
       "schema": "elf_loader",
       "entrypoint": "sol_compat_elf_loader_v1",
       "category": "elf_loader",
-      "wireBytes": 963,
+      "wireBytes": 981,
       "status": "PASS",
       "diffs": []
     },
@@ -142,7 +160,7 @@
       "schema": "elf_loader",
       "entrypoint": "sol_compat_elf_loader_v1",
       "category": "elf_loader",
-      "wireBytes": 202,
+      "wireBytes": 218,
       "status": "PASS",
       "diffs": []
     },

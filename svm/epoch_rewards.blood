@@ -1,0 +1,2282 @@
+/// Agave 4.5.2 Partitioned Epoch Rewards, StakeHistory, Stake Warmup/Cooldown v2,
+/// SIMD-0607 / SIMD-0550 Integer & Float Inflation, SipHash-1-3 Partitioning,
+/// `SysvarEpochRewards`, `RewardEpochDelegatedStakes`, Commission Payout, and Distribution.
+///
+/// 100% pure Blood 0.0.28. All private symbols are prefixed with `erw_` / `ERW_`.
+namespace svm
+
+// ---------------------------------------------------------------------------
+// 1. Constants & PDAs
+// ---------------------------------------------------------------------------
+
+/// Native / Core BPF Stake Program ID (canonical alias of `STAKE` from `svm/keys.blood`).
+pub const STAKE_PROGRAM_ID: Key = STAKE
+
+/// Feature Gate Program ID (`Feature111111111111111111111111111111111111`).
+pub const FEATURE_PROGRAM_ID: Key = key("Feature111111111111111111111111111111111111")
+
+/// PDA `["reward_epoch_delegated_stakes", ALPENGLOW_ID]`: bounded reward-epoch denominators.
+pub const REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT: Key = key("CHfmHwNcskfxg1ZnLatbHbmVvYbA6rLDz3Xok5a3Ku8i")
+
+/// Canonical serialized size of `SysvarEpochRewards` (`8+8+32+16+8+8+1`).
+pub const EPOCH_REWARDS_SYSVAR_BYTES: u64 = 81
+
+/// Maximum entries retained in `SysvarStakeHistory` (`solana_stake_history::MAX_ENTRIES`).
+pub const STAKE_HISTORY_MAX_ENTRIES: u64 = 512
+
+/// Canonical serialized size of `SysvarStakeHistory` (`8 + 512 * 32`).
+pub const STAKE_HISTORY_BYTES: u64 = 16_392
+
+/// Minimum valid serialized byte length of `StakeStateV2::Stake` (`4 + 120 + 72 + 1`).
+pub const STAKE_STATE_MIN_BYTES: u64 = 197
+
+/// SIMD-0357 maximum Alpenglow vote accounts per epoch.
+pub const MAX_ALPENGLOW_VOTE_ACCOUNTS: u64 = 2_000
+
+/// Max wincode serialized size of `RewardEpochDelegatedStakesAccount` (`8 + 8 + 2000 * 40`).
+pub const REWARD_EPOCH_DELEGATED_STAKES_MAX_BYTES: u64 = 80_016
+
+/// SIMD-0599 maximum inert stake delegations evicted per epoch boundary.
+pub const MAX_INERT_STAKES_REMOVED_PER_EPOCH: u64 = 10_000
+
+/// Number of blocks for epoch reward calculation (`REWARD_CALCULATION_NUM_BLOCKS`).
+pub const REWARD_CALCULATION_NUM_BLOCKS: u64 = 1
+
+/// SIMD-0607 integer inflation scale constants (`math-utils/src/inflation.rs`).
+pub const INFLATION_RATE_SCALE: u64 = 1_000_000_000_000_000
+pub const INFLATION_INITIAL_RATE: u64 = 80_000_000_000_000
+pub const INFLATION_TERMINAL_RATE: u64 = 15_000_000_000_000
+pub const INFLATION_YEAR_NS: u64 = 31_556_925_993_600_000
+
+/// Exact seconds per year used by Agave conformance / genesis (`365.242199 * 86400.0`).
+pub const SECONDS_PER_YEAR_F64: f64 = 31_556_925.9936
+
+priv const ERW_MAX_BPS: u64 = 10_000
+priv const ERW_ORIGINAL_RATE_BPS: u64 = 2_500
+priv const ERW_NEW_RATE_BPS: u64 = 900
+priv const ERW_MIGRATION_MARKER: u64 = std.u64.MAX
+priv const ERW_MAX_REWARD_BLOCKS_FACTOR: u64 = 10
+priv const ERW_RENT_UNADJUSTED_INITIAL_BALANCE: u64 = 1
+
+// ---------------------------------------------------------------------------
+// 2. Internal 128-bit & Wrapping Helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct ErwU128 {
+    hi: u64
+    lo: u64
+}
+
+priv fn erw_u128(lo: u64) -> ErwU128 {
+    ErwU128 { hi: 0, lo }
+}
+
+priv fn erw_u128_is_zero(a: ErwU128) -> bool {
+    a.hi == 0 && a.lo == 0
+}
+
+priv fn erw_u128_lt(a: ErwU128, b: ErwU128) -> bool {
+    a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)
+}
+
+priv fn erw_u128_gt(a: ErwU128, b: ErwU128) -> bool {
+    a.hi > b.hi || (a.hi == b.hi && a.lo > b.lo)
+}
+
+priv fn erw_u128_ge(a: ErwU128, b: ErwU128) -> bool {
+    a.hi > b.hi || (a.hi == b.hi && a.lo >= b.lo)
+}
+
+priv fn erw_u128_checked_add(a: ErwU128, b: ErwU128) -> Option<ErwU128> {
+    let (lo, c1) = std.u64.carrying_add(a.lo, b.lo, false)
+    let (hi, c2) = std.u64.carrying_add(a.hi, b.hi, c1)
+    if c2 { .None } else { .Some(ErwU128 { hi, lo }) }
+}
+
+priv fn erw_u128_sat_add(a: ErwU128, b: ErwU128) -> ErwU128 {
+    erw_u128_checked_add(a, b) ?? ErwU128 { hi: std.u64.MAX, lo: std.u64.MAX }
+}
+
+priv fn erw_u128_checked_sub(a: ErwU128, b: ErwU128) -> Option<ErwU128> {
+    let (lo, w1) = std.u64.borrowing_sub(a.lo, b.lo, false)
+    let (hi, w2) = std.u64.borrowing_sub(a.hi, b.hi, w1)
+    if w2 { .None } else { .Some(ErwU128 { hi, lo }) }
+}
+
+priv fn erw_u128_checked_mul(a: ErwU128, b: ErwU128) -> Option<ErwU128> {
+    if a.hi != 0 && b.hi != 0 { return .None }
+    let p00 = a.lo.mul_wide(b.lo)
+    let p01 = a.lo.mul_wide(b.hi)
+    let p10 = a.hi.mul_wide(b.lo)
+    if p01.hi != 0 || p10.hi != 0 { return .None }
+    let (hi1, c1) = std.u64.carrying_add(p00.hi, p01.lo, false)
+    if c1 { return .None }
+    let (hi2, c2) = std.u64.carrying_add(hi1, p10.lo, false)
+    if c2 { return .None }
+    .Some(ErwU128 { hi: hi2, lo: p00.lo })
+}
+
+priv fn erw_u128_sat_mul(a: ErwU128, b: ErwU128) -> ErwU128 {
+    erw_u128_checked_mul(a, b) ?? ErwU128 { hi: std.u64.MAX, lo: std.u64.MAX }
+}
+
+/// `(high, low) / d` for `high < d`, so that the answer has 64 bits (Knuth's algorithm D with two digits of 32 bits).
+@overflow(wrap)
+priv fn erw_div_two_by_one(high: u64, low: u64, d: u64) -> u64 {
+    let half: u64 = 1u64 << 32
+    let shift = d.leading_zeros()
+    let v = d << shift
+    let v1 = v >> 32
+    let v0 = v & 0xffff_ffffu64
+    let top = if shift == 0 { high } else { (high << shift) | (low >> (64 - shift)) }
+    let rest = low << shift
+    let q1 = top / v1
+    let r1 = top - q1 * v1
+    while q1 >= half || q1 * v0 > (r1 << 32) + (rest >> 32) {
+        q1 -= 1
+        r1 += v1
+        if r1 >= half { break }
+    }
+    let mid = (top << 32) + (rest >> 32) - q1 * v
+    let q0 = mid / v1
+    let r0 = mid - q0 * v1
+    while q0 >= half || q0 * v0 > (r0 << 32) + (rest & 0xffff_ffffu64) {
+        q0 -= 1
+        r0 += v1
+        if r0 >= half { break }
+    }
+    (q1 << 32) + q0
+}
+
+/// An epoch change divides several times for each of 1.4 million stakes, so the usual cases do not go bit by bit.
+priv fn erw_u128_div(n: ErwU128, d: ErwU128) -> Option<ErwU128> {
+    if erw_u128_is_zero(d) { return .None }
+    if d.hi == 0 {
+        if n.hi == 0 { return .Some(ErwU128 { hi: 0, lo: n.lo / d.lo }) }
+        return .Some(ErwU128 { hi: n.hi / d.lo, lo: erw_div_two_by_one(n.hi % d.lo, n.lo, d.lo) })
+    }
+    erw_u128_div_by_bits(n, d)
+}
+
+priv fn erw_u128_div_by_bits(n: ErwU128, d: ErwU128) -> Option<ErwU128> {
+    if erw_u128_is_zero(d) { return .None }
+    let q_hi: u64 = 0
+    let q_lo: u64 = 0
+    let r_hi: u64 = 0
+    let r_lo: u64 = 0
+    let i: u64 = 128
+    while i > 0 {
+        i -= 1
+        let bit = if i >= 64 { (n.hi >> (i - 64)) & 1 } else { (n.lo >> i) & 1 }
+        let r_top = r_hi >> 63
+        r_hi = (r_hi << 1) | (r_lo >> 63)
+        r_lo = (r_lo << 1) | bit
+        if r_top != 0 || r_hi > d.hi || (r_hi == d.hi && r_lo >= d.lo) {
+            let (new_lo, w) = std.u64.borrowing_sub(r_lo, d.lo, false)
+            let (new_hi, _) = std.u64.borrowing_sub(r_hi, d.hi, w)
+            r_lo = new_lo
+            r_hi = new_hi
+            if i >= 64 {
+                q_hi = q_hi | (1u64 << (i - 64))
+            } else {
+                q_lo = q_lo | (1u64 << i)
+            }
+        }
+    }
+    .Some(ErwU128 { hi: q_hi, lo: q_lo })
+}
+
+priv fn erw_u128_to_u64(a: ErwU128) -> Option<u64> {
+    if a.hi != 0 { .None } else { .Some(a.lo) }
+}
+
+@overflow(wrap)
+pub fn cap_wrapping_add(cap: u64, delta: u64) -> u64 { cap + delta }
+
+@overflow(wrap)
+pub fn cap_wrapping_sub(cap: u64, delta: u64) -> u64 { cap - delta }
+
+priv fn erw_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0x65, 0x72, 0x77, 0x5f, 0x73, 0x76, 0x6d, 0x5f, 0x34, 0x35, 0x32, 0x5f, 0x6b, 0x65, 0x79, 0x07])
+}
+
+priv fn erw_cmp_key(a: Key, b: Key) -> std.Ordering {
+    let i: u64 = 0
+    while i < 32 {
+        if a.bytes[i] < b.bytes[i] { return .Less }
+        if a.bytes[i] > b.bytes[i] { return .Greater }
+        i += 1
+    }
+    .Equal
+}
+
+// ---------------------------------------------------------------------------
+// 3. Exact SipHash-1-3 & `EpochRewardsHasher` (`solana-epoch-rewards-hasher`)
+// ---------------------------------------------------------------------------
+
+@inline(always) @overflow(wrap)
+priv fn erw_rotl64(x: u64, b: u64) -> u64 {
+    (x << b) | (x >> (64 - b))
+}
+
+@inline(always) @overflow(wrap)
+priv fn erw_sipround(mut v: [u64; 4]) {
+    v[0] = v[0] + v[1]
+    v[1] = erw_rotl64(v[1], 13)
+    v[1] = v[1] ^ v[0]
+    v[0] = erw_rotl64(v[0], 32)
+    v[2] = v[2] + v[3]
+    v[3] = erw_rotl64(v[3], 16)
+    v[3] = v[3] ^ v[2]
+    v[0] = v[0] + v[3]
+    v[3] = erw_rotl64(v[3], 21)
+    v[3] = v[3] ^ v[0]
+    v[2] = v[2] + v[1]
+    v[1] = erw_rotl64(v[1], 17)
+    v[1] = v[1] ^ v[2]
+    v[2] = erw_rotl64(v[2], 32)
+}
+
+/// Exact SipHash-1-3 matching Rust `siphasher::sip::SipHasher13::new_with_keys(k0, k1)`.
+@overflow(wrap)
+pub fn siphash13(k0: u64, k1: u64, data: [u8]) -> u64 {
+    let v: [u64; 4] = [
+        k0 ^ 0x736f_6d65_7073_6575u64,
+        k1 ^ 0x646f_7261_6e64_6f6du64,
+        k0 ^ 0x6c79_6765_6e65_7261u64,
+        k1 ^ 0x7465_6462_7974_6573u64,
+    ]
+    let n = data.len()
+    let blocks = n / 8
+    let i: u64 = 0
+    while i < blocks {
+        let m = std.bytes.load_u64_le(data, i * 8)
+        v[3] = v[3] ^ m
+        erw_sipround(mut v)
+        v[0] = v[0] ^ m
+        i += 1
+    }
+    let last: u64 = (n & 0xffu64) << 56
+    let rem = n & 7u64
+    let base = blocks * 8
+    let r: u64 = 0
+    while r < rem {
+        last = last | (data[base + r].to_u64() << (r * 8))
+        r += 1
+    }
+    v[3] = v[3] ^ last
+    erw_sipround(mut v)
+    v[0] = v[0] ^ last
+    v[2] = v[2] ^ 0xffu64
+    erw_sipround(mut v)
+    erw_sipround(mut v)
+    erw_sipround(mut v)
+    v[0] ^ v[1] ^ v[2] ^ v[3]
+}
+
+/// Exact Agave `EpochRewardsHasher::new(num_partitions, &parent_blockhash).hash_address_to_partition(&stake_pubkey)`.
+/// Uses SipHash-1-3 (`k0 = 0, k1 = 0`) over `parent_blockhash (32B) || stake_pubkey (32B)` and unbiased range map
+/// `((num_partitions as u128 * hash64 as u128) >> 64) as u64`.
+pub fn epoch_rewards_partition_index(parent_blockhash: Key, stake_pubkey: Key, num_partitions: u64) -> u64 {
+    if num_partitions <= 1 { return 0 }
+    let buf: [u8; 64] = [0u8; 64]
+    let i: u64 = 0
+    while i < 32 {
+        buf[i] = parent_blockhash.bytes[i]
+        buf[32 + i] = stake_pubkey.bytes[i]
+        i += 1
+    }
+    let hash64 = siphash13(0, 0, buf)
+    num_partitions.mul_wide(hash64).hi
+}
+
+// ---------------------------------------------------------------------------
+// 4. `SysvarStakeHistory` & Stake Warmup/Cooldown v2 (`solana-stake-interface 5.1.1`)
+// ---------------------------------------------------------------------------
+
+/// One epoch entry of `SysvarStakeHistory` (`StakeHistoryEntry` / `StakeActivationStatus`).
+@derive(Copy, Eq, Show)
+pub struct StakeHistoryEntry {
+    effective: u64
+    activating: u64
+    deactivating: u64
+}
+
+pub fn StakeHistoryEntry.zero() -> StakeHistoryEntry {
+    StakeHistoryEntry { effective: 0, activating: 0, deactivating: 0 }
+}
+
+pub fn StakeHistoryEntry.sat_add(a: StakeHistoryEntry, b: StakeHistoryEntry) -> StakeHistoryEntry {
+    StakeHistoryEntry {
+        effective: a.effective.saturating_add(b.effective),
+        activating: a.activating.saturating_add(b.activating),
+        deactivating: a.deactivating.saturating_add(b.deactivating),
+    }
+}
+
+/// One `(epoch, StakeHistoryEntry)` item in `SysvarStakeHistory`.
+@derive(Copy, Eq, Show)
+pub struct StakeHistoryItem {
+    epoch: u64
+    entry: StakeHistoryEntry
+}
+
+/// In-memory representation of `SysvarStakeHistory` (descending by `epoch`, max 512 entries).
+pub struct StakeHistoryData {
+    entries: Vec<StakeHistoryItem>
+}
+
+pub fn StakeHistoryData.empty() -> StakeHistoryData {
+    StakeHistoryData { entries: [] }
+}
+
+pub fn StakeHistoryData.clone_data(sh: view StakeHistoryData) -> StakeHistoryData {
+    let out: Vec<StakeHistoryItem> = Vec.with_capacity(sh.entries.len())
+    for item in sh.entries { out.push(item) }
+    StakeHistoryData { entries: move out }
+}
+
+/// Decodes bincode/wincode `SysvarStakeHistory` account bytes.
+pub fn decode_stake_history(data: [u8]) -> StakeHistoryData {
+    if data.len() < 8 { return StakeHistoryData.empty() }
+    let declared = std.bytes.load_u64_le(data, 0)
+    let fit = (data.len() - 8) / 32
+    let count = std.num.min(declared, std.num.min(fit, STAKE_HISTORY_MAX_ENTRIES))
+    let entries: Vec<StakeHistoryItem> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        let off = 8 + i * 32
+        entries.push(StakeHistoryItem {
+            epoch: std.bytes.load_u64_le(data, off),
+            entry: StakeHistoryEntry {
+                effective: std.bytes.load_u64_le(data, off + 8),
+                activating: std.bytes.load_u64_le(data, off + 16),
+                deactivating: std.bytes.load_u64_le(data, off + 24),
+            },
+        })
+        i += 1
+    }
+    StakeHistoryData { entries: move entries }
+}
+
+/// Encodes `StakeHistoryData` into exact bincode/wincode bytes (without trailing sysvar zero-padding).
+pub fn encode_stake_history(sh: view StakeHistoryData) -> Vec<u8> {
+    let count = std.num.min(sh.entries.len(), STAKE_HISTORY_MAX_ENTRIES)
+    let out = Vec.with_capacity_u8(8 + count * 32)
+    out.push_u64_le(count)
+    let i: u64 = 0
+    while i < count {
+        let item = sh.entries[i]
+        out.push_u64_le(item.epoch)
+        out.push_u64_le(item.entry.effective)
+        out.push_u64_le(item.entry.activating)
+        out.push_u64_le(item.entry.deactivating)
+        i += 1
+    }
+    out
+}
+
+/// Exact Agave `StakeHistory::get(epoch)`: `latest_epoch - epoch` direct index lookup.
+pub fn StakeHistoryData.get(sh: view StakeHistoryData, epoch: u64) -> Option<StakeHistoryEntry> {
+    if sh.entries.is_empty() { return .None }
+    let latest = sh.entries[0].epoch
+    if epoch > latest { return .None }
+    let idx = latest - epoch
+    if idx < sh.entries.len() {
+        .Some(sh.entries[idx].entry)
+    } else {
+        .None
+    }
+}
+
+/// Exact Agave `StakeHistory::add(epoch, entry)`: descending binary-search insert + truncate(512).
+pub fn StakeHistoryData.add(mut sh: StakeHistoryData, epoch: u64, entry: StakeHistoryEntry) {
+    let item = StakeHistoryItem { epoch, entry }
+    let lo: u64 = 0
+    let hi = sh.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let pe = sh.entries[mid].epoch
+        if pe == epoch {
+            sh.entries[mid] = item
+            if sh.entries.len() > STAKE_HISTORY_MAX_ENTRIES {
+                sh.entries.truncate(STAKE_HISTORY_MAX_ENTRIES)
+            }
+            return
+        }
+        // Descending order: larger epochs appear earlier (smaller index).
+        if epoch < pe { lo = mid + 1 } else { hi = mid }
+    }
+    // Insert `item` at `lo` and cap length at `STAKE_HISTORY_MAX_ENTRIES`.
+    let old_len = sh.entries.len()
+    let new_len = std.num.min(old_len + 1, STAKE_HISTORY_MAX_ENTRIES)
+    let next: Vec<StakeHistoryItem> = Vec.with_capacity(new_len)
+    let i: u64 = 0
+    while i < lo && next.len() < new_len {
+        next.push(sh.entries[i])
+        i += 1
+    }
+    if next.len() < new_len {
+        next.push(item)
+    }
+    while i < old_len && next.len() < new_len {
+        next.push(sh.entries[i])
+        i += 1
+    }
+    sh.entries = move next
+}
+
+/// Decoded `Stake` + `StakeFlags` fields from a `StakeStateV2::Stake` account (`>= 197` bytes, tag `2u32`).
+@derive(Copy, Eq)
+pub struct StakeDelegationState {
+    voter_pubkey: Key
+    stake: u64
+    activation_epoch: u64
+    deactivation_epoch: u64
+    warmup_cooldown_rate_bits: u64
+    credits_observed: u64
+    flags: u8
+}
+
+/// Decodes a `StakeStateV2::Stake` delegation if the buffer has `len >= 197` and tag `2u32`.
+pub fn decode_stake_account_delegation(data: [u8]) -> Option<StakeDelegationState> {
+    if data.len() < STAKE_STATE_MIN_BYTES { return .None }
+    if std.bytes.load_u32_le(data, 0) != 2u32 { return .None }
+    .Some(StakeDelegationState {
+        voter_pubkey: key_at(data, 124),
+        stake: std.bytes.load_u64_le(data, 156),
+        activation_epoch: std.bytes.load_u64_le(data, 164),
+        deactivation_epoch: std.bytes.load_u64_le(data, 172),
+        warmup_cooldown_rate_bits: std.bytes.load_u64_le(data, 180),
+        credits_observed: std.bytes.load_u64_le(data, 188),
+        flags: data[196],
+    })
+}
+
+/// Writes updated `StakeDelegationState` fields back into a `StakeStateV2::Stake` buffer in place,
+/// preserving `Meta` (bytes `4..124`) and any trailing zero padding (`197..len`).
+pub fn update_stake_account_bytes(mut data: Vec<u8>, state: StakeDelegationState) -> bool {
+    if data.len() < STAKE_STATE_MIN_BYTES { return false }
+    if std.bytes.load_u32_le(data, 0) != 2u32 { return false }
+    let i: u64 = 0
+    while i < 32 {
+        data[124 + i] = state.voter_pubkey.bytes[i]
+        i += 1
+    }
+    data.put_u64_le(156, state.stake)
+    data.put_u64_le(164, state.activation_epoch)
+    data.put_u64_le(172, state.deactivation_epoch)
+    data.put_u64_le(180, state.warmup_cooldown_rate_bits)
+    data.put_u64_le(188, state.credits_observed)
+    data[196] = state.flags
+    true
+}
+
+priv fn erw_warmup_cooldown_rate_bps(epoch: u64, new_rate_epoch: Option<u64>) -> u64 {
+    match new_rate_epoch {
+        .Some(act) => if epoch >= act { ERW_NEW_RATE_BPS } else { ERW_ORIGINAL_RATE_BPS },
+        .None => ERW_ORIGINAL_RATE_BPS,
+    }
+}
+
+/// Exact Agave `solana_stake_interface::warmup_cooldown_allowance::calculate_stake_change_allowance`.
+priv fn erw_calc_stake_change_allowance(
+    epoch: u64,
+    account_portion: u64,
+    cluster_portion: u64,
+    cluster_effective: u64,
+    new_rate_epoch: Option<u64>,
+) -> u64 {
+    if account_portion == 0 || cluster_portion == 0 || cluster_effective == 0 {
+        return 0
+    }
+    let rate_bps = erw_warmup_cooldown_rate_bps(epoch, new_rate_epoch)
+    let p1 = account_portion.mul_wide(cluster_effective)
+    let num = erw_u128_sat_mul(ErwU128 { hi: p1.hi, lo: p1.lo }, erw_u128(rate_bps))
+    let d = cluster_portion.mul_wide(ERW_MAX_BPS)
+    let den = ErwU128 { hi: d.hi, lo: d.lo }
+    let delta = erw_u128_div(num, den) ?? erw_u128(0)
+    let cap = erw_u128(account_portion)
+    if erw_u128_lt(delta, cap) { delta.lo } else { account_portion }
+}
+
+priv fn erw_stake_and_activating_v2(
+    del: StakeDelegationState,
+    target_epoch: u64,
+    history: view StakeHistoryData,
+    new_rate_epoch: Option<u64>,
+) -> (u64, u64) {
+    let delegated_stake = del.stake
+    if del.activation_epoch == std.u64.MAX {
+        return (delegated_stake, 0)
+    }
+    if del.activation_epoch == del.deactivation_epoch {
+        return (0, 0)
+    }
+    if target_epoch == del.activation_epoch {
+        return (0, delegated_stake)
+    }
+    if target_epoch < del.activation_epoch {
+        return (0, 0)
+    }
+    let .Some(prev_cluster) = history.get(del.activation_epoch) else {
+        return (delegated_stake, 0)
+    }
+    let prev_epoch = del.activation_epoch
+    let activated_stake_amount: u64 = 0
+    while true {
+        let current_epoch = prev_epoch + 1
+        if prev_cluster.activating == 0 {
+            break
+        }
+        let remaining = delegated_stake - activated_stake_amount
+        let newly_effective = erw_calc_stake_change_allowance(
+            current_epoch,
+            remaining,
+            prev_cluster.activating,
+            prev_cluster.effective,
+            new_rate_epoch,
+        )
+        let step = if newly_effective > 1 { newly_effective } else { 1 }
+        activated_stake_amount = activated_stake_amount.saturating_add(step)
+        if activated_stake_amount >= delegated_stake {
+            activated_stake_amount = delegated_stake
+            break
+        }
+        if current_epoch >= target_epoch || current_epoch >= del.deactivation_epoch {
+            break
+        }
+        match history.get(current_epoch) {
+            .Some(next_cluster) => {
+                prev_epoch = current_epoch
+                prev_cluster = next_cluster
+            },
+            .None => break,
+        }
+    }
+    (activated_stake_amount, delegated_stake - activated_stake_amount)
+}
+
+/// Exact Agave `Delegation::stake_activating_and_deactivating_v2`.
+pub fn stake_activating_and_deactivating_v2(
+    del: StakeDelegationState,
+    target_epoch: u64,
+    history: view StakeHistoryData,
+    new_rate_epoch: Option<u64>,
+) -> StakeHistoryEntry {
+    let (effective_stake, activating_stake) = erw_stake_and_activating_v2(del, target_epoch, history, new_rate_epoch)
+    if target_epoch < del.deactivation_epoch {
+        return StakeHistoryEntry {
+            effective: effective_stake,
+            activating: activating_stake,
+            deactivating: 0,
+        }
+    }
+    if target_epoch == del.deactivation_epoch {
+        return StakeHistoryEntry {
+            effective: effective_stake,
+            activating: 0,
+            deactivating: effective_stake,
+        }
+    }
+    let .Some(prev_cluster) = history.get(del.deactivation_epoch) else {
+        return StakeHistoryEntry.zero()
+    }
+    let prev_epoch = del.deactivation_epoch
+    let remaining = effective_stake
+    while true {
+        let current_epoch = prev_epoch + 1
+        if prev_cluster.deactivating == 0 {
+            break
+        }
+        let newly_deactivated = erw_calc_stake_change_allowance(
+            current_epoch,
+            remaining,
+            prev_cluster.deactivating,
+            prev_cluster.effective,
+            new_rate_epoch,
+        )
+        let step = if newly_deactivated > 1 { newly_deactivated } else { 1 }
+        remaining = remaining.saturating_sub(step)
+        if remaining == 0 {
+            break
+        }
+        if current_epoch >= target_epoch {
+            break
+        }
+        match history.get(current_epoch) {
+            .Some(next_cluster) => {
+                prev_epoch = current_epoch
+                prev_cluster = next_cluster
+            },
+            .None => break,
+        }
+    }
+    StakeHistoryEntry {
+        effective: remaining,
+        activating: 0,
+        deactivating: remaining,
+    }
+}
+
+/// Exact Agave `Delegation::stake_v2`.
+pub fn stake_effective_v2(
+    del: StakeDelegationState,
+    target_epoch: u64,
+    history: view StakeHistoryData,
+    new_rate_epoch: Option<u64>,
+) -> u64 {
+    stake_activating_and_deactivating_v2(del, target_epoch, history, new_rate_epoch).effective
+}
+
+/// Exact Agave `stakes::is_delegation_inert` (SIMD-0599).
+pub fn is_stake_delegation_inert(
+    del: StakeDelegationState,
+    epoch: u64,
+    history: view StakeHistoryData,
+    new_rate_epoch: Option<u64>,
+) -> bool {
+    let st = stake_activating_and_deactivating_v2(del, epoch, history, new_rate_epoch)
+    st.effective == 0 && st.activating == 0
+}
+
+// ---------------------------------------------------------------------------
+// 5. `SysvarEpochRewards` & `RewardEpochDelegatedStakes` Codecs
+// ---------------------------------------------------------------------------
+
+/// Decoded `SysvarEpochRewards` (`SIZE = 81` bytes).
+@derive(Copy, Eq)
+pub struct EpochRewardsSysvar {
+    distribution_starting_block_height: u64
+    num_partitions: u64
+    parent_blockhash: Key
+    total_points_lo: u64
+    total_points_hi: u64
+    total_rewards: u64
+    distributed_rewards: u64
+    active: bool
+}
+
+/// Decodes 81-byte `SysvarEpochRewards`.
+pub fn decode_epoch_rewards_sysvar(data: [u8]) -> Option<EpochRewardsSysvar> {
+    if data.len() < EPOCH_REWARDS_SYSVAR_BYTES { return .None }
+    let active_b = data[80]
+    if active_b > 1u8 { return .None }
+    .Some(EpochRewardsSysvar {
+        distribution_starting_block_height: std.bytes.load_u64_le(data, 0),
+        num_partitions: std.bytes.load_u64_le(data, 8),
+        parent_blockhash: key_at(data, 16),
+        total_points_lo: std.bytes.load_u64_le(data, 48),
+        total_points_hi: std.bytes.load_u64_le(data, 56),
+        total_rewards: std.bytes.load_u64_le(data, 64),
+        distributed_rewards: std.bytes.load_u64_le(data, 72),
+        active: active_b == 1u8,
+    })
+}
+
+/// Encodes `EpochRewardsSysvar` into exact 81-byte Agave wincode/bincode layout.
+pub fn encode_epoch_rewards_sysvar(er: EpochRewardsSysvar) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(EPOCH_REWARDS_SYSVAR_BYTES)
+    out.push_u64_le(er.distribution_starting_block_height)
+    out.push_u64_le(er.num_partitions)
+    out.push_bytes(er.parent_blockhash.bytes)
+    out.push_u64_le(er.total_points_lo)
+    out.push_u64_le(er.total_points_hi)
+    out.push_u64_le(er.total_rewards)
+    out.push_u64_le(er.distributed_rewards)
+    out.push(if er.active { 1u8 } else { 0u8 })
+    out
+}
+
+/// Bounded reward-epoch delegated stakes stored in `REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT`.
+pub struct RewardEpochDelegatedStakesData {
+    epoch: u64
+    entries: Vec<(Key, u64)>
+}
+
+pub fn RewardEpochDelegatedStakesData.get(reds: view RewardEpochDelegatedStakesData, vote_pubkey: Key) -> Option<u64> {
+    for pair in reds.entries {
+        if pair.0 == vote_pubkey { return .Some(pair.1) }
+    }
+    .None
+}
+
+/// Decodes `RewardEpochDelegatedStakesAccount` from raw wincode bytes.
+pub fn decode_reward_epoch_delegated_stakes(data: [u8]) -> Option<RewardEpochDelegatedStakesData> {
+    if data.len() < 16 { return .None }
+    let epoch = std.bytes.load_u64_le(data, 0)
+    let count = std.bytes.load_u64_le(data, 8)
+    if count > MAX_ALPENGLOW_VOTE_ACCOUNTS { return .None }
+    if 16 + count * 40 > data.len() { return .None }
+    let entries: Vec<(Key, u64)> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        let off = 16 + i * 40
+        entries.push((key_at(data, off), std.bytes.load_u64_le(data, off + 32)))
+        i += 1
+    }
+    .Some(RewardEpochDelegatedStakesData { epoch, entries: move entries })
+}
+
+/// Encodes `RewardEpochDelegatedStakesData` sorted ascending by `vote_pubkey` bytes (exact wincode).
+pub fn encode_reward_epoch_delegated_stakes(reds: view RewardEpochDelegatedStakesData) -> Vec<u8> {
+    let sorted: Vec<(Key, u64)> = Vec.with_capacity(reds.entries.len())
+    for pair in reds.entries { sorted.push(pair) }
+    sorted.sort_by({ a, b => erw_cmp_key(a.0, b.0) })
+    let out = Vec.with_capacity_u8(16 + sorted.len() * 40)
+    out.push_u64_le(reds.epoch)
+    out.push_u64_le(sorted.len())
+    for pair in sorted {
+        out.push_bytes(pair.0.bytes)
+        out.push_u64_le(pair.1)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 6. Float & SIMD-0607 / SIMD-0550 Integer Inflation (`math-utils/src/inflation.rs`)
+// ---------------------------------------------------------------------------
+
+/// Inflation curve parameters matching `solana_inflation::Inflation`.
+@derive(Copy, Show)
+pub struct InflationParams {
+    initial: f64
+    terminal: f64
+    taper: f64
+    foundation: f64
+    foundation_term: f64
+}
+
+pub fn InflationParams.default_solana() -> InflationParams {
+    InflationParams {
+        initial: 0.08,
+        terminal: 0.015,
+        taper: 0.15,
+        foundation: 0.05,
+        foundation_term: 7.0,
+    }
+}
+
+pub fn InflationParams.pico() -> InflationParams {
+    InflationParams {
+        initial: 0.0001,
+        terminal: 0.0001,
+        taper: 1.0,
+        foundation: 0.0,
+        foundation_term: 0.0,
+    }
+}
+
+pub fn InflationParams.full() -> InflationParams {
+    InflationParams {
+        initial: 0.08,
+        terminal: 0.015,
+        taper: 0.15,
+        foundation: 0.0,
+        foundation_term: 0.0,
+    }
+}
+
+/// Float inflation `Inflation::validator(year)`.
+pub fn inflation_validator_rate_f64(infl: InflationParams, year: f64) -> f64 {
+    let tapered = infl.initial * std.f64.pow(1.0 - infl.taper, year)
+    let total = if tapered > infl.terminal { tapered } else { infl.terminal }
+    let foundation = if year < infl.foundation_term { total * infl.foundation } else { 0.0 }
+    total - foundation
+}
+
+/// SIMD-0607 Q64 identity `1 << 64`.
+priv const ERW_DECAY_SCALE: ErwU128 = ErwU128 { hi: 1, lo: 0 }
+
+/// Exact `math-utils/src/inflation.rs::approximate_logarithm(numerator, denominator)`.
+priv fn erw_approx_log_q64(numerator: u64, denominator: u64) -> Option<ErwU128> {
+    if denominator == 0 || numerator < denominator { return .None }
+    let z_num = erw_u128(numerator - denominator)
+    let z_den = erw_u128_checked_add(erw_u128(numerator), erw_u128(denominator))?
+    let z_num_sq = erw_u128_checked_mul(z_num, z_num)?
+    let z_den_sq = erw_u128_checked_mul(z_den, z_den)?
+    let term = erw_u128_div(erw_u128_checked_mul(ERW_DECAY_SCALE, z_num)?, z_den)?
+    let sum = erw_u128(0)
+    let i: u64 = 0
+    while i < 32 {
+        let divisor = erw_u128(i * 2 + 1)
+        sum = erw_u128_checked_add(sum, erw_u128_div(term, divisor)?)?
+        if i < 31 {
+            term = erw_u128_div(erw_u128_checked_mul(term, z_num_sq)?, z_den_sq)?
+        }
+        i += 1
+    }
+    erw_u128_checked_mul(sum, erw_u128(2))
+}
+
+/// Exact `math-utils/src/inflation.rs::approximate_exponential(x)`.
+priv fn erw_approx_exp_q64(x: ErwU128) -> Option<ErwU128> {
+    let scale2 = ErwU128 { hi: 2, lo: 0 }
+    let scale3 = ErwU128 { hi: 3, lo: 0 }
+    let second = erw_u128_div(erw_u128_checked_mul(x, x)?, scale2)?
+    let third = erw_u128_div(erw_u128_checked_mul(second, x)?, scale3)?
+    let dec = erw_u128_checked_add(erw_u128_checked_sub(x, second)?, third)?
+    erw_u128_checked_sub(ERW_DECAY_SCALE, dec)
+}
+
+/// Exact `math-utils/src/inflation.rs::mul_decay_floor(a, b)`.
+priv fn erw_mul_decay_floor(a: ErwU128, b: ErwU128) -> Option<ErwU128> {
+    if erw_u128_gt(a, ERW_DECAY_SCALE) || erw_u128_gt(b, ERW_DECAY_SCALE) { return .None }
+    if a == ERW_DECAY_SCALE { return .Some(b) }
+    if b == ERW_DECAY_SCALE { return .Some(a) }
+    // Both a, b < 2^64 so a.hi == 0 && b.hi == 0 -> product is a.lo * b.lo, >> 64 is `.hi`!
+    let prod = a.lo.mul_wide(b.lo)
+    .Some(erw_u128(prod.hi))
+}
+
+/// Exact `math-utils/src/inflation.rs::pow_decay_floor(base, slots)`.
+priv fn erw_pow_decay_floor(base_in: ErwU128, slots_in: u64) -> Option<ErwU128> {
+    let base = base_in
+    let slots = slots_in
+    if erw_u128_gt(base, ERW_DECAY_SCALE) { return .None }
+    let result = ERW_DECAY_SCALE
+    while slots > 0 {
+        if (slots & 1) != 0 {
+            result = erw_mul_decay_floor(result, base)?
+        }
+        slots = slots >> 1
+        if slots > 0 {
+            base = erw_mul_decay_floor(base, base)?
+        }
+    }
+    .Some(result)
+}
+
+/// Exact Agave SIMD-0607 `math_utils::inflation::decayed_rate`.
+pub fn inflation_decayed_rate_u64(
+    anchor_rate: u64,
+    taper_num: u64,
+    taper_den: u64,
+    ns_per_slot: u64,
+    slots: u64,
+) -> Option<u64> {
+    if ns_per_slot == 0 || taper_den == 0 || taper_num >= taper_den || anchor_rate > INFLATION_RATE_SCALE {
+        return .None
+    }
+    let annual_exp = erw_approx_log_q64(taper_den, taper_den - taper_num)?
+    let slot_exp = erw_u128_div(erw_u128_checked_mul(annual_exp, erw_u128(ns_per_slot))?, erw_u128(INFLATION_YEAR_NS))?
+    let factor = erw_approx_exp_q64(slot_exp)?
+    let decay = erw_pow_decay_floor(factor, slots)?
+    let scaled = erw_u128_checked_mul(erw_u128(anchor_rate), decay)?
+    // Right shift by 64 = scaled.hi
+    .Some(scaled.hi)
+}
+
+/// Exact Agave SIMD-0607 `math_utils::inflation::epoch_reward` (two separate floors).
+pub fn inflation_epoch_reward_integer(
+    capitalization: u64,
+    rate: u64,
+    slots_in_epoch: u64,
+    ns_per_slot: u64,
+) -> Option<u64> {
+    if rate > INFLATION_RATE_SCALE || ns_per_slot == 0 { return .None }
+    let p_ann = capitalization.mul_wide(rate)
+    let annual = erw_u128_div(ErwU128 { hi: p_ann.hi, lo: p_ann.lo }, erw_u128(INFLATION_RATE_SCALE))?
+    let num1 = erw_u128_checked_mul(annual, erw_u128(slots_in_epoch))?
+    let num2 = erw_u128_checked_mul(num1, erw_u128(ns_per_slot))?
+    let reward = erw_u128_div(num2, erw_u128(INFLATION_YEAR_NS))?
+    erw_u128_to_u64(reward)
+}
+
+// ---------------------------------------------------------------------------
+// 7. Vote Account Snapshot, Sysvar Store Helpers & Alpenglow Epoch Type
+// ---------------------------------------------------------------------------
+
+/// Snapshot of one vote account for epoch rewards / epoch stakes calculations.
+pub struct EpochVoteSnapshot {
+    vote_pubkey: Key
+    node_pubkey: Key
+    stake: u64
+    lamports: u64
+    commission_bps: u16
+    inflation_rewards_collector: Key
+    block_revenue_collector: Key
+    block_revenue_commission_bps: u16
+    pending_delegator_rewards: u64
+    has_bls_pubkey: bool
+    is_v4: bool
+    epoch_credits: Vec<VoteEpochCredit>
+}
+
+pub fn EpochVoteSnapshot.clone_snap(v: view EpochVoteSnapshot) -> EpochVoteSnapshot {
+    let ecs: Vec<VoteEpochCredit> = Vec.with_capacity(v.epoch_credits.len())
+    for ec in v.epoch_credits { ecs.push(ec) }
+    EpochVoteSnapshot {
+        vote_pubkey: v.vote_pubkey,
+        node_pubkey: v.node_pubkey,
+        stake: v.stake,
+        lamports: v.lamports,
+        commission_bps: v.commission_bps,
+        inflation_rewards_collector: v.inflation_rewards_collector,
+        block_revenue_collector: v.block_revenue_collector,
+        block_revenue_commission_bps: v.block_revenue_commission_bps,
+        pending_delegator_rewards: v.pending_delegator_rewards,
+        has_bls_pubkey: v.has_bls_pubkey,
+        is_v4: v.is_v4,
+        epoch_credits: move ecs,
+    }
+}
+
+pub fn EpochVoteSnapshot.credits(v: view EpochVoteSnapshot) -> u64 {
+    if v.epoch_credits.is_empty() { 0u64 } else { v.epoch_credits[v.epoch_credits.len() - 1].credits }
+}
+
+/// Checks Agave `VoteStateVersions::is_correct_size_and_initialized`.
+pub fn is_vote_account_size_and_initialized(data: [u8]) -> bool {
+    if data.len() == VOTE_STATE_V4_SIZE && std.bytes.load_u32_le(data, 0) == 3u32 {
+        return true
+    }
+    if (data.len() == 3762 && std.bytes.load_u32_le(data, 0) == 2u32)
+        || (data.len() == 3731 && std.bytes.load_u32_le(data, 0) == 1u32)
+    {
+        // Bytes 4..118 must not be all zero (`DEFAULT_PRIOR_VOTERS_OFFSET = 114`).
+        let i: u64 = 4
+        while i < 118 {
+            if data[i] != 0u8 { return true }
+            i += 1
+        }
+        return false
+    }
+    false
+}
+
+/// Builds an `EpochVoteSnapshot` directly from a live on-chain vote account in `Store`.
+pub fn decode_epoch_vote_snapshot(vote_pubkey: Key, acc: view Account, stake: u64) -> Option<EpochVoteSnapshot> {
+    if acc.lamports == 0 || acc.owner != VOTE { return .None }
+    if !is_vote_account_size_and_initialized(acc.data) { return .None }
+    let tag = std.bytes.load_u32_le(acc.data, 0)
+    let vs = decode_vote_state_any(vote_pubkey, acc.data)?
+    .Some(EpochVoteSnapshot {
+        vote_pubkey,
+        node_pubkey: vs.node_pubkey,
+        stake,
+        lamports: acc.lamports,
+        commission_bps: vs.inflation_rewards_commission_bps,
+        inflation_rewards_collector: vs.inflation_rewards_collector,
+        block_revenue_collector: vs.block_revenue_collector,
+        block_revenue_commission_bps: vs.block_revenue_commission_bps,
+        pending_delegator_rewards: vs.pending_delegator_rewards,
+        has_bls_pubkey: vs.bls_pubkey_compressed is .Some(_),
+        is_v4: tag == 3u32,
+        epoch_credits: move vs.epoch_credits,
+    })
+}
+
+/// Reads `SysvarRent` from `store` accepting ANY `burn_percent: u8` (`0..=255`), matching Agave
+/// `solana-rent-4.5.0` where `burn_percent` is a deprecated raw byte without `<= 100` validation.
+pub fn read_rent_sysvar_raw(store: Store) -> RentSysvar {
+    if store.sysvar(RENT) is .Some(data) {
+        if data.len() >= RENT_BYTES {
+            return RentSysvar {
+                lamports_per_byte_year: std.bytes.load_u64_le(data, 0),
+                exemption_threshold_bits: std.bytes.load_u64_le(data, 8),
+                burn_percent: data[16],
+            }
+        }
+        if data.len() >= 16 {
+            return RentSysvar {
+                lamports_per_byte_year: std.bytes.load_u64_le(data, 0),
+                exemption_threshold_bits: std.bytes.load_u64_le(data, 8),
+                burn_percent: DEFAULT_BURN_PERCENT,
+            }
+        }
+    }
+    RentSysvar.mainnet()
+}
+
+/// Exact Agave 4.5.2 `Rent::minimum_balance_unchecked` with integer fast paths for `1.0` & `2.0`
+/// and full IEEE-754 `f64` math for arbitrary thresholds.
+pub fn rent_minimum_balance_agave(r: RentSysvar, data_len: u64) -> u64 {
+    let total_bytes = ACCOUNT_STORAGE_OVERHEAD.saturating_add(data_len)
+    if r.exemption_threshold_bits == 0x3ff0_0000_0000_0000u64 {
+        return total_bytes.saturating_mul(r.lamports_per_byte_year)
+    }
+    if r.exemption_threshold_bits == 0x4000_0000_0000_0000u64 {
+        return total_bytes.saturating_mul(r.lamports_per_byte_year).saturating_mul(2)
+    }
+    r.minimum_balance(data_len)
+}
+
+/// Computes Agave's `Rent::minimum_balance(data_len)` from `store`'s raw `SysvarRent` bytes.
+pub fn store_rent_raw(store: Store, data_len: u64) -> u64 {
+    rent_minimum_balance_agave(read_rent_sysvar_raw(store), data_len)
+}
+
+/// Exact Agave `Bank::update_sysvar_account` + `adjust_sysvar_balance_for_rent` + capitalization delta,
+/// using an explicit `rent` policy (needed when `update_rent()` updates `SysvarRent` using the NEW
+/// `lamports_per_byte` before the old sysvar account is overwritten).
+pub fn update_sysvar_account_with_rent(
+    mut store: Store,
+    slot: u64,
+    cap: u64,
+    key: Key,
+    canonical_len: u64,
+    data: [u8],
+    inherit_lamports: bool,
+    rent: RentSysvar,
+) -> u64 {
+    store.require_known(key, slot, "epoch_rewards.update_sysvar")
+    let target_len = if data.len() > canonical_len { data.len() } else { canonical_len }
+    let padded = Vec.filled<u8>(target_len, 0u8)
+    if data.len() > 0 {
+        padded.copy_from_slice(0, data, 0, data.len())
+    }
+    let place = store.place(key)
+    let old_lamports = if place != NO_PLACE { store.kept[place].account.lamports } else { 0u64 }
+    let base_lamports = if inherit_lamports && place != NO_PLACE {
+        old_lamports
+    } else {
+        ERW_RENT_UNADJUSTED_INITIAL_BALANCE
+    }
+    let min_rent = std.num.max(1u64, rent_minimum_balance_agave(rent, target_len))
+    let new_lamports = std.num.max(base_lamports, min_rent)
+    let next_cap = if new_lamports > old_lamports {
+        cap_wrapping_add(cap, new_lamports - old_lamports)
+    } else if new_lamports < old_lamports {
+        cap_wrapping_sub(cap, old_lamports - new_lamports)
+    } else {
+        cap
+    }
+    store.put_at(
+        key,
+        Account { owner: SYSVAR, lamports: new_lamports, data: padded.clone(), executable: false },
+        slot,
+    )
+    let updated = false
+    let i: u64 = 0
+    while i < store.sysvars.len() {
+        if store.sysvars[i].0 == key {
+            store.sysvars[i].1 = padded.clone()
+            updated = true
+            break
+        }
+        i += 1
+    }
+    if !updated {
+        store.sysvars.push((key, move padded))
+    }
+    next_cap
+}
+
+/// Exact Agave `Bank::update_sysvar_account` + `adjust_sysvar_balance_for_rent` + capitalization delta.
+/// When `inherit_lamports` is `false`, uses `RENT_UNADJUSTED_INITIAL_BALANCE = 1` (used when
+/// deactivating `SysvarEpochRewards` under `block_revenue_sharing` to burn leftover dust).
+pub fn update_sysvar_account_cap(
+    mut store: Store,
+    slot: u64,
+    cap: u64,
+    key: Key,
+    canonical_len: u64,
+    data: [u8],
+    inherit_lamports: bool,
+) -> u64 {
+    let rent = read_rent_sysvar_raw(store)
+    update_sysvar_account_with_rent(mut store, slot, cap, key, canonical_len, data, inherit_lamports, rent)
+}
+
+/// Exact Agave `Bank::store_account_and_update_capitalization` for system-owned PDAs.
+pub fn store_account_and_update_cap(
+    mut store: Store,
+    slot: u64,
+    cap: u64,
+    key: Key,
+    move acc: Account,
+) -> u64 {
+    store.require_known(key, slot, "epoch_rewards.store_account")
+    let place = store.place(key)
+    let old_lamports = if place != NO_PLACE { store.kept[place].account.lamports } else { 0u64 }
+    let new_lamports = acc.lamports
+    let next_cap = if new_lamports > old_lamports {
+        cap_wrapping_add(cap, new_lamports - old_lamports)
+    } else if new_lamports < old_lamports {
+        cap_wrapping_sub(cap, old_lamports - new_lamports)
+    } else {
+        cap
+    }
+    store.put_at(key, move acc, slot)
+    next_cap
+}
+
+/// Reads the Alpenglow migration slot from `GENESIS_CERTIFICATE_ACCOUNT` (first 8 bytes LE) if present and non-empty.
+pub fn get_alpenglow_migration_slot(store: Store) -> Option<u64> {
+    let acc = store.account(GENESIS_CERTIFICATE_ACCOUNT)?
+    if acc.lamports == 0 || acc.data.len() < 8 { return .None }
+    .Some(std.bytes.load_u64_le(acc.data, 0))
+}
+
+/// Exact Agave `AlpenglowEpochType` classification for a rewarded epoch.
+@derive(Copy, Eq, Show)
+pub enum AlpenglowEpochKind {
+    Tower
+    Migration { num_tower_slots: u64, num_ag_slots: u64, migration_epoch: u64 }
+    Alpenglow { migration_epoch: u64 }
+}
+
+/// Returns whether `rewarded_epoch` is an Alpenglow or Migration epoch (`migration_epoch <= rewarded_epoch`).
+pub fn is_alpenglow_or_migration_epoch(store: Store, schedule: EpochSchedule, rewarded_epoch: u64) -> bool {
+    match get_alpenglow_migration_slot(store) {
+        .Some(mig_slot) => schedule.get_epoch(mig_slot) <= rewarded_epoch,
+        .None => false,
+    }
+}
+
+/// Classifies `rewarded_epoch` as `Tower`, `Migration`, or `Alpenglow`.
+pub fn detect_alpenglow_epoch_kind(store: Store, schedule: EpochSchedule, rewarded_epoch: u64) -> AlpenglowEpochKind {
+    let .Some(mig_slot) = get_alpenglow_migration_slot(store) else {
+        return .Tower
+    }
+    let mig_epoch = schedule.get_epoch(mig_slot)
+    if mig_epoch < rewarded_epoch {
+        .Alpenglow { migration_epoch: mig_epoch }
+    } else if mig_epoch > rewarded_epoch {
+        .Tower
+    } else {
+        let first_slot = schedule.get_first_slot_in_epoch(mig_epoch)
+        let num_tower_slots = mig_slot.saturating_sub(first_slot).saturating_add(1)
+        let slots_in_epoch = schedule.get_slots_in_epoch(mig_epoch)
+        let num_ag_slots = slots_in_epoch.saturating_sub(num_tower_slots)
+        .Migration { num_tower_slots, num_ag_slots, migration_epoch: mig_epoch }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Points, Commission Split & Stake Redemption (`inflation_rewards/`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct ErwPointValue {
+    rewards: u64
+    points: ErwU128
+}
+
+@derive(Copy, Eq, Show)
+priv struct ErwCalcPoints {
+    tower_points: ErwU128
+    ag_points: ErwU128
+    new_credits_observed: u64
+    force_credits_update: bool
+}
+
+priv fn erw_calc_earned_credits(
+    credits_in_stake: u64,
+    final_ec: u64,
+    initial_ec: u64,
+    mut new_credits_observed: u64,
+) -> u64 {
+    let earned = if credits_in_stake < initial_ec {
+        final_ec.saturating_sub(initial_ec)
+    } else if credits_in_stake < final_ec {
+        final_ec.saturating_sub(new_credits_observed)
+    } else {
+        0u64
+    }
+    if final_ec > new_credits_observed {
+        new_credits_observed = final_ec
+    }
+    earned
+}
+
+priv fn erw_tower_epoch_credits_iter(
+    del: StakeDelegationState,
+    epoch_credits: [VoteEpochCredit],
+    history: view StakeHistoryData,
+    new_rate_epoch: Option<u64>,
+) -> (ErwU128, u64, bool, u64) {
+    let points = erw_u128(0)
+    let new_cred = del.credits_observed
+    let saw_marker = false
+    let idx: u64 = 0
+    while idx < epoch_credits.len() {
+        let ec = epoch_credits[idx]
+        if ec.epoch == ERW_MIGRATION_MARKER && ec.credits == ERW_MIGRATION_MARKER && ec.prev_credits == ERW_MIGRATION_MARKER {
+            saw_marker = true
+            idx += 1
+            break
+        }
+        let earned = erw_calc_earned_credits(del.credits_observed, ec.credits, ec.prev_credits, mut new_cred)
+        let stake_amt = stake_effective_v2(del, ec.epoch, history, new_rate_epoch)
+        let prod = stake_amt.mul_wide(earned)
+        points = erw_u128_sat_add(points, ErwU128 { hi: prod.hi, lo: prod.lo })
+        idx += 1
+    }
+    (points, new_cred, saw_marker, idx)
+}
+
+priv fn erw_calc_alpenglow_points(
+    del: StakeDelegationState,
+    maybe_ec: Option<VoteEpochCredit>,
+    history: view StakeHistoryData,
+    new_rate_epoch: Option<u64>,
+    reward_epoch: u64,
+    total_stake: u64,
+) -> (ErwU128, u64, bool) {
+    let .Some(ec) = maybe_ec else {
+        return (erw_u128(0), del.credits_observed, false)
+    }
+    if ec.epoch != reward_epoch {
+        return (erw_u128(0), del.credits_observed, false)
+    }
+    let new_cred = del.credits_observed
+    let earned = erw_calc_earned_credits(del.credits_observed, ec.credits, ec.prev_credits, mut new_cred)
+    let stake_amt = stake_effective_v2(del, ec.epoch, history, new_rate_epoch)
+    if earned == 0 || stake_amt == 0 {
+        return (erw_u128(0), new_cred, false)
+    }
+    if total_stake == 0 {
+        return (erw_u128(0), new_cred, true)
+    }
+    let prod = earned.mul_wide(stake_amt)
+    let q = erw_u128_div(ErwU128 { hi: prod.hi, lo: prod.lo }, erw_u128(total_stake)) ?? erw_u128(0)
+    (q, new_cred, false)
+}
+
+priv fn erw_calc_stake_points_and_credits(
+    del: StakeDelegationState,
+    vote: view EpochVoteSnapshot,
+    history: view StakeHistoryData,
+    new_rate_epoch: Option<u64>,
+    ag_kind: AlpenglowEpochKind,
+    reward_epoch: u64,
+    total_stake: u64,
+) -> ErwCalcPoints {
+    let credits_in_stake = del.credits_observed
+    let credits_in_vote = vote.credits()
+    if credits_in_vote < credits_in_stake {
+        return ErwCalcPoints {
+            tower_points: erw_u128(0),
+            ag_points: erw_u128(0),
+            new_credits_observed: credits_in_vote,
+            force_credits_update: true,
+        }
+    }
+    if credits_in_vote == credits_in_stake {
+        return ErwCalcPoints {
+            tower_points: erw_u128(0),
+            ag_points: erw_u128(0),
+            new_credits_observed: credits_in_stake,
+            force_credits_update: false,
+        }
+    }
+    match ag_kind {
+        .Tower => {
+            let (tp, nc, _, _) = erw_tower_epoch_credits_iter(del, vote.epoch_credits, history, new_rate_epoch)
+            ErwCalcPoints { tower_points: tp, ag_points: erw_u128(0), new_credits_observed: nc, force_credits_update: false }
+        },
+        .Migration { .. } => {
+            let (tp, tnc, saw_marker, next_idx) = erw_tower_epoch_credits_iter(del, vote.epoch_credits, history, new_rate_epoch)
+            if saw_marker {
+                let maybe_next: Option<VoteEpochCredit> = if next_idx < vote.epoch_credits.len() {
+                    .Some(vote.epoch_credits[next_idx])
+                } else {
+                    .None
+                }
+                let (agp, agnc, failed) = erw_calc_alpenglow_points(del, maybe_next, history, new_rate_epoch, reward_epoch, total_stake)
+                if failed {
+                    return ErwCalcPoints {
+                        tower_points: erw_u128(0),
+                        ag_points: erw_u128(0),
+                        new_credits_observed: agnc,
+                        force_credits_update: true,
+                    }
+                }
+                ErwCalcPoints {
+                    tower_points: tp,
+                    ag_points: agp,
+                    new_credits_observed: std.num.max(tnc, agnc),
+                    force_credits_update: false,
+                }
+            } else {
+                ErwCalcPoints {
+                    tower_points: tp,
+                    ag_points: erw_u128(0),
+                    new_credits_observed: std.num.max(tnc, del.credits_observed),
+                    force_credits_update: false,
+                }
+            }
+        },
+        .Alpenglow { .. } => {
+            let maybe_last: Option<VoteEpochCredit> = if vote.epoch_credits.is_empty() {
+                .None
+            } else {
+                .Some(vote.epoch_credits[vote.epoch_credits.len() - 1])
+            }
+            let (agp, agnc, failed) = erw_calc_alpenglow_points(del, maybe_last, history, new_rate_epoch, reward_epoch, total_stake)
+            if failed {
+                return ErwCalcPoints {
+                    tower_points: erw_u128(0),
+                    ag_points: erw_u128(0),
+                    new_credits_observed: agnc,
+                    force_credits_update: true,
+                }
+            }
+            ErwCalcPoints {
+                tower_points: erw_u128(0),
+                ag_points: agp,
+                new_credits_observed: agnc,
+                force_credits_update: false,
+            }
+        },
+    }
+}
+
+priv fn erw_delegation_may_need_adjustment(
+    current_delegation: u64,
+    new_delegation_with_rewards: u64,
+    lamports_with_rewards: u64,
+    minimum_lamports: u64,
+    status: StakeHistoryEntry,
+) -> bool {
+    if status.effective == 0 && status.activating == 0 {
+        return false
+    }
+    let avail = lamports_with_rewards.saturating_sub(minimum_lamports)
+    let new_del = std.num.min(new_delegation_with_rewards, avail)
+    new_del != current_delegation
+}
+
+priv fn erw_commission_split_tower(commission_bps: u16, on: u64) -> (u64, u64, bool) {
+    let bps = std.num.min(commission_bps.to_u64(), ERW_MAX_BPS)
+    if bps == 0 { return (0, on, false) }
+    if bps == ERW_MAX_BPS { return (on, 0, false) }
+    let pm = on.mul_wide(bps)
+    let mine = (erw_u128_div(ErwU128 { hi: pm.hi, lo: pm.lo }, erw_u128(ERW_MAX_BPS)) ?? erw_u128(0)).lo
+    let pt = on.mul_wide(ERW_MAX_BPS - bps)
+    let theirs = (erw_u128_div(ErwU128 { hi: pt.hi, lo: pt.lo }, erw_u128(ERW_MAX_BPS)) ?? erw_u128(0)).lo
+    (mine, theirs, true)
+}
+
+priv fn erw_commission_split_preserve(commission_bps: u16, on: u64) -> (u64, u64, bool) {
+    let bps = std.num.min(commission_bps.to_u64(), ERW_MAX_BPS)
+    if bps == 0 { return (0, on, false) }
+    if bps == ERW_MAX_BPS { return (on, 0, false) }
+    let staker_bps = ERW_MAX_BPS - bps
+    let pt = on.mul_wide(staker_bps)
+    let staker = (erw_u128_div(ErwU128 { hi: pt.hi, lo: pt.lo }, erw_u128(ERW_MAX_BPS)) ?? erw_u128(0)).lo
+    let voter = on - staker
+    (voter, staker, true)
+}
+
+/// Returns `Option<(staker_rewards, voter_rewards, updated_delegation)>`.
+priv fn erw_redeem_rewards(
+    del_in: StakeDelegationState,
+    voter_commission_bps: u16,
+    vote: view EpochVoteSnapshot,
+    rewarded_epoch: u64,
+    pv: ErwPointValue,
+    history: view StakeHistoryData,
+    new_rate_epoch: Option<u64>,
+    adjust_for_rent: bool,
+    ag_kind: AlpenglowEpochKind,
+    reward_epoch: u64,
+    total_stake: u64,
+    current_lamports: u64,
+    minimum_lamports: u64,
+) -> Option<(u64, u64, StakeDelegationState)> {
+    let del = del_in
+    let status = stake_activating_and_deactivating_v2(del, rewarded_epoch, history, new_rate_epoch)
+    let cp = erw_calc_stake_points_and_credits(del, vote, history, new_rate_epoch, ag_kind, reward_epoch, total_stake)
+    let force_update = cp.force_credits_update
+    if pv.rewards == 0 || del.activation_epoch == rewarded_epoch {
+        force_update = true
+    }
+    let is_tower = ag_kind is .Tower
+    let has_act_or_eff = status.effective != 0 || status.activating != 0
+    let advance_skipped = !is_tower && has_act_or_eff && cp.new_credits_observed != del.credits_observed
+
+    let maybe_sr: Option<(u64, u64, u64)> = if force_update {
+        .Some((0u64, 0u64, cp.new_credits_observed))
+    } else {
+        let rew_opt: Option<u64> = match ag_kind {
+            .Alpenglow { .. } => {
+                if erw_u128_is_zero(cp.ag_points) {
+                    .None
+                } else {
+                    erw_u128_to_u64(cp.ag_points)
+                }
+            },
+            .Tower => {
+                if erw_u128_is_zero(cp.tower_points) || erw_u128_is_zero(pv.points) {
+                    .None
+                } else {
+                    let num = erw_u128_checked_mul(cp.tower_points, erw_u128(pv.rewards)) ?? erw_u128(0)
+                    let q = erw_u128_div(num, pv.points) ?? erw_u128(0)
+                    erw_u128_to_u64(q)
+                }
+            },
+            .Migration { num_tower_slots, num_ag_slots, .. } => {
+                if erw_u128_is_zero(cp.tower_points) && erw_u128_is_zero(cp.ag_points) {
+                    .None
+                } else if erw_u128_is_zero(cp.ag_points) && erw_u128_is_zero(pv.points) {
+                    .None
+                } else {
+                    let total_slots = erw_u128(num_tower_slots.saturating_add(num_ag_slots))
+                    let tp_scaled = if erw_u128_is_zero(cp.tower_points) || erw_u128_is_zero(pv.points) {
+                        erw_u128(0)
+                    } else {
+                        let n1 = erw_u128_checked_mul(cp.tower_points, erw_u128(pv.rewards)) ?? erw_u128(0)
+                        let q1 = erw_u128_div(n1, pv.points) ?? erw_u128(0)
+                        let n2 = erw_u128_checked_mul(q1, erw_u128(num_tower_slots)) ?? erw_u128(0)
+                        erw_u128_div(n2, total_slots) ?? erw_u128(0)
+                    }
+                    let sum = erw_u128_sat_add(tp_scaled, cp.ag_points)
+                    erw_u128_to_u64(sum)
+                }
+            },
+        }
+        match rew_opt {
+            .None => if advance_skipped { .Some((0u64, 0u64, cp.new_credits_observed)) } else { .None },
+            .Some(rewards) => {
+                if rewards == 0 {
+                    if advance_skipped { .Some((0u64, 0u64, cp.new_credits_observed)) } else { .None }
+                } else {
+                    let (vr, sr, is_split) = if is_tower {
+                        erw_commission_split_tower(voter_commission_bps, rewards)
+                    } else {
+                        erw_commission_split_preserve(voter_commission_bps, rewards)
+                    }
+                    if is_tower && is_split && (vr == 0 || sr == 0) {
+                        .None
+                    } else {
+                        .Some((sr, vr, cp.new_credits_observed))
+                    }
+                }
+            },
+        }
+    }
+
+    let (got_some, staker_rewards, voter_rewards) = match maybe_sr {
+        .Some((sr, vr, new_cred)) => {
+            del.credits_observed = new_cred
+            (true, sr, vr)
+        },
+        .None => (false, 0u64, 0u64),
+    }
+
+    if adjust_for_rent {
+        let new_del_with_rew = del.stake.saturating_add(staker_rewards)
+        let needs_adj = erw_delegation_may_need_adjustment(
+            del.stake,
+            new_del_with_rew,
+            current_lamports.saturating_add(staker_rewards),
+            minimum_lamports,
+            status,
+        )
+        if needs_adj || got_some {
+            del.stake = new_del_with_rew
+            .Some((staker_rewards, voter_rewards, del))
+        } else {
+            .None
+        }
+    } else if got_some {
+        del.stake = del.stake.saturating_add(staker_rewards)
+        .Some((staker_rewards, voter_rewards, del))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Partitioned Rewards Calculation, Commission Payout & Distribution
+// ---------------------------------------------------------------------------
+
+/// One calculated stake account reward item awaiting partitioned distribution.
+@derive(Copy, Eq)
+pub struct PartitionedStakeRewardItem {
+    stake_pubkey: Key
+    updated_delegation: StakeDelegationState
+    stake_reward: u64
+    block_reward: u64
+}
+
+/// Runtime state carried across blocks while partitioned epoch rewards are active.
+pub struct EpochRewardsRuntimeState {
+    active: bool
+    distribution_starting_block_height: u64
+    num_partitions: u64
+    parent_blockhash: Key
+    rewards: Vec<PartitionedStakeRewardItem>
+    partitioned: bool
+    partition_indices: Vec<Vec<u64>>
+}
+
+pub fn EpochRewardsRuntimeState.inactive() -> EpochRewardsRuntimeState {
+    EpochRewardsRuntimeState {
+        active: false,
+        distribution_starting_block_height: 0,
+        num_partitions: 0,
+        parent_blockhash: SYSTEM,
+        rewards: [],
+        partitioned: false,
+        partition_indices: [],
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ErwRewardCommission {
+    commission_lamports: u64
+    burned_lamports: u64
+    is_vote_account: bool
+}
+
+priv fn erw_accumulate_commission(src: ErwRewardCommission, dst: ErwRewardCommission) -> ErwRewardCommission {
+    if !src.is_vote_account && dst.is_vote_account {
+        ErwRewardCommission {
+            commission_lamports: dst.commission_lamports,
+            burned_lamports: dst.burned_lamports.saturating_add(src.commission_lamports).saturating_add(src.burned_lamports),
+            is_vote_account: true,
+        }
+    } else if src.is_vote_account && !dst.is_vote_account {
+        ErwRewardCommission {
+            commission_lamports: src.commission_lamports,
+            burned_lamports: dst.burned_lamports.saturating_add(dst.commission_lamports).saturating_add(src.burned_lamports),
+            is_vote_account: true,
+        }
+    } else {
+        ErwRewardCommission {
+            commission_lamports: dst.commission_lamports.saturating_add(src.commission_lamports),
+            burned_lamports: dst.burned_lamports.saturating_add(src.burned_lamports),
+            is_vote_account: dst.is_vote_account,
+        }
+    }
+}
+
+/// Where each vote account stands in the list. Every one of 1.4 million stakes looks its own up, some of them three times.
+priv fn erw_vote_places(votes: [EpochVoteSnapshot]) -> std.SecureMap<Key, u64> {
+    let places: std.SecureMap<Key, u64> = std.SecureMap.with_key(erw_sip_key())
+    for i in 0..votes.len() {
+        if !places.contains(votes[i].vote_pubkey) { places.insert(votes[i].vote_pubkey, i) }
+    }
+    places
+}
+
+/// Computes `get_reward_distribution_num_blocks` (`partitioned_epoch_rewards/mod.rs:422-441`).
+pub fn get_reward_distribution_num_blocks(
+    num_stake_rewards: u64,
+    current_epoch: u64,
+    schedule: EpochSchedule,
+    stores_per_block: u64,
+) -> u64 {
+    if schedule.warmup && current_epoch < schedule.first_normal_epoch {
+        return 1
+    }
+    let spb = if stores_per_block > 0 { stores_per_block } else { 4096u64 }
+    let chunks = if num_stake_rewards == 0 {
+        0u64
+    } else {
+        (num_stake_rewards - 1) / spb + 1
+    }
+    let max_blocks = std.num.max(1u64, schedule.slots_per_epoch / ERW_MAX_REWARD_BLOCKS_FACTOR)
+    if chunks < 1 {
+        1
+    } else if chunks > max_blocks {
+        max_blocks
+    } else {
+        chunks
+    }
+}
+
+/// One loaded live stake delegation `(pubkey, lamports, data_len, delegation)`.
+@derive(Copy, Eq)
+pub struct LiveStakeDelegation {
+    stake_pubkey: Key
+    lamports: u64
+    data_len: u64
+    delegation: StakeDelegationState
+}
+
+/// Sweeps V4 vote account's `pending_delegator_rewards` into block reward escrow (SIMD-0123).
+/// Returns `(did_modify_account, swept_block_rewards)`.
+priv fn erw_sweep_vote_account(
+    mut acc: Account,
+    maybe_stake: Option<u64>,
+) -> (bool, u64) {
+    if acc.data.len() < 144 || std.bytes.load_u32_le(acc.data, 0) != 3u32 {
+        return (false, 0)
+    }
+    let pending = std.bytes.load_u64_le(acc.data, 136)
+    if pending == 0 {
+        return (false, 0)
+    }
+    acc.data.put_u64_le(136, 0u64)
+    let stake_is_zero = match maybe_stake {
+        .Some(s) => s == 0,
+        .None => false,
+    }
+    if !stake_is_zero {
+        acc.lamports = acc.lamports.saturating_sub(pending)
+        (true, pending)
+    } else {
+        (true, 0)
+    }
+}
+
+/// Core stake rewards + commission accumulator (shared by `process_new_epoch` and `recalculate_stake_rewards`).
+priv fn erw_calc_stake_rewards_and_commissions(
+    stake_delegations: [LiveStakeDelegation],
+    rent: RentSysvar,
+    stake_history: view StakeHistoryData,
+    snapshot_votes: [EpochVoteSnapshot],
+    rewarded_votes: [EpochVoteSnapshot],
+    dist_votes: [EpochVoteSnapshot],
+    rewarded_epoch: u64,
+    pv: ErwPointValue,
+    ag_kind: AlpenglowEpochKind,
+    reds: view RewardEpochDelegatedStakesData,
+    new_rate_epoch: Option<u64>,
+    adjust_for_rent: bool,
+    custom_commission_collector: bool,
+    block_revenue_sharing: bool,
+    remove_inactive_stakes: bool,
+) -> (Vec<(Key, ErwRewardCommission)>, Vec<PartitionedStakeRewardItem>, u64) {
+    let comm_keys: Vec<Key> = []
+    let comm_map: std.SecureMap<Key, u64> = std.SecureMap.with_key(erw_sip_key())
+    let comm_vals: Vec<ErwRewardCommission> = []
+    let items: Vec<PartitionedStakeRewardItem> = Vec.with_capacity(stake_delegations.len())
+    let total_stake_rewards: u64 = 0
+    let dist_places = erw_vote_places(dist_votes)
+    let snapshot_places = erw_vote_places(snapshot_votes)
+    let rewarded_places = erw_vote_places(rewarded_votes)
+    let stake_by_vote: std.SecureMap<Key, u64> = std.SecureMap.with_key(erw_sip_key())
+    for pair in reds.entries {
+        if !stake_by_vote.contains(pair.0) { stake_by_vote.insert(pair.0, pair.1) }
+    }
+
+    for sd in stake_delegations {
+        if remove_inactive_stakes && is_stake_delegation_inert(sd.delegation, rewarded_epoch, stake_history, new_rate_epoch) {
+            continue
+        }
+        let vote_pk = sd.delegation.voter_pubkey
+        let dist_idx = dist_places.get_cloned(vote_pk)
+        let tot_st = stake_by_vote.get(vote_pk) ?? 0u64
+
+        // SIMD-0123 block reward
+        let block_reward: u64 = 0
+        if block_revenue_sharing {
+            if dist_idx is .Some(vi) {
+                let pending = dist_votes[vi].pending_delegator_rewards
+                let is_ag_or_mig = !(ag_kind is .Tower)
+                if is_ag_or_mig && pending > 0 {
+                    if tot_st > 0 {
+                        let st_amt = stake_effective_v2(sd.delegation, rewarded_epoch, stake_history, new_rate_epoch)
+                        let prod = pending.mul_wide(st_amt)
+                        let q = erw_u128_div(ErwU128 { hi: prod.hi, lo: prod.lo }, erw_u128(tot_st)) ?? erw_u128(0)
+                        let raw = erw_u128_to_u64(q) ?? std.u64.MAX
+                        block_reward = std.num.min(raw, pending)
+                    }
+                }
+            }
+        }
+
+        // Redeem inflation stake rewards + commission
+        let min_rent = rent_minimum_balance_agave(rent, sd.data_len)
+        let got_infl = false
+        let infl_del = sd.delegation
+        let infl_sr: u64 = 0
+        let comm_pk = vote_pk
+        let comm_entry = ErwRewardCommission { commission_lamports: 0, burned_lamports: 0, is_vote_account: false }
+
+        match dist_idx {
+            .None => {
+                if adjust_for_rent {
+                    let status = stake_activating_and_deactivating_v2(sd.delegation, rewarded_epoch, stake_history, new_rate_epoch)
+                    if erw_delegation_may_need_adjustment(
+                        sd.delegation.stake,
+                        sd.delegation.stake,
+                        sd.lamports,
+                        min_rent,
+                        status,
+                    ) {
+                        got_infl = true
+                        infl_del = sd.delegation
+                        infl_sr = 0
+                        comm_pk = vote_pk
+                        comm_entry = ErwRewardCommission { commission_lamports: 0, burned_lamports: 0, is_vote_account: false }
+                    }
+                }
+            },
+            .Some(vi) => {
+                let vote_snap: view EpochVoteSnapshot = dist_votes[vi]
+                // Delayed commission lookup: snapshot -> rewarded -> distribution
+                let comm_bps = if snapshot_places.get_cloned(vote_pk) is .Some(si) {
+                    snapshot_votes[si].commission_bps
+                } else if rewarded_places.get_cloned(vote_pk) is .Some(ri) {
+                    rewarded_votes[ri].commission_bps
+                } else {
+                    vote_snap.commission_bps
+                }
+                if erw_redeem_rewards(
+                    sd.delegation,
+                    comm_bps,
+                    vote_snap,
+                    rewarded_epoch,
+                    pv,
+                    stake_history,
+                    new_rate_epoch,
+                    adjust_for_rent,
+                    ag_kind,
+                    reds.epoch,
+                    tot_st,
+                    sd.lamports,
+                    min_rent,
+                ) is .Some((sr, vr, new_del)) {
+                    got_infl = true
+                    infl_del = new_del
+                    infl_sr = sr
+                    if custom_commission_collector {
+                        comm_pk = vote_snap.inflation_rewards_collector
+                        comm_entry = ErwRewardCommission {
+                            commission_lamports: vr,
+                            burned_lamports: 0,
+                            is_vote_account: comm_pk == vote_pk,
+                        }
+                    } else {
+                        comm_pk = vote_pk
+                        comm_entry = ErwRewardCommission {
+                            commission_lamports: vr,
+                            burned_lamports: 0,
+                            is_vote_account: true,
+                        }
+                    }
+                }
+            },
+        }
+
+        if !got_infl && block_reward == 0 {
+            continue
+        }
+        if got_infl {
+            items.push(PartitionedStakeRewardItem {
+                stake_pubkey: sd.stake_pubkey,
+                updated_delegation: infl_del,
+                stake_reward: infl_sr,
+                block_reward,
+            })
+            total_stake_rewards = total_stake_rewards.saturating_add(infl_sr)
+            let ci = comm_map.get(comm_pk) ?? NO_PLACE
+            if ci != NO_PLACE {
+                comm_vals[ci] = erw_accumulate_commission(comm_entry, comm_vals[ci])
+            } else {
+                let next_ci = comm_keys.len()
+                comm_map.insert(comm_pk, next_ci)
+                comm_keys.push(comm_pk)
+                comm_vals.push(comm_entry)
+            }
+        } else {
+            items.push(PartitionedStakeRewardItem {
+                stake_pubkey: sd.stake_pubkey,
+                updated_delegation: sd.delegation,
+                stake_reward: 0,
+                block_reward,
+            })
+        }
+    }
+
+    let commissions: Vec<(Key, ErwRewardCommission)> = Vec.with_capacity(comm_keys.len())
+    let k: u64 = 0
+    while k < comm_keys.len() {
+        commissions.push((comm_keys[k], comm_vals[k]))
+        k += 1
+    }
+    (move commissions, move items, total_stake_rewards)
+}
+
+/// Pure calculation phase for `process_new_epoch` (runs BEFORE `activate_epoch` / VAT burn,
+/// matching Agave `compute_new_epoch_caches_and_rewards`).
+pub struct CalculatedEpochRewards {
+    point_value_rewards: u64
+    point_value_points_hi: u64
+    point_value_points_lo: u64
+    commissions: Vec<(Key, u64, u64, bool)>
+    stake_rewards: Vec<PartitionedStakeRewardItem>
+    total_stake_rewards_lamports: u64
+}
+
+pub fn calculate_epoch_rewards_pure(
+    stake_delegations: [LiveStakeDelegation],
+    rent: RentSysvar,
+    stake_history: view StakeHistoryData,
+    snapshot_votes: [EpochVoteSnapshot],
+    rewarded_votes: [EpochVoteSnapshot],
+    dist_votes: [EpochVoteSnapshot],
+    rewarded_epoch: u64,
+    epoch_inflation_rewards: u64,
+    ag_kind: AlpenglowEpochKind,
+    reds: view RewardEpochDelegatedStakesData,
+    new_rate_epoch: Option<u64>,
+    adjust_for_rent: bool,
+    custom_commission_collector: bool,
+    block_revenue_sharing: bool,
+    remove_inactive_stakes: bool,
+) -> CalculatedEpochRewards {
+    // Step 1: calculate_reward_points_partitioned
+    let pv_opt: Option<ErwPointValue> = match ag_kind {
+        .Alpenglow { .. } => .Some(ErwPointValue { rewards: epoch_inflation_rewards, points: erw_u128(0) }),
+        .Tower | .Migration { .. } => {
+            let total_pts = erw_u128(0)
+            let dist_places = erw_vote_places(dist_votes)
+            for sd in stake_delegations {
+                if remove_inactive_stakes && is_stake_delegation_inert(sd.delegation, rewarded_epoch, stake_history, new_rate_epoch) {
+                    continue
+                }
+                let .Some(vi) = dist_places.get_cloned(sd.delegation.voter_pubkey) else { continue }
+                let cp = erw_calc_stake_points_and_credits(
+                    sd.delegation,
+                    dist_votes[vi],
+                    stake_history,
+                    new_rate_epoch,
+                    .Tower,
+                    reds.epoch,
+                    0,
+                )
+                total_pts = erw_u128_sat_add(total_pts, cp.tower_points)
+            }
+            if !erw_u128_is_zero(total_pts) {
+                .Some(ErwPointValue { rewards: epoch_inflation_rewards, points: total_pts })
+            } else {
+                .None
+            }
+        },
+    }
+
+    let .Some(pv) = pv_opt else {
+        return CalculatedEpochRewards {
+            point_value_rewards: 0,
+            point_value_points_hi: 0,
+            point_value_points_lo: 0,
+            commissions: [],
+            stake_rewards: [],
+            total_stake_rewards_lamports: 0,
+        }
+    }
+
+    let (comms, items, total_sr) = erw_calc_stake_rewards_and_commissions(
+        stake_delegations,
+        rent,
+        stake_history,
+        snapshot_votes,
+        rewarded_votes,
+        dist_votes,
+        rewarded_epoch,
+        pv,
+        ag_kind,
+        reds,
+        new_rate_epoch,
+        adjust_for_rent,
+        custom_commission_collector,
+        block_revenue_sharing,
+        remove_inactive_stakes,
+    )
+
+    let flat_comms: Vec<(Key, u64, u64, bool)> = Vec.with_capacity(comms.len())
+    for c in comms {
+        flat_comms.push((c.0, c.1.commission_lamports, c.1.burned_lamports, c.1.is_vote_account))
+    }
+
+    CalculatedEpochRewards {
+        point_value_rewards: pv.rewards,
+        point_value_points_hi: pv.points.hi,
+        point_value_points_lo: pv.points.lo,
+        commissions: move flat_comms,
+        stake_rewards: move items,
+        total_stake_rewards_lamports: total_sr,
+    }
+}
+
+/// Applies immediate commission payouts + block-reward sweeps + creates `SysvarEpochRewards`
+/// (runs AFTER VAT burn, matching Agave `begin_partitioned_rewards`).
+/// Returns `(runtime_state, epoch_rewards_for_inflation_acct, new_cap, incinerator_touched)`.
+pub fn begin_partitioned_rewards(
+    mut store: Store,
+    slot: u64,
+    block_height: u64,
+    current_epoch: u64,
+    schedule: EpochSchedule,
+    parent_blockhash: Key,
+    stores_per_block: u64,
+    calc: view CalculatedEpochRewards,
+    reds: view RewardEpochDelegatedStakesData,
+    all_cached_vote_keys: [Key],
+    custom_commission_collector: bool,
+    block_revenue_sharing: bool,
+    relax_post_exec_min_balance_check: bool,
+    cap: u64,
+) -> (EpochRewardsRuntimeState, u64, u64, bool) {
+    store.require_known(RENT, slot, "epoch_rewards.begin_partitioned_rewards")
+    let rent = read_rent_sysvar_raw(store)
+    let total_distributed: u64 = 0
+    let total_incinerator: u64 = 0
+    let total_burned: u64 = 0
+    let total_block_rewards: u64 = 0
+    let incinerator_touched = false
+
+    let processed_vote_comm: std.SecureMap<Key, bool> = std.SecureMap.with_key(erw_sip_key())
+    for c in calc.commissions {
+        let comm_pk = c.0
+        let comm_lam = c.1
+        let pre_burned = c.2
+        let is_vote = c.3
+        if is_vote { processed_vote_comm.insert(comm_pk, true) }
+
+        store.require_known(comm_pk, slot, "epoch_rewards.commission")
+        let maybe_acc = store.account(comm_pk)
+        let acc = match move maybe_acc {
+            .Some(a) => move a,
+            .None => {
+                if custom_commission_collector {
+                    Account { owner: SYSTEM, lamports: 0, data: [], executable: false }
+                } else {
+                    continue
+                }
+            },
+        }
+        if pre_burned != 0 {
+            total_burned = total_burned.saturating_add(pre_burned)
+        }
+        let pre_lam = acc.lamports
+        if pre_lam > std.u64.MAX - comm_lam {
+            total_burned = total_burned.saturating_add(comm_lam)
+            continue
+        }
+        acc.lamports = pre_lam + comm_lam
+
+        if is_vote {
+            if block_revenue_sharing {
+                let maybe_st = reds.get(comm_pk)
+                let (_mod, swept) = erw_sweep_vote_account(mut acc, maybe_st)
+                total_block_rewards = total_block_rewards.saturating_add(swept)
+            }
+            store.put_at(comm_pk, move acc, slot)
+            total_distributed = total_distributed.saturating_add(comm_lam)
+        } else {
+            // Exact Agave `Bank::collector_type_checked`
+            let valid = if acc.owner != SYSTEM || comm_pk.reserved() {
+                false
+            } else if comm_pk == INCINERATOR {
+                true
+            } else {
+                let min_bal = rent_minimum_balance_agave(rent, acc.data.len())
+                acc.lamports >= min_bal || (relax_post_exec_min_balance_check && pre_lam != 0)
+            }
+            if !valid {
+                total_burned = total_burned.saturating_add(comm_lam)
+                continue
+            }
+            store.put_at(comm_pk, move acc, slot)
+            if comm_pk == INCINERATOR {
+                total_incinerator = total_incinerator.saturating_add(comm_lam)
+                incinerator_touched = true
+            } else {
+                total_distributed = total_distributed.saturating_add(comm_lam)
+            }
+        }
+    }
+
+    // Sweep remaining V4 vote accounts not already processed as `is_vote_account` commission recipients.
+    if block_revenue_sharing {
+        for vpk in all_cached_vote_keys {
+            if processed_vote_comm.contains(vpk) { continue }
+            store.require_known(vpk, slot, "epoch_rewards.sweep_vote")
+            if store.account(vpk) is .Some(acc) {
+                let maybe_st = reds.get(vpk)
+                let (did_mod, swept) = erw_sweep_vote_account(mut acc, maybe_st)
+                if did_mod {
+                    total_block_rewards = total_block_rewards.saturating_add(swept)
+                    store.put_at(vpk, move acc, slot)
+                }
+            }
+        }
+    }
+
+    let next_cap = cap_wrapping_add(cap, total_distributed.saturating_add(total_incinerator))
+    let dist_start = block_height.saturating_add(REWARD_CALCULATION_NUM_BLOCKS)
+    let num_partitions = get_reward_distribution_num_blocks(
+        calc.stake_rewards.len(),
+        current_epoch,
+        schedule,
+        stores_per_block,
+    )
+
+    let er_sysvar = EpochRewardsSysvar {
+        distribution_starting_block_height: dist_start,
+        num_partitions,
+        parent_blockhash,
+        total_points_lo: calc.point_value_points_lo,
+        total_points_hi: calc.point_value_points_hi,
+        total_rewards: calc.point_value_rewards,
+        distributed_rewards: total_distributed.saturating_add(total_incinerator).saturating_add(total_burned),
+        active: true,
+    }
+    next_cap = update_sysvar_account_cap(
+        mut store,
+        slot,
+        next_cap,
+        REWARDS,
+        EPOCH_REWARDS_SYSVAR_BYTES,
+        encode_epoch_rewards_sysvar(er_sysvar),
+        true,
+    )
+    // Add escrowed block rewards to SysvarEpochRewards WITHOUT changing capitalization.
+    if total_block_rewards > 0 {
+        if store.account(REWARDS) is .Some(er_acc) {
+            er_acc.lamports = er_acc.lamports.saturating_add(total_block_rewards)
+            store.put_at(REWARDS, move er_acc, slot)
+        }
+    }
+
+    let rewards_copy: Vec<PartitionedStakeRewardItem> = Vec.with_capacity(calc.stake_rewards.len())
+    for item in calc.stake_rewards { rewards_copy.push(item) }
+    let rt = EpochRewardsRuntimeState {
+        active: true,
+        distribution_starting_block_height: dist_start,
+        num_partitions,
+        parent_blockhash,
+        rewards: move rewards_copy,
+        partitioned: false,
+        partition_indices: [],
+    }
+    let total_epoch_rewards = total_distributed.saturating_add(calc.total_stake_rewards_lamports)
+    (move rt, total_epoch_rewards, next_cap, incinerator_touched)
+}
+
+/// Exact Agave `hash_rewards_into_partitions`.
+pub fn hash_rewards_into_partitions(
+    rewards: [PartitionedStakeRewardItem],
+    parent_blockhash: Key,
+    num_partitions: u64,
+) -> Vec<Vec<u64>> {
+    let np = if num_partitions > 0 { num_partitions } else { 1u64 }
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity(np)
+    let b: u64 = 0
+    while b < np {
+        buckets.push([])
+        b += 1
+    }
+    let i: u64 = 0
+    while i < rewards.len() {
+        let p = epoch_rewards_partition_index(parent_blockhash, rewards[i].stake_pubkey, np)
+        buckets[p].push(i)
+        i += 1
+    }
+    buckets
+}
+
+/// The stake accounts that the block at `block_height` pays, once the rewards are shared out.
+pub fn EpochRewardsRuntimeState.paid_at(state: EpochRewardsRuntimeState, block_height: u64) -> Vec<Key> {
+    if !state.partitioned || block_height < state.distribution_starting_block_height { return [] }
+    let part = block_height - state.distribution_starting_block_height
+    if part >= state.partition_indices.len() { return [] }
+    let out: Vec<Key> = Vec.with_capacity(state.partition_indices[part].len())
+    for at in state.partition_indices[part] { out.push(state.rewards[at].stake_pubkey) }
+    out
+}
+
+/// Exact Agave `Bank::recalculate_partitioned_rewards_if_active` (for snapshot restore & block conformance).
+pub fn recalculate_partitioned_rewards_if_active(
+    store: Store,
+    current_epoch: u64,
+    schedule: EpochSchedule,
+    stake_delegations: [LiveStakeDelegation],
+    stake_history: view StakeHistoryData,
+    snapshot_votes: [EpochVoteSnapshot],
+    rewarded_votes: [EpochVoteSnapshot],
+    dist_votes: [EpochVoteSnapshot],
+    new_rate_epoch: Option<u64>,
+    adjust_for_rent: bool,
+    custom_commission_collector: bool,
+    block_revenue_sharing: bool,
+    remove_inactive_stakes: bool,
+) -> EpochRewardsRuntimeState {
+    let .Some(er_acc) = store.account(REWARDS) else {
+        return EpochRewardsRuntimeState.inactive()
+    }
+    if er_acc.lamports == 0 { return EpochRewardsRuntimeState.inactive() }
+    let .Some(er) = decode_epoch_rewards_sysvar(er_acc.data) else {
+        return EpochRewardsRuntimeState.inactive()
+    }
+    if !er.active { return EpochRewardsRuntimeState.inactive() }
+
+    let rewarded_epoch = current_epoch.saturating_sub(1)
+    let pv = ErwPointValue {
+        rewards: er.total_rewards,
+        points: ErwU128 { hi: er.total_points_hi, lo: er.total_points_lo },
+    }
+    let reds = match store.account(REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT) {
+        .Some(a) => if a.lamports > 0 && a.data.len() > 0 {
+            decode_reward_epoch_delegated_stakes(a.data) ?? RewardEpochDelegatedStakesData { epoch: rewarded_epoch, entries: [] }
+        } else {
+            RewardEpochDelegatedStakesData { epoch: rewarded_epoch, entries: [] }
+        },
+        .None => RewardEpochDelegatedStakesData { epoch: rewarded_epoch, entries: [] },
+    }
+    let ag_kind = detect_alpenglow_epoch_kind(store, schedule, rewarded_epoch)
+    let rent = read_rent_sysvar_raw(store)
+
+    let (_comms, items, _tot_sr) = erw_calc_stake_rewards_and_commissions(
+        stake_delegations,
+        rent,
+        stake_history,
+        snapshot_votes,
+        rewarded_votes,
+        dist_votes,
+        rewarded_epoch,
+        pv,
+        ag_kind,
+        reds,
+        new_rate_epoch,
+        adjust_for_rent,
+        custom_commission_collector,
+        block_revenue_sharing,
+        remove_inactive_stakes,
+    )
+
+    let np = if er.num_partitions > 0 { er.num_partitions } else { 1u64 }
+    let indices = hash_rewards_into_partitions(items, er.parent_blockhash, np)
+    EpochRewardsRuntimeState {
+        active: true,
+        distribution_starting_block_height: er.distribution_starting_block_height,
+        num_partitions: np,
+        parent_blockhash: er.parent_blockhash,
+        rewards: move items,
+        partitioned: true,
+        partition_indices: move indices,
+    }
+}
+
+/// Exact Agave `Bank::distribute_partitioned_epoch_rewards` (`distribution.rs:82-434`).
+pub fn distribute_partitioned_epoch_rewards(
+    mut store: Store,
+    slot: u64,
+    block_height: u64,
+    current_epoch: u64,
+    relax_post_exec_min_balance_check: bool,
+    block_revenue_sharing: bool,
+    mut state: EpochRewardsRuntimeState,
+    cap: u64,
+) -> u64 {
+    if !state.active { return cap }
+    if block_height < state.distribution_starting_block_height {
+        return cap
+    }
+    let next_cap = cap
+
+    // First distribution block: partition rewards via SipHash-1-3.
+    if !state.partitioned {
+        let np = if state.num_partitions > 0 { state.num_partitions } else { 1u64 }
+        state.partition_indices = hash_rewards_into_partitions(state.rewards, state.parent_blockhash, np)
+        state.partitioned = true
+    }
+
+    let dist_end = state.distribution_starting_block_height.saturating_add(state.partition_indices.len())
+    if block_height >= state.distribution_starting_block_height && block_height < dist_end {
+        let part_idx = block_height - state.distribution_starting_block_height
+        store.require_known(RENT, slot, "epoch_rewards.distribute_partitioned_epoch_rewards")
+        let rent = read_rent_sysvar_raw(store)
+        let rewarded_epoch = current_epoch.saturating_sub(1)
+        let stake_minted: u64 = 0
+        let stake_burned: u64 = 0
+        let block_dist: u64 = 0
+        let block_burned: u64 = 0
+
+        let indices: view Vec<u64> = state.partition_indices[part_idx]
+        for r_idx in indices {
+            let item = state.rewards[r_idx]
+            let ok = false
+            store.require_known(item.stake_pubkey, slot, "epoch_rewards.distribute_stake")
+            if store.account(item.stake_pubkey) is .Some(acc) {
+                if acc.lamports > 0
+                    && acc.owner == STAKE_PROGRAM_ID
+                    && acc.data.len() >= STAKE_STATE_MIN_BYTES
+                    && std.bytes.load_u32_le(acc.data, 0) == 2u32
+                {
+                    let add1_ok = acc.lamports <= std.u64.MAX - item.stake_reward
+                    let lam1 = if add1_ok { acc.lamports + item.stake_reward } else { 0u64 }
+                    let add2_ok = add1_ok && lam1 <= std.u64.MAX - item.block_reward
+                    if add2_ok {
+                        let new_lam = lam1 + item.block_reward
+                        let new_del = item.updated_delegation
+                        if relax_post_exec_min_balance_check {
+                            let min_bal = rent_minimum_balance_agave(rent, acc.data.len())
+                            let del_with_rew = new_del.stake
+                            let clamped = std.num.min(del_with_rew, new_lam.saturating_sub(min_bal))
+                            if clamped != new_del.stake {
+                                new_del.stake = clamped
+                                if clamped == 0 {
+                                    new_del.deactivation_epoch = rewarded_epoch
+                                }
+                            }
+                        }
+                        if update_stake_account_bytes(mut acc.data, new_del) {
+                            acc.lamports = new_lam
+                            store.put_at(item.stake_pubkey, move acc, slot)
+                            stake_minted = stake_minted.saturating_add(item.stake_reward)
+                            block_dist = block_dist.saturating_add(item.block_reward)
+                            ok = true
+                        }
+                    }
+                }
+            }
+            if !ok {
+                stake_burned = stake_burned.saturating_add(item.stake_reward)
+                block_burned = block_burned.saturating_add(item.block_reward)
+            }
+        }
+
+        next_cap = cap_wrapping_add(next_cap, stake_minted)
+        next_cap = cap_wrapping_sub(next_cap, block_burned)
+
+        // Update SysvarEpochRewards.distributed_rewards and debit block rewards without changing cap.
+        store.require_known(REWARDS, slot, "epoch_rewards.distribute_partitioned_epoch_rewards")
+        if store.account(REWARDS) is .Some(er_acc) {
+            if decode_epoch_rewards_sysvar(er_acc.data) is .Some(er) {
+                let er_upd = er
+                er_upd.distributed_rewards = er_upd.distributed_rewards.saturating_add(stake_minted).saturating_add(stake_burned)
+                next_cap = update_sysvar_account_cap(
+                    mut store,
+                    slot,
+                    next_cap,
+                    REWARDS,
+                    EPOCH_REWARDS_SYSVAR_BYTES,
+                    encode_epoch_rewards_sysvar(er_upd),
+                    true,
+                )
+                let debit_br = block_dist.saturating_add(block_burned)
+                if debit_br > 0 {
+                    if store.account(REWARDS) is .Some(er_post) {
+                        er_post.lamports = er_post.lamports.saturating_sub(debit_br)
+                        store.put_at(REWARDS, move er_post, slot)
+                    }
+                }
+            }
+        }
+    }
+
+    // Completion check on the final partition block (or past end).
+    if block_height.saturating_add(1) >= dist_end {
+        state.active = false
+        store.require_known(REWARDS, slot, "epoch_rewards.distribute_partitioned_epoch_rewards")
+        if store.account(REWARDS) is .Some(er_acc) {
+            if decode_epoch_rewards_sysvar(er_acc.data) is .Some(er) {
+                let er_upd = er
+                er_upd.active = false
+                let inherit = !block_revenue_sharing
+                next_cap = update_sysvar_account_cap(
+                    mut store,
+                    slot,
+                    next_cap,
+                    REWARDS,
+                    EPOCH_REWARDS_SYSVAR_BYTES,
+                    encode_epoch_rewards_sysvar(er_upd),
+                    inherit,
+                )
+            }
+        }
+    }
+
+    next_cap
+}

@@ -1,0 +1,3212 @@
+/// Full-replay case loader (`case.json`, `accounts.bin`, `blocks.bin`, `from.tar.zst`, `to.tar.zst`),
+/// Agave 4.5.2 block component parser, block-by-block bank-hash replay loop, and answer-sheet diff engine.
+namespace svm
+
+// ---------------------------------------------------------------------------
+// Constants (all private symbols prefixed with `FR_` / `fr_`)
+// ---------------------------------------------------------------------------
+
+priv const FR_MAX_PARTS_PER_BLOCK: u64 = 1_000_000
+priv const FR_MAX_PART_BYTES: u64 = 64 * 1024 * 1024
+priv const FR_MAX_ENTRIES_PER_PART: u64 = 1_000_000
+priv const FR_MAX_TXS_PER_ENTRY: u64 = 1_000_000
+priv const FR_PACKET_LEGACY_MAX: u64 = 1_232
+priv const FR_PACKET_V1_MAX: u64 = 4_096
+priv const FR_TX_V1_KEYS_MAX: u64 = 96
+priv const FR_SIGNATURE_LEN: u64 = 64
+priv const FR_MAX_ACCOUNT_DATA_LEN: u64 = 10 * 1024 * 1024
+
+// ---------------------------------------------------------------------------
+// Public Types
+// ---------------------------------------------------------------------------
+
+/// Why loading or replaying a full-replay case failed.
+@derive(Eq, Show)
+pub enum ReplayCaseError {
+    Io { why: str }
+    Json { why: str }
+    Manifest { why: str }
+    InvalidAccountsBin { why: str }
+    InvalidBlocksBin { why: str }
+    InvalidBlockParts { why: str }
+    UnknownAccount { address: str, slot: u64, step: str }
+}
+
+/// Decoded `case.json` metadata describing a recorded mainnet replay case.
+@derive(Copy, Eq, Show)
+pub struct CaseMeta {
+    from_slot: u64
+    to_slot: u64
+    base_slot: u64
+    blocks: u64
+    accounts: u64
+}
+
+/// One `BRB1` block record read from `blocks.bin`.
+pub struct CaseBlock {
+    slot: u64
+    parent: u64
+    made_ms: u64
+    signatures: u64
+    leader: Key
+    block_id: Key
+    bank_hash: [u8; 32]
+    last_blockhash: Key
+    parts: Vec<Vec<u8>>
+}
+
+/// One account state difference identified when comparing our `Store` against `to.tar.zst`.
+@derive(Eq)
+pub struct ReplayAccountDiff {
+    key: Key
+    kind: str
+    detail: str
+}
+
+/// Parsed Agave 4.5.2 block components (`entry/src/block_component.rs`) for one `CaseBlock`.
+pub struct ParsedBlockParts {
+    parent_slot: Option<u64>
+    parent_block_id: Option<Key>
+    update_parent_slot: Option<u64>
+    update_parent_block_id: Option<Key>
+    footer_bank_hash: Option<[u8; 32]>
+    footer_time_nanos: Option<u64>
+    /// Full raw `VersionedBlockFooter` payload bytes (starting with version byte `1`), read by `footer.blood`.
+    footer_payload: Option<Vec<u8>>
+    txs: Vec<Vec<u8>>
+    last_tick_hash: Option<Key>
+    entry_count: u64
+    tick_count: u64
+}
+
+/// Result and printed line of one replayed block.
+pub struct ReplayBlockLine {
+    slot: u64
+    matched: bool
+    tx_count: u64
+    accounts_changed: u64
+    ours: [u8; 32]
+    chain: [u8; 32]
+    elapsed_ms: u64
+    first_diff: Option<ReplayAccountDiff>
+    line: str
+}
+
+/// Summary of replaying a full-replay case.
+pub struct ReplayCaseSummary {
+    from_slot: u64
+    to_slot: u64
+    blocks_replayed: u64
+    blocks_matched: u64
+    first_diverged_slot: Option<u64>
+    first_account_diff: Option<ReplayAccountDiff>
+    total_account_diffs: u64
+    lines: Vec<ReplayBlockLine>
+}
+
+// ---------------------------------------------------------------------------
+// 1. `case.json` Reader (`std.json.Cursor`)
+// ---------------------------------------------------------------------------
+
+priv fn fr_opt_u64_field(c: std.json.Cursor, name: str) -> Option<u64> fails { std.json.Bad } {
+    let .Some(val) = c.opt_field(name)? else { return .None }
+    if val.kind()? is .Null { return .None }
+    .Some(val.as_u64()?)
+}
+
+priv fn fr_opt_u64_any(c: std.json.Cursor, names: [str]) -> Option<u64> fails { std.json.Bad } {
+    for name in names {
+        if fr_opt_u64_field(c, name)? is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Parses `case.json` using `std.json.Cursor`, accepting flexible field aliases
+/// (`from`/`from_slot`/`S`, `to`/`to_slot`/`T`, `base`/`base_slot`, `blocks`, `accounts`).
+pub fn read_case_meta(json_bytes: [u8]) -> Result<CaseMeta, ReplayCaseError> {
+    let parsed: Result<CaseMeta, std.json.Bad> = try {
+        let c = std.json.Cursor.new(json_bytes)
+        let k = c.kind()?
+        if !(k is .Object) {
+            return .Err(.Json { why: "case.json root must be a JSON object" })
+        }
+        let .Some(from_slot) = fr_opt_u64_any(c, ["from", "from_slot", "S", "s"])? else {
+            return .Err(.Json { why: "case.json missing required from / from_slot / S field" })
+        }
+        let to_slot = fr_opt_u64_any(c, ["to", "to_slot", "T", "t"])? ?? 0u64
+        let base_slot = fr_opt_u64_any(c, ["base", "base_slot"])? ?? 0u64
+        let blocks = fr_opt_u64_any(c, ["blocks", "block_count"])? ?? 0u64
+        let accounts = fr_opt_u64_any(c, ["accounts", "account_count"])? ?? 0u64
+        CaseMeta { from_slot, to_slot, base_slot, blocks, accounts }
+    }
+    match parsed {
+        .Ok(meta) => .Ok(meta),
+        .Err(bad) => .Err(.Json { why: "invalid case.json: ${bad.format()}" }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `accounts.bin` Reader
+// ---------------------------------------------------------------------------
+
+/// Reads `accounts.bin` records:
+/// `address 32 | owner 32 | lamports u64 | executable u8 | there u8 | length u32 | data`
+/// where `there == 0` decodes to `.None`.
+pub fn read_accounts_bin(bytes: [u8]) -> Result<Vec<(Key, Option<Account>)>, ReplayCaseError> {
+    let r = std.bytes.Reader.new(bytes)
+    let out: Vec<(Key, Option<Account>)> = []
+    while r.remaining() > 0 {
+        let .Some(addr_raw) = r.take(32) else {
+            return .Err(.InvalidAccountsBin { why: "truncated account address at offset ${r.pos()}" })
+        }
+        let .Some(owner_raw) = r.take(32) else {
+            return .Err(.InvalidAccountsBin { why: "truncated account owner at offset ${r.pos()}" })
+        }
+        let .Some(lamports) = r.u64_le() else {
+            return .Err(.InvalidAccountsBin { why: "truncated account lamports at offset ${r.pos()}" })
+        }
+        let .Some(exec_u8) = r.u8() else {
+            return .Err(.InvalidAccountsBin { why: "truncated account executable flag at offset ${r.pos()}" })
+        }
+        let .Some(there) = r.u8() else {
+            return .Err(.InvalidAccountsBin { why: "truncated account presence flag at offset ${r.pos()}" })
+        }
+        let .Some(length_u32) = r.u32_le() else {
+            return .Err(.InvalidAccountsBin { why: "truncated account data length at offset ${r.pos()}" })
+        }
+        if exec_u8 > 1 {
+            return .Err(.InvalidAccountsBin { why: "invalid executable flag $exec_u8" })
+        }
+        if there > 1 {
+            return .Err(.InvalidAccountsBin { why: "invalid there flag $there" })
+        }
+        let data_len = length_u32.to_u64()
+        if data_len > FR_MAX_ACCOUNT_DATA_LEN {
+            return .Err(.InvalidAccountsBin { why: "account data length $data_len exceeds 10 MiB" })
+        }
+        let .Some(data_slice) = r.take(data_len) else {
+            return .Err(.InvalidAccountsBin { why: "truncated account data payload at offset ${r.pos()}" })
+        }
+        let addr = key_at(addr_raw, 0)
+        if there == 0 {
+            out.push((addr, .None))
+        } else {
+            out.push((
+                addr,
+                .Some(Account {
+                    owner: key_at(owner_raw, 0),
+                    lamports,
+                    data: data_slice.to_vec(),
+                    executable: exec_u8 == 1,
+                }),
+            ))
+        }
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 3. `blocks.bin` (`BRB1`) Reader
+// ---------------------------------------------------------------------------
+
+priv fn fr_bytes32_at(buf: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        out[i] = buf[at + i]
+        i += 1
+    }
+    out
+}
+
+/// Reads `BRB1` block records from `blocks.bin`:
+/// `magic "BRB1" | slot u64 | parent u64 | made_ms u64 | signatures u64 | leader 32 | block id 32 |
+///  bank hash 32 | last blockhash 32 | parts u32 | [length u32 | bytes]*`
+pub fn read_blocks_bin(bytes: [u8]) -> Result<Vec<CaseBlock>, ReplayCaseError> {
+    let r = std.bytes.Reader.new(bytes)
+    let out: Vec<CaseBlock> = []
+    while r.remaining() > 0 {
+        let rec_off = r.pos()
+        let .Some(magic) = r.take(4) else {
+            return .Err(.InvalidBlocksBin { why: "truncated BRB1 magic at offset $rec_off" })
+        }
+        if !std.bytes.eq(magic, b"BRB1") {
+            return .Err(.InvalidBlocksBin { why: "bad BRB1 magic at offset $rec_off" })
+        }
+        let .Some(slot) = r.u64_le() else { return .Err(.InvalidBlocksBin { why: "truncated slot at $rec_off" }) }
+        let .Some(parent) = r.u64_le() else { return .Err(.InvalidBlocksBin { why: "truncated parent at $rec_off" }) }
+        let .Some(made_ms) = r.u64_le() else { return .Err(.InvalidBlocksBin { why: "truncated made_ms at $rec_off" }) }
+        let .Some(signatures) = r.u64_le() else { return .Err(.InvalidBlocksBin { why: "truncated signatures at $rec_off" }) }
+        let .Some(leader_raw) = r.take(32) else { return .Err(.InvalidBlocksBin { why: "truncated leader at $rec_off" }) }
+        let .Some(block_id_raw) = r.take(32) else { return .Err(.InvalidBlocksBin { why: "truncated block_id at $rec_off" }) }
+        let .Some(bank_hash_raw) = r.take(32) else { return .Err(.InvalidBlocksBin { why: "truncated bank_hash at $rec_off" }) }
+        let .Some(last_bh_raw) = r.take(32) else { return .Err(.InvalidBlocksBin { why: "truncated last_blockhash at $rec_off" }) }
+        let .Some(parts_u32) = r.u32_le() else { return .Err(.InvalidBlocksBin { why: "truncated parts count at $rec_off" }) }
+        let part_count = parts_u32.to_u64()
+        if part_count > FR_MAX_PARTS_PER_BLOCK {
+            return .Err(.InvalidBlocksBin { why: "implausible parts count $part_count for slot $slot" })
+        }
+        let parts: Vec<Vec<u8>> = Vec.with_capacity(part_count)
+        let pi: u64 = 0
+        while pi < part_count {
+            let .Some(plen_u32) = r.u32_le() else {
+                return .Err(.InvalidBlocksBin { why: "truncated part length $pi for slot $slot" })
+            }
+            let plen = plen_u32.to_u64()
+            if plen > FR_MAX_PART_BYTES {
+                return .Err(.InvalidBlocksBin { why: "part $pi length $plen exceeds limit for slot $slot" })
+            }
+            let .Some(pdata) = r.take(plen) else {
+                return .Err(.InvalidBlocksBin { why: "truncated part $pi payload for slot $slot" })
+            }
+            parts.push(pdata.to_vec())
+            pi += 1
+        }
+        out.push(CaseBlock {
+            slot,
+            parent,
+            made_ms,
+            signatures,
+            leader: key_at(leader_raw, 0),
+            block_id: key_at(block_id_raw, 0),
+            bank_hash: fr_bytes32_at(bank_hash_raw, 0),
+            last_blockhash: key_at(last_bh_raw, 0),
+            parts: move parts,
+        })
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Agave 4.5.2 Block Component & Wire Transaction Scanner
+// ---------------------------------------------------------------------------
+
+/// Canonical Solana `short_u16` varint decoder (rejects non-canonical padded encodings).
+priv fn fr_read_short_u16(mut r: std.bytes.Reader) -> Option<u64> {
+    let b0 = r.u8()?.to_u64()
+    if b0 < 0x80 { return .Some(b0) }
+    let b1 = r.u8()?.to_u64()
+    if b1 == 0 { return .None }
+    if b1 < 0x80 { return .Some((b0 & 0x7f) | (b1 << 7)) }
+    let b2 = r.u8()?.to_u64()
+    if b2 == 0 || b2 > 3 { return .None }
+    .Some((b0 & 0x7f) | ((b1 & 0x7f) << 7) | (b2 << 14))
+}
+
+/// Advances `r` across exactly one Solana wire transaction (legacy, v0 with ALTs, or SIMD-0385 v1 `0x81`).
+priv fn fr_skip_wire_tx(mut r: std.bytes.Reader) -> Option<()> {
+    let start = r.pos()
+    let first = r.u8()?
+    if first == 0x81 {
+        // SIMD-0385 Transaction v1: message header, settings, blockhash, keys, terms, instructions, trailing sigs.
+        let signers = r.u8()?.to_u64()
+        let read_signed = r.u8()?.to_u64()
+        let read_other = r.u8()?.to_u64()
+        if signers == 0 || read_signed >= signers { return .None }
+        let settings = r.u32_le()?
+        if settings > 0x1f || (settings & 1) != ((settings >> 1) & 1) { return .None }
+        r.skip(32)? // recent_blockhash
+        let instructions = r.u8()?.to_u64()
+        let keys = r.u8()?.to_u64()
+        if keys > FR_TX_V1_KEYS_MAX || signers + read_other > keys { return .None }
+        r.skip(keys * 32)?
+        let bit: u32 = 0
+        while bit < 5 {
+            if ((settings >> bit) & 1) == 1 { r.skip(4)? }
+            bit += 1
+        }
+        let heads = r.take(instructions * 4)?.to_vec()
+        let i: u64 = 0
+        while i < instructions {
+            let accts = heads[i * 4 + 1].to_u64()
+            let dlen = std.bytes.load_u16_le(heads, i * 4 + 2).to_u64()
+            r.skip(accts + dlen)?
+            i += 1
+        }
+        r.skip(signers * FR_SIGNATURE_LEN)?
+        if r.pos() - start > FR_PACKET_V1_MAX { return .None }
+        return .Some(())
+    }
+
+    // Legacy or v0 transaction.
+    if first == 0 || first > 0x7f { return .None }
+    let sig_count = first.to_u64()
+    r.skip(sig_count * FR_SIGNATURE_LEN)?
+    let lead = r.u8()?
+    if lead > 0x80 { return .None }
+    let versioned = lead == 0x80
+    let signers = (if versioned { r.u8()? } else { lead }).to_u64()
+    let read_signed = r.u8()?.to_u64()
+    let read_other = r.u8()?.to_u64()
+    let keys = fr_read_short_u16(mut r)?
+    if signers != sig_count || read_signed >= signers || signers + read_other > keys { return .None }
+    if keys > r.remaining() / 32 { return .None }
+    r.skip(keys * 32 + 32)? // static account keys + recent_blockhash
+
+    let ix_count = fr_read_short_u16(mut r)?
+    let ix: u64 = 0
+    while ix < ix_count {
+        let _prog = r.u8()?
+        let accts = fr_read_short_u16(mut r)?
+        r.skip(accts)?
+        let dlen = fr_read_short_u16(mut r)?
+        r.skip(dlen)?
+        ix += 1
+    }
+    if versioned {
+        let alt_count = fr_read_short_u16(mut r)?
+        let ai: u64 = 0
+        while ai < alt_count {
+            r.skip(32)? // table address
+            let w_len = fr_read_short_u16(mut r)?
+            r.skip(w_len)?
+            let r_len = fr_read_short_u16(mut r)?
+            r.skip(r_len)?
+            ai += 1
+        }
+    }
+    if r.pos() - start > FR_PACKET_LEGACY_MAX { return .None }
+    .Some(())
+}
+
+/// Parses Agave 4.5.2 block components (`entry/src/block_component.rs`) across all `parts` of a block:
+/// - `count == 0` -> `VersionedBlockMarker::V1`:
+///   - `0` = `BlockFooter` (preserves full raw `VersionedBlockFooter` payload bytes for `footer.blood`)
+///   - `1` = `BlockHeader` (`parent_slot`, `parent_block_id`)
+///   - `2` = `UpdateParent` (`new_parent_slot`, `new_parent_block_id`)
+///   - `3` = `GenesisCertificate` (accepted cleanly)
+/// - `count > 0` -> `Vec<Entry>` extracting every raw wire transaction in order and the final tick's hash.
+pub fn parse_block_parts(parts: [Vec<u8>]) -> Result<ParsedBlockParts, ReplayCaseError> {
+    let out = ParsedBlockParts {
+        parent_slot: .None,
+        parent_block_id: .None,
+        update_parent_slot: .None,
+        update_parent_block_id: .None,
+        footer_bank_hash: .None,
+        footer_time_nanos: .None,
+        footer_payload: .None,
+        txs: [],
+        last_tick_hash: .None,
+        entry_count: 0,
+        tick_count: 0,
+    }
+
+    let pi: u64 = 0
+    while pi < parts.len() {
+        let part: [u8] = parts[pi]
+        let r = std.bytes.Reader.new(part)
+        let .Some(count) = r.u64_le() else {
+            return .Err(.InvalidBlockParts { why: "truncated component count in part $pi" })
+        }
+        if count == 0 {
+            let .Some(marker_ver) = r.u16_le() else {
+                return .Err(.InvalidBlockParts { why: "truncated marker version in part $pi" })
+            }
+            if marker_ver != 1 {
+                return .Err(.InvalidBlockParts { why: "unsupported marker version $marker_ver in part $pi" })
+            }
+            let .Some(variant_id) = r.u8() else {
+                return .Err(.InvalidBlockParts { why: "truncated marker variant in part $pi" })
+            }
+            let .Some(size_u16) = r.u16_le() else {
+                return .Err(.InvalidBlockParts { why: "truncated marker length in part $pi" })
+            }
+            let size = size_u16.to_u64()
+            let .Some(payload) = r.take(size) else {
+                return .Err(.InvalidBlockParts { why: "truncated marker payload ($size bytes) in part $pi" })
+            }
+            if variant_id == 0 {
+                // BlockFooter(LengthPrefixed<VersionedBlockFooter>)
+                if payload.len() < 41 || payload[0] != 1 {
+                    return .Err(.InvalidBlockParts { why: "invalid BlockFooterV1 payload in part $pi" })
+                }
+                out.footer_bank_hash = .Some(fr_bytes32_at(payload, 1))
+                out.footer_time_nanos = .Some(std.bytes.load_u64_le(payload, 33))
+                out.footer_payload = .Some(payload.to_vec())
+            } else if variant_id == 1 {
+                // BlockHeader(LengthPrefixed<VersionedBlockHeader>)
+                if payload.len() < 41 || payload[0] != 1 {
+                    return .Err(.InvalidBlockParts { why: "invalid BlockHeaderV1 payload in part $pi" })
+                }
+                out.parent_slot = .Some(std.bytes.load_u64_le(payload, 1))
+                out.parent_block_id = .Some(key_at(payload, 9))
+            } else if variant_id == 2 {
+                // UpdateParent(LengthPrefixed<VersionedUpdateParent>)
+                if payload.len() < 41 || payload[0] != 1 {
+                    return .Err(.InvalidBlockParts { why: "invalid UpdateParentV1 payload in part $pi" })
+                }
+                out.update_parent_slot = .Some(std.bytes.load_u64_le(payload, 1))
+                out.update_parent_block_id = .Some(key_at(payload, 9))
+            } else if variant_id == 3 {
+                // GenesisCertificate(LengthPrefixed<GenesisCertBlockMarker>): accepted cleanly.
+            } else {
+                return .Err(.InvalidBlockParts { why: "unknown BlockMarkerV1 variant $variant_id in part $pi" })
+            }
+        } else {
+            if count > FR_MAX_ENTRIES_PER_PART {
+                return .Err(.InvalidBlockParts { why: "implausible entry count $count in part $pi" })
+            }
+            let ei: u64 = 0
+            while ei < count {
+                let .Some(_num_hashes) = r.u64_le() else {
+                    return .Err(.InvalidBlockParts { why: "truncated entry num_hashes in part $pi" })
+                }
+                let .Some(hash_raw) = r.take(32) else {
+                    return .Err(.InvalidBlockParts { why: "truncated entry hash in part $pi" })
+                }
+                let entry_hash = key_at(hash_raw, 0)
+                let .Some(tx_count) = r.u64_le() else {
+                    return .Err(.InvalidBlockParts { why: "truncated entry tx_count in part $pi" })
+                }
+                if tx_count > FR_MAX_TXS_PER_ENTRY {
+                    return .Err(.InvalidBlockParts { why: "implausible tx_count $tx_count in part $pi" })
+                }
+                out.entry_count += 1
+                if tx_count == 0 {
+                    out.tick_count += 1
+                    out.last_tick_hash = .Some(entry_hash)
+                } else {
+                    let ti: u64 = 0
+                    while ti < tx_count {
+                        let tx_start = r.pos()
+                        let .Some(_) = fr_skip_wire_tx(mut r) else {
+                            return .Err(.InvalidBlockParts { why: "invalid wire transaction $ti in part $pi" })
+                        }
+                        let tx_end = r.pos()
+                        out.txs.push(part[tx_start..tx_end].to_vec())
+                        ti += 1
+                    }
+                }
+                ei += 1
+            }
+        }
+        pi += 1
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Answer-Sheet Account Diff Engine
+// ---------------------------------------------------------------------------
+
+priv fn fr_cmp_key(a: Key, b: Key) -> std.Ordering {
+    let i: u64 = 0
+    while i < 32 {
+        if a.bytes[i] < b.bytes[i] { return .Less }
+        if a.bytes[i] > b.bytes[i] { return .Greater }
+        i += 1
+    }
+    .Equal
+}
+
+/// Compares every account in `expected` (e.g., from `to.tar.zst`) against `store`,
+/// returning all differences sorted deterministically by pubkey.
+/// Zero-lamport accounts in either side are treated as closed/absent.
+pub fn diff_store_against_accounts(store: Store, expected: [(Key, Account)]) -> Vec<ReplayAccountDiff> {
+    let diffs: Vec<ReplayAccountDiff> = []
+    for pair in expected {
+        let key = pair.0
+        let exp: view Account = pair.1
+        let exp_live = exp.lamports > 0
+        let ours_opt = store.account(key)
+        let ours_live = match ours_opt {
+            .Some(a) => a.lamports > 0,
+            .None => false,
+        }
+        if !exp_live && !ours_live { continue }
+        if exp_live && !ours_live {
+            diffs.push(ReplayAccountDiff {
+                key,
+                kind: "missing",
+                detail: "absent in ours (expected lamports=${exp.lamports}, data_len=${exp.data.len()})",
+            })
+            continue
+        }
+        let .Some(ours) = move ours_opt else { continue }
+        if !exp_live && ours_live {
+            diffs.push(ReplayAccountDiff {
+                key,
+                kind: "unexpected",
+                detail: "live in ours with lamports=${ours.lamports} (expected closed)",
+            })
+            continue
+        }
+        if ours.lamports != exp.lamports {
+            diffs.push(ReplayAccountDiff {
+                key,
+                kind: "lamports",
+                detail: "ours=${ours.lamports} expected=${exp.lamports}",
+            })
+        } else if ours.owner != exp.owner {
+            diffs.push(ReplayAccountDiff {
+                key,
+                kind: "owner",
+                detail: "ours=${ours.owner.text()} expected=${exp.owner.text()}",
+            })
+        } else if ours.executable != exp.executable {
+            diffs.push(ReplayAccountDiff {
+                key,
+                kind: "executable",
+                detail: "ours=${ours.executable} expected=${exp.executable}",
+            })
+        } else if ours.data.len() != exp.data.len() {
+            diffs.push(ReplayAccountDiff {
+                key,
+                kind: "data_len",
+                detail: "ours=${ours.data.len()} expected=${exp.data.len()}",
+            })
+        } else {
+            let n = ours.data.len()
+            let i: u64 = 0
+            while i < n {
+                if ours.data[i] != exp.data[i] {
+                    diffs.push(ReplayAccountDiff {
+                        key,
+                        kind: "data",
+                        detail: "first diff at byte $i: ours=${ours.data[i]} expected=${exp.data[i]}",
+                    })
+                    break
+                }
+                i += 1
+            }
+        }
+    }
+    diffs.sort_by({ a, b => fr_cmp_key(a.key, b.key) })
+    diffs
+}
+
+// ---------------------------------------------------------------------------
+// 6. Full-Replay Execution Helpers & the Printed Line of a Block
+// ---------------------------------------------------------------------------
+
+pub fn fr_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0x66, 0x72, 0x5f, 0x72, 0x65, 0x70, 0x6c, 0x61, 0x79, 0x5f, 0x73, 0x76, 0x6d, 0x5f, 0x30, 0x36])
+}
+
+pub fn fr_short_hash(hash: [u8; 32]) -> str {
+    let text = (Key { bytes: hash }).text()
+    let cut = std.num.min(8u64, text.len())
+    let b = std.bytes.of_str(text)
+    let prefix = std.text.from_utf8_lossy(b.view_of()[0..cut])
+    "$prefix.."
+}
+
+pub fn fr_format_diff(diff: ReplayAccountDiff) -> str {
+    "${diff.key.text()} (${diff.kind}: ${diff.detail})"
+}
+
+pub fn fr_format_ok_line(slot: u64, tx_count: u64, changed: u64, bank_hash: [u8; 32], ms: u64) -> str {
+    "$slot ok      $tx_count transactions  $changed accounts changed  bank ${fr_short_hash(bank_hash)}  $ms ms"
+}
+
+pub fn fr_format_differs_line(slot: u64, ours: [u8; 32], chain: [u8; 32], diff_text: str) -> str {
+    "$slot DIFFERS ours ${fr_short_hash(ours)}  chain ${fr_short_hash(chain)}  first account that differs: $diff_text"
+}
+
+/// Computes `HardForks::get_hash_data(slot, parent_slot)` total fork count across `(parent_slot, slot]`.
+priv fn fr_hard_fork_count(hard_forks: [(u64, u64)], slot: u64, parent_slot: u64) -> u64 {
+    let total: u64 = 0
+    for hf in hard_forks {
+        if parent_slot < hf.0 && slot >= hf.0 {
+            total = total.saturating_add(hf.1)
+        }
+    }
+    total
+}
+
+/// Resolves the fee collector for `leader` at `epoch` using manifest `VersionedEpochStakes`
+/// (`block_revenue_collector` when configured on a `VoteStateV4` vote account, else `leader`).
+priv fn fr_resolve_collector(leader: Key, epoch: u64, epoch_stakes: [ManifestEpochStakes]) -> FeeCollector {
+    if leader == SYSTEM { return .None }
+    for es in epoch_stakes {
+        if es.epoch == epoch {
+            for v in es.votes {
+                if v.node_pubkey == leader {
+                    let target = if v.block_revenue_collector != SYSTEM { v.block_revenue_collector } else { leader }
+                    return .Simd0096 { leader: target }
+                }
+            }
+        }
+    }
+    .Simd0096 { leader }
+}
+
+/// Pre-block fingerprint for one candidate account so we can accurately count `accounts changed`.
+@derive(Copy, Eq)
+priv struct FrAccountSnap {
+    key: Key
+    live: bool
+    owner: Key
+    lamports: u64
+    executable: bool
+    data_len: u64
+    data_hash: [u8; 32]
+}
+
+priv fn fr_snap_account(store: Store, key: Key) -> FrAccountSnap {
+    match store.account(key) {
+        .Some(a) => {
+            if a.lamports == 0 {
+                FrAccountSnap { key, live: false, owner: SYSTEM, lamports: 0, executable: false, data_len: 0, data_hash: [0u8; 32] }
+            } else {
+                FrAccountSnap {
+                    key,
+                    live: true,
+                    owner: a.owner,
+                    lamports: a.lamports,
+                    executable: a.executable,
+                    data_len: a.data.len(),
+                    data_hash: std.crypto.sha256(a.data),
+                }
+            }
+        },
+        .None => FrAccountSnap { key, live: false, owner: SYSTEM, lamports: 0, executable: false, data_len: 0, data_hash: [0u8; 32] },
+    }
+}
+
+priv fn fr_collect_candidate_keys(
+    store: Store,
+    txs: [Vec<u8>],
+    collector: FeeCollector,
+    sip: std.crypto.SipKey,
+) -> (Vec<FrAccountSnap>, std.SecureMap<Key, bool>) {
+    let seen: std.SecureMap<Key, bool> = std.SecureMap.with_key(sip)
+    let snaps: Vec<FrAccountSnap> = []
+
+    // Always track consensus sysvars and fee collector(s).
+    let base_keys: [Key; 9] = [CLOCK, RENT, SCHEDULE, REWARDS, RESTART, SLOT_HASHES, STAKE_HISTORY, BLOCKHASHES, SLOT_HISTORY]
+    for k in base_keys {
+        if !seen.contains(k) {
+            seen.insert(k, true)
+            snaps.push(fr_snap_account(store, k))
+        }
+    }
+    match collector {
+        .None => {},
+        .Simd0096 { leader } => {
+            if !seen.contains(leader) {
+                seen.insert(leader, true)
+                snaps.push(fr_snap_account(store, leader))
+            }
+        },
+        .Simd0123 { validator, delegator_pool, .. } => {
+            if !seen.contains(validator) {
+                seen.insert(validator, true)
+                snaps.push(fr_snap_account(store, validator))
+            }
+            if !seen.contains(delegator_pool) {
+                seen.insert(delegator_pool, true)
+                snaps.push(fr_snap_account(store, delegator_pool))
+            }
+        },
+    }
+
+    // Track every static and ALT-referenced key mentioned by transactions in this block.
+    for raw in txs {
+        let .Some(t) = read_transaction(raw) else { continue }
+        for k in t.keys {
+            if k == INSTRUCTIONS || seen.contains(k) { continue }
+            seen.insert(k, true)
+            snaps.push(fr_snap_account(store, k))
+        }
+        for lend in t.lendings {
+            let stands = store.place(lend.table)
+            if stands == NO_PLACE { continue }
+            let table: view Account = store.kept[stands].account
+            if table.data.len() < 56 { continue }
+            let total_entries = (table.data.len() - 56) / 32
+            let i: u64 = 0
+            while i < lend.writables + lend.readables {
+                let off = if i < lend.writables { lend.writable + i } else { lend.readable + i - lend.writables }
+                let idx = raw[off].to_u64()
+                if idx < total_entries {
+                    let k = key_at(table.data, 56 + idx * 32)
+                    if k != INSTRUCTIONS && !seen.contains(k) {
+                        seen.insert(k, true)
+                        snaps.push(fr_snap_account(store, k))
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    (move snaps, move seen)
+}
+
+priv fn fr_count_changed_accounts(
+    store: Store,
+    pre_snaps: [FrAccountSnap],
+    seen: std.SecureMap<Key, bool>,
+    pre_kept_len: u64,
+) -> u64 {
+    let changed: u64 = 0
+    for snap in pre_snaps {
+        let after = fr_snap_account(store, snap.key)
+        if after != snap {
+            changed += 1
+        }
+    }
+    // Also count any brand-new live account created outside the tracked key set.
+    let i = pre_kept_len
+    while i < store.kept.len() {
+        let k = store.kept[i].key
+        if store.place(k) == i && store.kept[i].account.lamports > 0 && !seen.contains(k) {
+            changed += 1
+        }
+        i += 1
+    }
+    changed
+}
+
+/// Seeds a full-replay `Bank` from `from_archive` + `extra_accounts` (`accounts.bin`) at `from_slot`,
+/// disabling eviction (`store.full = MAX/4`, `store.heavy = MAX/4`), keeping anchor `LtHash` intact,
+/// and enabling strict mode (`generous = false`, `patience = 0`).
+pub fn fr_seed_bank(
+    from_slot: u64,
+    from_archive: view SnapshotArchive,
+    extra_accounts: [(Key, Option<Account>)],
+) -> Bank {
+    let store = Store.new(fr_sip_key())
+    store.track_lthash = false
+    store.full = std.u64.MAX / 4
+    store.heavy = std.u64.MAX / 4
+
+    // 1. Seed `accounts.bin` (accounts not present in `from.tar.zst`).
+    //    `there == 0` (`.None`) and 0-lamport tombstones do NOT create ghost accounts.
+    for entry in extra_accounts {
+        let key = entry.0
+        if entry.1 is .Some(acc) {
+            if acc.lamports > 0 {
+                store.put(key, Account {
+                    owner: acc.owner,
+                    lamports: acc.lamports,
+                    data: acc.data.clone(),
+                    executable: acc.executable,
+                })
+            } else if store.knows(key) {
+                store.remove(key)
+            }
+        }
+    }
+
+    // 2. Seed `from.tar.zst` accounts (authoritative at slot S; 0 lamports means closed).
+    for pair in from_archive.accounts {
+        let key = pair.0
+        let acc: view Account = pair.1
+        if acc.lamports == 0 {
+            if store.knows(key) { store.remove(key) }
+        } else {
+            store.put(key, Account {
+                owner: acc.owner,
+                lamports: acc.lamports,
+                data: acc.data.clone(),
+                executable: acc.executable,
+            })
+        }
+    }
+
+    store.slot = from_slot
+    store.settle()
+
+    let base_lthash = match from_archive.manifest.accounts_lthash {
+        .Some(lt) => LtHash { limbs: lt.limbs },
+        .None => store.recompute_lthash(),
+    }
+
+    let bank = Bank.new(move store, [])
+    bank.anchor_bank_hash(from_slot, from_archive.manifest.header.bank_hash, base_lthash)
+    bank.tell_hash(from_slot, from_archive.manifest.header.bank_hash)
+    bank.generous = false
+    bank.patience = 0
+    bank.tracker.mode = "full-replay"
+    bank
+}
+
+pub struct FrSingleBlockResult {
+    tx_count: u64
+    accounts_changed: u64
+    ours: [u8; 32]
+    chain: [u8; 32]
+    matched: bool
+    elapsed_ms: u64
+    next_poh_hash: Key
+    next_time_ns: u64
+    changed_keys: Vec<Key> = []
+    rewards: Vec<BaccReward> = []
+    bres_payload: Vec<u8> = []
+    last_blockhash: Key = SYSTEM
+    made_ms: u64 = 0
+    epoch_boundary_started: Option<u64> = .None
+    epoch_rewards_finished: Option<u64> = .None
+}
+
+/// Resolves `(leader_vote, block_revenue_collector, block_revenue_commission_bps)` for `(slot, leader)`
+/// using cached per-epoch `LeaderSchedule` when available, falling back to `ManifestEpochStakes` lookup.
+pub fn fr_resolve_leader_meta(
+    slot: u64,
+    leader: Key,
+    epoch: u64,
+    schedule: EpochSchedule,
+    epoch_stakes: [ManifestEpochStakes],
+    cached_sched_epoch: u64,
+    cached_sched: view Option<LeaderScheduleHashResult>,
+) -> (Key, Key, u16) {
+    let leader_vote = SYSTEM
+    if cached_sched_epoch == epoch {
+        if cached_sched is .Some(ls) {
+            let slot0 = schedule.get_first_slot_in_epoch(epoch)
+            if slot >= slot0 {
+                if ls.leader_at(slot - slot0) is .Some(pair) {
+                    if pair.0 == leader {
+                        leader_vote = pair.1
+                    }
+                }
+            }
+        }
+    }
+    for es in epoch_stakes {
+        if es.epoch == epoch {
+            if leader_vote != SYSTEM {
+                for v in es.votes {
+                    if v.vote_pubkey == leader_vote {
+                        let coll = if v.block_revenue_collector != SYSTEM { v.block_revenue_collector } else { leader }
+                        return (v.vote_pubkey, coll, v.block_revenue_commission_bps)
+                    }
+                }
+            }
+            for v in es.votes {
+                if v.node_pubkey == leader {
+                    let coll = if v.block_revenue_collector != SYSTEM { v.block_revenue_collector } else { leader }
+                    return (v.vote_pubkey, coll, v.block_revenue_commission_bps)
+                }
+            }
+        }
+    }
+    (leader_vote, leader, 10_000u16)
+}
+
+/// Lays out what `sol_get_epoch_stake` answers in `epoch`: every vote account with its stake. Agave keeps the stakes of the running
+/// epoch E under E + 1, the epoch whose leaders they choose (`Bank::current_epoch_stakes`). Without this table the call gives 0.
+/// The table is no account of the chain: it never goes into the hash, and no block has changed it.
+pub fn fr_seed_epoch_stake_table(mut store: Store, epoch_stakes: [ManifestEpochStakes], epoch: u64) {
+    let .Some(at) = fr_find_epoch_stakes_idx(epoch_stakes, epoch + 1) else { return }
+    let table: Vec<u8> = Vec.with_capacity_u8(epoch_stakes[at].votes.len() * 40)
+    for v in epoch_stakes[at].votes {
+        table.push_bytes(v.vote_pubkey.bytes)
+        table.push_u64_le(v.stake)
+    }
+    let tracked = store.track_lthash
+    store.track_lthash = false
+    store.put_at(EPOCH_STAKES_TABLE, Account { owner: SYSVAR, lamports: 1, data: move table, executable: false }, 0)
+    store.pin(EPOCH_STAKES_TABLE)
+    store.track_lthash = tracked
+}
+
+pub fn fr_find_epoch_stakes_idx(epoch_stakes: [ManifestEpochStakes], epoch: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < epoch_stakes.len() {
+        if epoch_stakes[i].epoch == epoch { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn fr_build_leader_schedule_for_epoch(
+    epoch: u64,
+    schedule: EpochSchedule,
+    epoch_stakes: [ManifestEpochStakes],
+) -> Option<LeaderScheduleHashResult> {
+    let idx = fr_find_epoch_stakes_idx(epoch_stakes, epoch)?
+    let es: view ManifestEpochStakes = epoch_stakes[idx]
+    let vs: Vec<(Key, Key, u64)> = Vec.with_capacity(es.votes.len())
+    for v in es.votes {
+        if v.stake > 0 {
+            vs.push((v.vote_pubkey, v.node_pubkey, v.stake))
+        }
+    }
+    .Some(compute_leader_schedule(epoch, schedule, vs))
+}
+
+priv fn fr_roll_rbh_sysvar(mut bank: Bank, hash: Key, lps: u64) {
+    bank.store.require_known(BLOCKHASHES, bank.store.slot, "full_replay.roll_recent_blockhashes")
+    let place = bank.store.place(BLOCKHASHES)
+    if place == NO_PLACE { return }
+    let old_entries: Vec<(Key, u64)> = []
+    if bank.store.sysvar(BLOCKHASHES) is .Some(raw) {
+        if raw.len() >= 8 {
+            let max_fit = (raw.len() - 8) / 40
+            let decl = std.bytes.load_u64_le(raw, 0)
+            let count = if decl < max_fit { decl } else { max_fit }
+            for i in 0..count {
+                let at = 8 + i * 40
+                old_entries.push((key_at(raw, at), std.bytes.load_u64_le(raw, at + 32)))
+            }
+        }
+    }
+    if old_entries.len() > 0 && old_entries[0].0 == hash { return }
+    let cap = if old_entries.len() + 1 < 150 { old_entries.len() + 1 } else { 150 }
+    let next: Vec<(Key, u64)> = Vec.with_capacity(cap)
+    next.push((hash, lps))
+    for i in 0..old_entries.len() {
+        if next.len() >= 150 { break }
+        next.push(old_entries[i])
+    }
+    let out = Vec.with_capacity_u8(8 + next.len() * 40)
+    out.push_u64_le(next.len())
+    for one in next {
+        out.push_bytes(one.0.bytes)
+        out.push_u64_le(one.1)
+    }
+    bank.store.set_sysvar(BLOCKHASHES, out)
+    if bank.store.track_lthash { bank.sync_tracker_lthash() }
+}
+
+priv fn fr_roll_slot_hashes_direct(mut bank: Bank, parent_slot: u64, parent_bank_hash: [u8; 32]) {
+    bank.store.require_known(SLOT_HASHES, bank.store.slot, "full_replay.roll_slot_hashes")
+    let place = bank.store.place(SLOT_HASHES)
+    if place == NO_PLACE { return }
+    let zero32: [u8; 32] = [0u8; 32]
+    if std.bytes.eq(parent_bank_hash, zero32) { return }
+    let existing: [u8] = bank.store.sysvar(SLOT_HASHES) ?? b""
+    let next = slot_hashes_add(existing, parent_slot, Key { bytes: parent_bank_hash })
+    bank.store.set_sysvar(SLOT_HASHES, next)
+    if bank.store.track_lthash { bank.sync_tracker_lthash() }
+}
+
+/// Decodes the Alpenglow migration slot from `GENESIS_CERTIFICATE_ACCOUNT` if present in `store`,
+/// otherwise returns `0` (so synthetic/non-migrated cases don't reject reward certs).
+pub fn fr_detect_migration_slot(store: Store) -> u64 {
+    get_alpenglow_migration_slot(store) ?? 0u64
+}
+
+/// Computes `FeeRateGovernor::new_derived` lamports_per_signature for the current slot.
+priv fn fr_derive_lps(prev_lps: u64, target_lps: u64, target_sigs: u64, parent_sigs: u64) -> u64 {
+    if target_sigs == 0 {
+        return if target_lps > 0 { target_lps } else if prev_lps > 0 { prev_lps } else { 5000u64 }
+    }
+    let min_lps = std.num.max(1u64, target_lps / 2)
+    let max_lps = target_lps.saturating_mul(10)
+    let capped_sigs = std.num.min(parent_sigs, 0xffff_ffffu64)
+    let raw_desired = target_lps.saturating_mul(capped_sigs) / target_sigs
+    let desired = std.num.min(max_lps, std.num.max(min_lps, raw_desired))
+    if desired == prev_lps { return desired }
+    let step = std.num.max(1u64, target_lps / 20)
+    let next = if desired > prev_lps {
+        prev_lps.saturating_add(step)
+    } else {
+        prev_lps.saturating_sub(step)
+    }
+    std.num.min(max_lps, std.num.max(min_lps, next))
+}
+
+priv const FR_DEFAULT_WORKERS: u64 = 16
+priv const FR_NUM_SLOTS_FOR_REWARD: u64 = 8
+priv const FR_MAX_EPOCH_CREDITS: u64 = 64
+priv const FR_MIGRATION_SENTINEL: u64 = std.u64.MAX
+
+/// Per-epoch cached `BlsRankMap` and vote-stake lookup table so Alpenglow footer certificate
+/// processing avoids recomputing ~2,000 BLS12-381 G1 subgroup checks on every single block.
+pub struct FrCachedEpochBls {
+    epoch: u64
+    rank_map: BlsRankMap
+    stake_map: std.SecureMap<Key, u64>
+    epoch_total_stake: u64
+}
+
+/// Mutable per-run replay context carrying rolling blockhash queue, cached epoch leader schedule,
+/// cached per-epoch BLS rank maps, epoch-boundary / partitioned-rewards state, and Alpenglow/fee parameters.
+pub struct FrReplayState {
+    blockhash_queue: Vec<(Key, u64)>
+    lps: u64
+    burn_percent: u8
+    ns_per_slot: u64
+    /// The slot time that the chain's history begins with. The change of an epoch counts the years of the inflation from it.
+    baseline_ns_per_slot: u64
+    genesis_time: i64
+    migration_slot: u64
+    migration_epoch: u64
+    block_height: u64
+    capitalization: u64
+    inflation: InflationParams
+    active_features: Vec<FeatureActivation>
+    epoch_stakes: Vec<ManifestEpochStakes>
+    rewards_state: EpochRewardsRuntimeState
+    rewards_needs_recalc: bool
+    evicted_inert_stakes: Vec<Key>
+    tx_features: TxFeatures
+    cached_sched_epoch: u64
+    cached_sched: Option<LeaderScheduleHashResult>
+    cached_bls: Vec<FrCachedEpochBls>
+    epoch_comm_bps: std.SecureMap<Key, u16>
+}
+
+@overflow(wrap)
+priv fn fr_cap_sub_wrap(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+priv fn fr_clone_manifest_epoch_stakes(src: [ManifestEpochStakes]) -> Vec<ManifestEpochStakes> {
+    let out: Vec<ManifestEpochStakes> = Vec.with_capacity(src.len())
+    for es in src {
+        let votes: Vec<ManifestVoteAccount> = Vec.with_capacity(es.votes.len())
+        for v in es.votes { votes.push(v) }
+        out.push(ManifestEpochStakes { epoch: es.epoch, total_stake: es.total_stake, votes: move votes })
+    }
+    out
+}
+
+priv fn fr_collect_active_features(store: Store, base_ids: [u64]) -> Vec<FeatureActivation> {
+    let out: Vec<FeatureActivation> = Vec.with_capacity(base_ids.len() + 32)
+    let seen: std.SecureMap<u64, u64> = std.SecureMap.with_key(fr_sip_key())
+    for id in base_ids {
+        if !seen.contains(id) {
+            seen.insert(id, out.len())
+            out.push(FeatureActivation { id, slot: 0u64 })
+        }
+    }
+    for i in 0..store.kept.len() {
+        let k = store.kept[i].key
+        if store.place(k) != i { continue }
+        let acc: view Account = store.kept[i].account
+        if acc.lamports == 0 || acc.owner != FEATURE_PROGRAM_ID || acc.data.len() < 9 { continue }
+        if acc.data[0] != 1u8 { continue }
+        let id = std.bytes.load_u64_le(k.bytes, 0)
+        let act_slot = std.bytes.load_u64_le(acc.data, 1)
+        if seen.get_cloned(id) is .Some(pos) {
+            out[pos].slot = act_slot
+        } else {
+            seen.insert(id, out.len())
+            out.push(FeatureActivation { id, slot: act_slot })
+        }
+    }
+    out
+}
+
+priv fn fr_manifest_stakes_to_epoch_entries_at(
+    mut store: Store,
+    slot: u64,
+    epoch_stakes: [ManifestEpochStakes],
+) -> Vec<EpochStakesEntry> {
+    if store.strict_unknown {
+        for es in epoch_stakes {
+            for mv in es.votes {
+                store.require_known(mv.vote_pubkey, slot, "full_replay.epoch_stakes_snapshot")
+            }
+        }
+    }
+    fr_manifest_stakes_to_epoch_entries(store, epoch_stakes)
+}
+
+priv fn fr_manifest_stakes_to_epoch_entries(
+    store: Store,
+    epoch_stakes: [ManifestEpochStakes],
+) -> Vec<EpochStakesEntry> {
+    let out: Vec<EpochStakesEntry> = Vec.with_capacity(epoch_stakes.len())
+    for es in epoch_stakes {
+        let votes: Vec<EpochVoteSnapshot> = Vec.with_capacity(es.votes.len())
+        for mv in es.votes {
+            let live_snap: Option<EpochVoteSnapshot> = match store.account(mv.vote_pubkey) {
+                .Some(acc) => decode_epoch_vote_snapshot(mv.vote_pubkey, acc, mv.stake),
+                .None => .None,
+            }
+            match move live_snap {
+                .Some(sn) => {
+                    // The stakes of an epoch hold the vote accounts as they were when the stakes were made. The account can have
+                    // another commission by now, and that one counts two epochs later.
+                    let then = move sn
+                    then.commission_bps = mv.commission_bps
+                    then.inflation_rewards_collector = mv.inflation_rewards_collector
+                    then.block_revenue_collector = mv.block_revenue_collector
+                    votes.push(move then)
+                },
+                .None => votes.push(EpochVoteSnapshot {
+                    vote_pubkey: mv.vote_pubkey,
+                    node_pubkey: mv.node_pubkey,
+                    stake: mv.stake,
+                    lamports: 0,
+                    commission_bps: mv.commission_bps,
+                    inflation_rewards_collector: mv.inflation_rewards_collector,
+                    block_revenue_collector: mv.block_revenue_collector,
+                    block_revenue_commission_bps: 10_000u16,
+                    pending_delegator_rewards: 0,
+                    has_bls_pubkey: mv.bls_pubkey is .Some(_),
+                    is_v4: mv.bls_pubkey is .Some(_),
+                    epoch_credits: [],
+                }),
+            }
+        }
+        out.push(EpochStakesEntry { epoch: es.epoch, votes: move votes })
+    }
+    out
+}
+
+priv fn fr_upsert_manifest_epoch_stakes(
+    mut list: Vec<ManifestEpochStakes>,
+    epoch: u64,
+    slot: u64,
+    votes: [EpochVoteSnapshot],
+    mut store: Store,
+) {
+    let total_stake: u64 = 0
+    let mvotes: Vec<ManifestVoteAccount> = Vec.with_capacity(votes.len())
+    for v in votes {
+        total_stake = total_stake.saturating_add(v.stake)
+        store.require_known(v.vote_pubkey, slot, "full_replay.upsert_epoch_stakes")
+        let bls_pk: Option<[u8; 48]> = match store.account(v.vote_pubkey) {
+            .Some(acc) => match fr_decode_v4(acc.data) {
+                .Some(v4) => v4.bls_pubkey_compressed,
+                .None => .None,
+            },
+            .None => .None,
+        }
+        mvotes.push(ManifestVoteAccount {
+            vote_pubkey: v.vote_pubkey,
+            node_pubkey: v.node_pubkey,
+            stake: v.stake,
+            bls_pubkey: bls_pk,
+            commission_bps: v.commission_bps,
+            block_revenue_collector: v.block_revenue_collector,
+            inflation_rewards_collector: v.inflation_rewards_collector,
+        })
+    }
+    let next_es = ManifestEpochStakes { epoch, total_stake, votes: move mvotes }
+    for i in 0..list.len() {
+        if list[i].epoch == epoch {
+            list[i] = move next_es
+            return
+        }
+    }
+    list.push(move next_es)
+}
+
+priv fn fr_has_active_epoch_rewards_sysvar(store: Store) -> bool {
+    match store.account(REWARDS) {
+        .Some(acc) => if acc.lamports > 0 {
+            match decode_epoch_rewards_sysvar(acc.data) {
+                .Some(er) => er.active,
+                .None => false,
+            }
+        } else {
+            false
+        },
+        .None => false,
+    }
+}
+
+pub fn fr_init_replay_state(
+    from_archive: view SnapshotArchive,
+    bank: view Bank,
+) -> FrReplayState {
+    let hdr: view ManifestHeader = from_archive.manifest.header
+    let bhq: Vec<(Key, u64)> = Vec.with_capacity(hdr.blockhash_queue.len() + 4)
+    for entry in hdr.blockhash_queue {
+        bhq.push(entry)
+    }
+    if bhq.is_empty() {
+        if hdr.last_blockhash is .Some(lbh) {
+            bhq.push((lbh, 5000u64))
+        }
+    }
+    // Actual `lamports_per_signature` comes from the latest `blockhash_queue` entry (`5_000` on mainnet;
+    // `target_lamports_per_signature` in `FeeRateGovernor` is `10_000` while min/active is `5_000`).
+    let lps = if !bhq.is_empty() && bhq[bhq.len() - 1].1 > 0 {
+        bhq[bhq.len() - 1].1
+    } else if hdr.target_lamports_per_signature > 0 {
+        hdr.target_lamports_per_signature
+    } else {
+        5000u64
+    }
+    let burn_percent = if hdr.fee_burn_percent <= 100u8 { hdr.fee_burn_percent } else { 50u8 }
+    let ns_per_slot = if hdr.ns_per_slot > 0 { hdr.ns_per_slot } else { 200_000_000u64 }
+    let mig_slot = fr_detect_migration_slot(bank.store)
+    let sched = bank.store.epoch_schedule()
+    let mig_epoch = if mig_slot > 0 { sched.get_epoch(mig_slot) } else { 0u64 }
+    let base_feats = tx_features_mainnet()
+    let active_features = fr_collect_active_features(bank.store, base_feats.raw_features)
+    let infl = InflationParams {
+        initial: hdr.inflation.initial,
+        terminal: hdr.inflation.terminal,
+        taper: hdr.inflation.taper,
+        foundation: hdr.inflation.foundation,
+        foundation_term: hdr.inflation.foundation_term,
+    }
+    let rewards_needs_recalc = fr_has_active_epoch_rewards_sysvar(bank.store)
+    FrReplayState {
+        blockhash_queue: move bhq,
+        lps,
+        burn_percent,
+        ns_per_slot,
+        baseline_ns_per_slot: restored_baseline_ns_per_slot(active_features, sched, from_archive.manifest.manifest_slot, ns_per_slot),
+        genesis_time: hdr.genesis_creation_time,
+        migration_slot: mig_slot,
+        migration_epoch: mig_epoch,
+        block_height: hdr.block_height,
+        capitalization: hdr.capitalization,
+        inflation: infl,
+        active_features: move active_features,
+        epoch_stakes: fr_clone_manifest_epoch_stakes(from_archive.manifest.epoch_stakes),
+        rewards_state: EpochRewardsRuntimeState.inactive(),
+        rewards_needs_recalc,
+        evicted_inert_stakes: [],
+        tx_features: move base_feats,
+        cached_sched_epoch: std.u64.MAX,
+        cached_sched: .None,
+        cached_bls: [],
+        epoch_comm_bps: std.SecureMap.with_key(fr_sip_key()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Deferred Per-Block Dirty Tracking & Parallel `LtHash` Finalization
+// ---------------------------------------------------------------------------
+
+/// Records `key`'s pre-block account state on first touch within a block (`track_lthash == false`).
+priv fn fr_mark_dirty(
+    store: Store,
+    mut dirty_map: std.SecureMap<Key, u64>,
+    mut dirty_pre: Vec<(Key, Account)>,
+    key: Key,
+) {
+    if dirty_map.contains(key) { return }
+    let idx = dirty_pre.len()
+    dirty_map.insert(key, idx)
+    let place = store.place(key)
+    if place != NO_PLACE && store.kept[place].account.lamports > 0 {
+        dirty_pre.push((key, store.kept[place].account.clone()))
+    } else {
+        dirty_pre.push((key, Account { owner: SYSTEM, lamports: 0, data: [], executable: false }))
+    }
+}
+
+/// Commits one `StrictTxDelta` into `bank.store` and `bank.tracker`, marking every modified key dirty
+/// before mutation. Returns `true` if any loader-owned account was written (requiring code invalidation).
+priv fn fr_commit_strict_delta(
+    mut bank: Bank,
+    mut dirty_map: std.SecureMap<Key, u64>,
+    mut dirty_pre: Vec<(Key, Account)>,
+    move delta: StrictTxDelta,
+) -> (bool, bool) {
+    bank.tracker.last_block_executed_txs += 1
+    if !delta.executed || delta.txn_error != 0u32 {
+        bank.tracker.last_block_failed_txs += 1
+    }
+    if !delta.executed {
+        return (false, false)
+    }
+
+    let slot = bank.store.slot
+    let code_invalidated = false
+    for pair in move delta.writes {
+        let (key, acc) = move pair
+        fr_mark_dirty(bank.store, mut dirty_map, mut dirty_pre, key)
+        let prev_owner = bank.store.owner(key)
+        let loader_touched = acc.owner.loads() || match prev_owner {
+            .Some(o) => o.loads(),
+            .None => false,
+        }
+        if acc.lamports == 0 {
+            if bank.store.knows(key) {
+                bank.store.put_empty_at(key, slot)
+            }
+        } else {
+            bank.store.put_at(key, move acc, slot)
+        }
+        if loader_touched {
+            invalidate_loaded_code(mut bank.store, key)
+            code_invalidated = true
+        }
+    }
+    bank.tracker.sig_count += delta.sig_count
+    bank.tracker.slot_base_fees = bank.tracker.slot_base_fees.saturating_add(delta.transaction_fee)
+    bank.tracker.slot_priority_fees = bank.tracker.slot_priority_fees.saturating_add(delta.prioritization_fee)
+    (delta.incinerator_modified, code_invalidated)
+}
+
+// ---------------------------------------------------------------------------
+// 8. Epoch-Cached `BlsRankMap` & Fast Alpenglow Vote Certificate Applier
+// ---------------------------------------------------------------------------
+
+priv fn fr_ensure_epoch_bls_idx(
+    mut rstate: FrReplayState,
+    epoch: u64,
+    epoch_stakes: [ManifestEpochStakes],
+    sip: std.crypto.SipKey,
+) -> Option<u64> {
+    let i: u64 = 0
+    while i < rstate.cached_bls.len() {
+        if rstate.cached_bls[i].epoch == epoch { return .Some(i) }
+        i += 1
+    }
+    let es_idx = fr_find_epoch_stakes_idx(epoch_stakes, epoch)?
+    let es: view ManifestEpochStakes = epoch_stakes[es_idx]
+    let rank_map = build_bls_rank_map(es.votes)
+    let stake_map: std.SecureMap<Key, u64> = std.SecureMap.with_key_and_capacity(sip, es.votes.len() + 16)
+    for v in es.votes {
+        stake_map.insert(v.vote_pubkey, v.stake)
+    }
+    let out_idx = rstate.cached_bls.len()
+    rstate.cached_bls.push(FrCachedEpochBls {
+        epoch,
+        rank_map: move rank_map,
+        stake_map: move stake_map,
+        epoch_total_stake: es.total_stake,
+    })
+    .Some(out_idx)
+}
+
+@derive(Copy, Eq)
+priv struct FrLandedVote {
+    latency: u8
+    slot: u64
+    confirmation_count: u32
+}
+
+@derive(Copy, Eq)
+priv struct FrAuthVoter {
+    epoch: u64
+    pubkey: Key
+}
+
+@derive(Copy, Eq)
+priv struct FrEpochCredit {
+    epoch: u64
+    credits: u64
+    prev_credits: u64
+}
+
+priv struct FrVoteStateV4 {
+    node_pubkey: Key
+    authorized_withdrawer: Key
+    inflation_rewards_collector: Key
+    block_revenue_collector: Key
+    inflation_rewards_commission_bps: u16
+    block_revenue_commission_bps: u16
+    pending_delegator_rewards: u64
+    bls_pubkey_compressed: Option<[u8; 48]>
+    votes: Vec<FrLandedVote>
+    root_slot: Option<u64>
+    authorized_voters: Vec<FrAuthVoter>
+    epoch_credits: Vec<FrEpochCredit>
+    last_timestamp_slot: u64
+    last_timestamp_val: i64
+}
+
+priv fn fr_bytes48_at(buf: [u8], at: u64) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    let i: u64 = 0
+    while i < 48 {
+        out[i] = buf[at + i]
+        i += 1
+    }
+    out
+}
+
+priv fn fr_decode_v4(data: [u8]) -> Option<FrVoteStateV4> {
+    let r = std.bytes.Reader.new(data)
+    let tag = r.u32_le()?
+    if tag != 3u32 { return .None }
+    let node_pubkey = key_at(r.take(32)?, 0)
+    let authorized_withdrawer = key_at(r.take(32)?, 0)
+    let inflation_rewards_collector = key_at(r.take(32)?, 0)
+    let block_revenue_collector = key_at(r.take(32)?, 0)
+    let inflation_rewards_commission_bps = r.u16_le()?
+    let block_revenue_commission_bps = r.u16_le()?
+    let pending_delegator_rewards = r.u64_le()?
+
+    let bls_tag = r.u8()?
+    let bls_pubkey_compressed: Option<[u8; 48]> = if bls_tag == 0u8 {
+        .None
+    } else if bls_tag == 1u8 {
+        .Some(fr_bytes48_at(r.take(48)?, 0))
+    } else {
+        return .None
+    }
+
+    let votes_len = r.u64_le()?
+    if votes_len > r.remaining() / 13 { return .None }
+    let votes: Vec<FrLandedVote> = Vec.with_capacity(votes_len)
+    let vi: u64 = 0
+    while vi < votes_len {
+        let latency = r.u8()?
+        let v_slot = r.u64_le()?
+        let conf = r.u32_le()?
+        votes.push(FrLandedVote { latency, slot: v_slot, confirmation_count: conf })
+        vi += 1
+    }
+
+    let root_tag = r.u8()?
+    let root_slot: Option<u64> = if root_tag == 0u8 {
+        .None
+    } else if root_tag == 1u8 {
+        .Some(r.u64_le()?)
+    } else {
+        return .None
+    }
+
+    let av_len = r.u64_le()?
+    if av_len > r.remaining() / 40 { return .None }
+    let authorized_voters: Vec<FrAuthVoter> = Vec.with_capacity(av_len)
+    let ai: u64 = 0
+    while ai < av_len {
+        let ep = r.u64_le()?
+        let pk = key_at(r.take(32)?, 0)
+        authorized_voters.push(FrAuthVoter { epoch: ep, pubkey: pk })
+        ai += 1
+    }
+
+    let ec_len = r.u64_le()?
+    if ec_len > r.remaining() / 24 { return .None }
+    let epoch_credits: Vec<FrEpochCredit> = Vec.with_capacity(ec_len)
+    let ei: u64 = 0
+    while ei < ec_len {
+        let ep = r.u64_le()?
+        let cr = r.u64_le()?
+        let pcr = r.u64_le()?
+        epoch_credits.push(FrEpochCredit { epoch: ep, credits: cr, prev_credits: pcr })
+        ei += 1
+    }
+
+    let last_timestamp_slot = r.u64_le()?
+    let last_timestamp_val = r.i64_le()?
+
+    .Some(FrVoteStateV4 {
+        node_pubkey,
+        authorized_withdrawer,
+        inflation_rewards_collector,
+        block_revenue_collector,
+        inflation_rewards_commission_bps,
+        block_revenue_commission_bps,
+        pending_delegator_rewards,
+        bls_pubkey_compressed,
+        votes: move votes,
+        root_slot,
+        authorized_voters: move authorized_voters,
+        epoch_credits: move epoch_credits,
+        last_timestamp_slot,
+        last_timestamp_val,
+    })
+}
+
+priv fn fr_encode_v4_padded(v4: view FrVoteStateV4, space: u64) -> Option<Vec<u8>> {
+    let out = Vec.with_capacity_u8(space)
+    out.push_u32_le(3u32)
+    out.push_bytes(v4.node_pubkey.bytes)
+    out.push_bytes(v4.authorized_withdrawer.bytes)
+    out.push_bytes(v4.inflation_rewards_collector.bytes)
+    out.push_bytes(v4.block_revenue_collector.bytes)
+    out.push_u16_le(v4.inflation_rewards_commission_bps)
+    out.push_u16_le(v4.block_revenue_commission_bps)
+    out.push_u64_le(v4.pending_delegator_rewards)
+    match v4.bls_pubkey_compressed {
+        .None => out.push(0u8),
+        .Some(pk) => {
+            out.push(1u8)
+            out.push_bytes(pk)
+        },
+    }
+    out.push_u64_le(v4.votes.len())
+    for lv in v4.votes {
+        out.push(lv.latency)
+        out.push_u64_le(lv.slot)
+        out.push_u32_le(lv.confirmation_count)
+    }
+    match v4.root_slot {
+        .None => out.push(0u8),
+        .Some(rs) => {
+            out.push(1u8)
+            out.push_u64_le(rs)
+        },
+    }
+    out.push_u64_le(v4.authorized_voters.len())
+    for av in v4.authorized_voters {
+        out.push_u64_le(av.epoch)
+        out.push_bytes(av.pubkey.bytes)
+    }
+    out.push_u64_le(v4.epoch_credits.len())
+    for ec in v4.epoch_credits {
+        out.push_u64_le(ec.epoch)
+        out.push_u64_le(ec.credits)
+        out.push_u64_le(ec.prev_credits)
+    }
+    out.push_u64_le(v4.last_timestamp_slot)
+    out.push_u64_le(v4.last_timestamp_val.cast_unsigned())
+    if out.len() > space { return .None }
+    out.resize_u8(space, 0u8)
+    .Some(move out)
+}
+
+priv fn fr_is_migration_marker(ec: FrEpochCredit) -> bool {
+    ec.epoch == FR_MIGRATION_SENTINEL
+        && ec.credits == FR_MIGRATION_SENTINEL
+        && ec.prev_credits == FR_MIGRATION_SENTINEL
+}
+
+priv fn fr_trim_epoch_credits(mut credits: Vec<FrEpochCredit>) {
+    if credits.len() <= FR_MAX_EPOCH_CREDITS { return }
+    let drop = credits.len() - FR_MAX_EPOCH_CREDITS
+    let kept: Vec<FrEpochCredit> = Vec.with_capacity(FR_MAX_EPOCH_CREDITS)
+    let i = drop
+    while i < credits.len() {
+        kept.push(credits[i])
+        i += 1
+    }
+    credits = move kept
+}
+
+priv fn fr_increment_credits(
+    mut credits: Vec<FrEpochCredit>,
+    migration_epoch: u64,
+    epoch: u64,
+    new_credits: u64,
+) {
+    if new_credits == 0 { return }
+    if epoch == migration_epoch {
+        let has_marker = false
+        let i = credits.len()
+        while i > 0 {
+            i -= 1
+            if fr_is_migration_marker(credits[i]) {
+                has_marker = true
+                break
+            }
+        }
+        if !has_marker {
+            credits.push(FrEpochCredit {
+                epoch: FR_MIGRATION_SENTINEL,
+                credits: FR_MIGRATION_SENTINEL,
+                prev_credits: FR_MIGRATION_SENTINEL,
+            })
+        }
+    }
+    if credits.is_empty() {
+        credits.push(FrEpochCredit { epoch, credits: new_credits, prev_credits: 0 })
+        return
+    }
+    let last_idx = credits.len() - 1
+    let last = credits[last_idx]
+    if fr_is_migration_marker(last) {
+        let final_tower = if credits.len() >= 2 { credits[credits.len() - 2].credits } else { 0u64 }
+        credits.push(FrEpochCredit {
+            epoch,
+            credits: new_credits.saturating_add(final_tower),
+            prev_credits: final_tower,
+        })
+        fr_trim_epoch_credits(mut credits)
+        return
+    }
+    if last.epoch == epoch {
+        credits[last_idx].credits = last.credits.saturating_add(new_credits)
+        return
+    }
+    if last.credits == last.prev_credits {
+        credits[last_idx].epoch = epoch
+        credits[last_idx].credits = last.credits.saturating_add(new_credits)
+        return
+    }
+    credits.push(FrEpochCredit {
+        epoch,
+        credits: new_credits.saturating_add(last.credits),
+        prev_credits: last.credits,
+    })
+    fr_trim_epoch_credits(mut credits)
+}
+
+priv fn fr_maybe_update_votes(mut v4: FrVoteStateV4, target_slot: u64, slot_timestamp_ns: i64) {
+    let last_voted = if v4.votes.is_empty() { 0u64 } else { v4.votes[v4.votes.len() - 1].slot }
+    let root = v4.root_slot ?? 0u64
+    let latest_voted_slot = std.num.max(target_slot, std.num.max(last_voted, root))
+    v4.votes = [FrLandedVote { latency: 0u8, slot: latest_voted_slot, confirmation_count: 1u32 }]
+    let ts = slot_timestamp_ns / 1_000_000_000
+    if ts > v4.last_timestamp_val {
+        v4.last_timestamp_slot = target_slot
+        v4.last_timestamp_val = ts
+    }
+}
+
+priv fn fr_maybe_update_root(mut v4: FrVoteStateV4, final_slot: u64) {
+    let latest_root = match v4.root_slot {
+        .Some(r) => std.num.max(r, final_slot),
+        .None => final_slot,
+    }
+    v4.root_slot = .Some(latest_root)
+}
+
+priv fn fr_calc_slot_timestamp(block_time_nanos: i64, bank_slot: u64, target_slot: u64, ns_per_slot: u64) -> i64 {
+    let slot_delta = bank_slot.saturating_sub(target_slot)
+    let dur = slot_delta.mul_wide(ns_per_slot)
+    let dur_i64 = if dur.hi > 0 || dur.lo > std.i64.MAX.cast_unsigned() {
+        std.i64.MAX
+    } else {
+        dur.lo.to_i64()
+    }
+    block_time_nanos.saturating_sub(dur_i64)
+}
+
+priv fn fr_u128_div(n_hi: u64, n_lo: u64, d_hi: u64, d_lo: u64) -> (u64, u64) {
+    if d_hi == 0 && d_lo == 0 { return (0, 0) }
+    let q_hi: u64 = 0
+    let q_lo: u64 = 0
+    let r_hi: u64 = 0
+    let r_lo: u64 = 0
+    let i: u64 = 128
+    while i > 0 {
+        i -= 1
+        let bit = if i >= 64 { (n_hi >> (i - 64)) & 1 } else { (n_lo >> i) & 1 }
+        let r_top = r_hi >> 63
+        r_hi = (r_hi << 1) | (r_lo >> 63)
+        r_lo = (r_lo << 1) | bit
+        if r_top != 0 || r_hi > d_hi || (r_hi == d_hi && r_lo >= d_lo) {
+            let (new_lo, w) = std.u64.borrowing_sub(r_lo, d_lo, false)
+            let (new_hi, _) = std.u64.borrowing_sub(r_hi, d_hi, w)
+            r_lo = new_lo
+            r_hi = new_hi
+            if i >= 64 {
+                q_hi = q_hi | (1u64 << (i - 64))
+            } else {
+                q_lo = q_lo | (1u64 << i)
+            }
+        }
+    }
+    (q_hi, q_lo)
+}
+
+priv fn fr_meets_stake_pct(agg_stake: u64, total_stake: u64, pct: u64) -> bool {
+    if total_stake == 0 { return false }
+    let lhs = agg_stake.mul_wide(100)
+    let rhs = total_stake.mul_wide(pct)
+    lhs.hi > rhs.hi || (lhs.hi == rhs.hi && lhs.lo >= rhs.lo)
+}
+
+priv fn fr_write_vote_v4_inplace(
+    mut store: Store,
+    mut dirty_map: std.SecureMap<Key, u64>,
+    mut dirty_pre: Vec<(Key, Account)>,
+    vote_pk: Key,
+    place: u64,
+    v4: view FrVoteStateV4,
+    space: u64,
+    slot: u64,
+) -> bool {
+    let .Some(padded) = fr_encode_v4_padded(v4, space) else { return false }
+    fr_mark_dirty(store, mut dirty_map, mut dirty_pre, vote_pk)
+    store.kept[place].account.data = move padded
+    store.kept[place].changed = slot
+    store.kept[place].stale = false
+    store.kept[place].guessed = false
+    store.kept[place].vague = false
+    if store.kept[place].used != FOREVER {
+        store.kept[place].used = std.num.max(store.kept[place].used, slot)
+    }
+    true
+}
+
+/// Exact Agave 4.5.2 Alpenglow vote reward & finalization certificate applier using cached per-epoch
+/// `BlsRankMap` and `stake_map` (zero per-block BLS G1 subgroup checks, zero redundant account clones).
+priv fn fr_apply_alpenglow_vote_certs_cached(
+    mut store: Store,
+    mut dirty_map: std.SecureMap<Key, u64>,
+    mut dirty_pre: Vec<(Key, Account)>,
+    slot: u64,
+    current_epoch: u64,
+    migration_epoch: u64,
+    migration_slot: u64,
+    leader_vote: Key,
+    block_time_nanos: i64,
+    ns_per_slot: u64,
+    footer: BlockFooter,
+    cached_bls: [FrCachedEpochBls],
+    reward_bls_idx: Option<u64>,
+    final_bls_idx: Option<u64>,
+    sip: std.crypto.SipKey,
+) -> Result<u64, str> {
+    let has_skip = footer.skip_reward_cert is .Some(_)
+    let has_notar = footer.notar_reward_cert is .Some(_)
+    let has_final = footer.block_final_cert is .Some(_)
+    if !has_skip && !has_notar && !has_final {
+        return .Ok(0)
+    }
+
+    let reward_set: std.SecureMap<Key, bool> = std.SecureMap.with_key_and_capacity(sip, 1024)
+    let reward_list: Vec<Key> = []
+    let reward_slot: u64 = 0
+    let have_reward_cert = false
+
+    if has_skip || has_notar {
+        let extracted_slot: u64 = 0
+        if footer.skip_reward_cert is .Some(sc) && footer.notar_reward_cert is .Some(nc) {
+            if sc.slot != nc.slot { return .Err("mismatched skip and notar reward certificate slots") }
+            extracted_slot = sc.slot
+        } else if footer.skip_reward_cert is .Some(sc) {
+            extracted_slot = sc.slot
+        } else if footer.notar_reward_cert is .Some(nc) {
+            extracted_slot = nc.slot
+        }
+        if extracted_slot.saturating_add(FR_NUM_SLOTS_FOR_REWARD) != slot || extracted_slot <= migration_slot {
+            return .Err("invalid reward certificate slot")
+        }
+        reward_slot = extracted_slot
+
+        let max_validators = match reward_bls_idx {
+            .Some(ri) => cached_bls[ri].rank_map.entries.len(),
+            .None => 0u64,
+        }
+        if footer.skip_reward_cert is .Some(sc) {
+            let .Some(ranks) = decode_signer_bitmap_base2(sc.bitmap, max_validators) else {
+                return .Err("invalid skip reward cert Base2 bitmap")
+            }
+            if reward_bls_idx is .Some(ri) {
+                for r in ranks {
+                    let vp = cached_bls[ri].rank_map.entries[r].vote_pubkey
+                    if !reward_set.contains(vp) {
+                        reward_set.insert(vp, true)
+                        reward_list.push(vp)
+                    }
+                }
+            }
+        }
+        if footer.notar_reward_cert is .Some(nc) {
+            let .Some(ranks) = decode_signer_bitmap_base2(nc.bitmap, max_validators) else {
+                return .Err("invalid notar reward cert Base2 bitmap")
+            }
+            if reward_bls_idx is .Some(ri) {
+                for r in ranks {
+                    let vp = cached_bls[ri].rank_map.entries[r].vote_pubkey
+                    if !reward_set.contains(vp) {
+                        reward_set.insert(vp, true)
+                        reward_list.push(vp)
+                    }
+                }
+            }
+        }
+        if !reward_list.is_empty() { have_reward_cert = true }
+    }
+
+    let final_set: std.SecureMap<Key, bool> = std.SecureMap.with_key_and_capacity(sip, 1024)
+    let final_list: Vec<Key> = []
+    let final_slot: u64 = 0
+    let have_final_cert = false
+
+    if footer.block_final_cert is .Some(fc) {
+        final_slot = fc.slot
+        let .Some(fi) = final_bls_idx else { return .Err("empty finalization rank map") }
+        let fb: view FrCachedEpochBls = cached_bls[fi]
+        let final_max = fb.rank_map.entries.len()
+        if fb.rank_map.total_stake == 0 { return .Err("empty finalization rank map") }
+        let .Some(f_ranks) = decode_signer_bitmap_base2(fc.final_aggregate.bitmap, final_max) else {
+            return .Err("invalid finalization cert Base2 bitmap")
+        }
+        let f_stake: u64 = 0
+        for r in f_ranks { f_stake = f_stake.saturating_add(fb.rank_map.entries[r].stake) }
+
+        match fc.notar_aggregate {
+            .None => {
+                if !fr_meets_stake_pct(f_stake, fb.rank_map.total_stake, 80) {
+                    return .Err("fast finalization cert below 80% stake threshold")
+                }
+                for r in f_ranks {
+                    let vp = fb.rank_map.entries[r].vote_pubkey
+                    if !final_set.contains(vp) {
+                        final_set.insert(vp, true)
+                        final_list.push(vp)
+                    }
+                }
+            },
+            .Some(na) => {
+                if !fr_meets_stake_pct(f_stake, fb.rank_map.total_stake, 60) {
+                    return .Err("slow finalization cert below 60% finalize stake threshold")
+                }
+                let .Some(n_ranks) = decode_signer_bitmap_base2(na.bitmap, final_max) else {
+                    return .Err("invalid slow finalization notar Base2 bitmap")
+                }
+                let n_stake: u64 = 0
+                for r in n_ranks { n_stake = n_stake.saturating_add(fb.rank_map.entries[r].stake) }
+                if !fr_meets_stake_pct(n_stake, fb.rank_map.total_stake, 60) {
+                    return .Err("slow finalization cert below 60% notar stake threshold")
+                }
+                for r in n_ranks {
+                    let vp = fb.rank_map.entries[r].vote_pubkey
+                    if !final_set.contains(vp) {
+                        final_set.insert(vp, true)
+                        final_list.push(vp)
+                    }
+                }
+                for r in f_ranks {
+                    let vp = fb.rank_map.entries[r].vote_pubkey
+                    if !final_set.contains(vp) {
+                        final_set.insert(vp, true)
+                        final_list.push(vp)
+                    }
+                }
+            },
+        }
+        have_final_cert = true
+    }
+
+    if !have_reward_cert && !have_final_cert {
+        return .Ok(0)
+    }
+
+    let epoch_inflation = EpochInflationState { max_possible_validator_reward: 0, slots_per_epoch: 1, epoch: current_epoch }
+    let reward_total_stake: u64 = match reward_bls_idx {
+        .Some(ri) => cached_bls[ri].epoch_total_stake,
+        .None => 0u64,
+    }
+    let reward_slot_ts_ns: i64 = 0
+
+    if have_reward_cert {
+        store.require_known(VOTE_REWARD_ACCOUNT_ADDR, slot, "vote_reward.apply_alpenglow_vote_certs")
+        let inf_place = store.place(VOTE_REWARD_ACCOUNT_ADDR)
+        if inf_place == NO_PLACE { return .Err("missing EpochInflationAccountState account") }
+        if store.kept[inf_place].account.lamports == 0 { return .Err("closed EpochInflationAccountState account") }
+        let .Some(inf_state) = decode_epoch_inflation_state(store.kept[inf_place].account.data) else {
+            return .Err("failed to decode EpochInflationAccountState")
+        }
+        let cur_inf_opt: Option<EpochInflationState> = if inf_state.current.epoch == current_epoch {
+            .Some(inf_state.current)
+        } else {
+            match inf_state.prev {
+                .Some(p) => if p.epoch == current_epoch { .Some(p) } else { .None },
+                .None => .None,
+            }
+        }
+        let .Some(cur_inf) = cur_inf_opt else { return .Err("missing EpochInflationState for current epoch") }
+        if cur_inf.slots_per_epoch == 0 || reward_total_stake == 0 {
+            return .Err("zero slots_per_epoch or total_stake for reward calculation")
+        }
+        epoch_inflation = cur_inf
+        reward_slot_ts_ns = fr_calc_slot_timestamp(block_time_nanos, slot, reward_slot, ns_per_slot)
+    }
+
+    let final_slot_ts_ns: i64 = if have_final_cert {
+        fr_calc_slot_timestamp(block_time_nanos, slot, final_slot, ns_per_slot)
+    } else {
+        0i64
+    }
+
+    let union_seen: std.SecureMap<Key, bool> = std.SecureMap.with_key_and_capacity(sip, reward_list.len() + final_list.len() + 16)
+    let all_validators: Vec<Key> = Vec.with_capacity(reward_list.len() + final_list.len())
+    for k in reward_list {
+        if !union_seen.contains(k) {
+            union_seen.insert(k, true)
+            all_validators.push(k)
+        }
+    }
+    for k in final_list {
+        if !union_seen.contains(k) {
+            union_seen.insert(k, true)
+            all_validators.push(k)
+        }
+    }
+
+    let den = epoch_inflation.slots_per_epoch.mul_wide(reward_total_stake)
+    let accumulating_leader_reward: u64 = 0
+    let written: u64 = 0
+    let deferred_leader: Option<(u64, u64, FrVoteStateV4)> = .None
+
+    for vote_pk in all_validators {
+        store.require_known(vote_pk, slot, "vote_reward.apply_alpenglow_vote_certs")
+        let place = store.place(vote_pk)
+        if place == NO_PLACE { continue }
+        if store.kept[place].account.lamports == 0 || store.kept[place].account.owner != VOTE { continue }
+        let space = store.kept[place].account.data.len()
+        let .Some(v4) = fr_decode_v4(store.kept[place].account.data) else { continue }
+        let updated = false
+
+        if have_reward_cert && reward_set.contains(vote_pk) {
+            fr_maybe_update_votes(mut v4, reward_slot, reward_slot_ts_ns)
+            let val_stake_opt: Option<u64> = match reward_bls_idx {
+                .Some(ri) => cached_bls[ri].stake_map.get_cloned(vote_pk),
+                .None => .None,
+            }
+            let .Some(val_stake) = val_stake_opt else {
+                return .Err("missing reward slot validator in epoch_stakes")
+            }
+            let num = epoch_inflation.max_possible_validator_reward.mul_wide(val_stake)
+            let (q_hi, q_lo) = fr_u128_div(num.hi, num.lo, den.hi, den.lo)
+            let reward_lamports = if q_hi > 0 { std.u64.MAX } else { q_lo }
+            let validator_reward = reward_lamports / 2
+            let leader_reward = reward_lamports - validator_reward
+            accumulating_leader_reward = accumulating_leader_reward.saturating_add(leader_reward)
+            if validator_reward > 0 {
+                fr_increment_credits(mut v4.epoch_credits, migration_epoch, current_epoch, validator_reward)
+            }
+            updated = true
+        }
+
+        if have_final_cert && final_set.contains(vote_pk) {
+            fr_maybe_update_root(mut v4, final_slot)
+            fr_maybe_update_votes(mut v4, final_slot, final_slot_ts_ns)
+            updated = true
+        }
+
+        if updated {
+            if vote_pk == leader_vote {
+                deferred_leader = .Some((place, space, move v4))
+            } else if fr_write_vote_v4_inplace(mut store, mut dirty_map, mut dirty_pre, vote_pk, place, v4, space, slot) {
+                written += 1
+            }
+        }
+    }
+
+    match move deferred_leader {
+        .Some((place, space, v4)) => {
+            let mv4 = move v4
+            if have_reward_cert && accumulating_leader_reward > 0 {
+                fr_increment_credits(mut mv4.epoch_credits, migration_epoch, current_epoch, accumulating_leader_reward)
+            }
+            if fr_write_vote_v4_inplace(mut store, mut dirty_map, mut dirty_pre, leader_vote, place, mv4, space, slot) {
+                written += 1
+            }
+        },
+        .None => {
+            if have_reward_cert && accumulating_leader_reward > 0 {
+                store.require_known(leader_vote, slot, "vote_reward.apply_alpenglow_vote_certs")
+                let place = store.place(leader_vote)
+                if place != NO_PLACE && store.kept[place].account.lamports > 0 && store.kept[place].account.owner == VOTE {
+                    let space = store.kept[place].account.data.len()
+                    match fr_decode_v4(store.kept[place].account.data) {
+                        .Some(v4) => {
+                            let mv4 = move v4
+                            fr_increment_credits(mut mv4.epoch_credits, migration_epoch, current_epoch, accumulating_leader_reward)
+                            if fr_write_vote_v4_inplace(mut store, mut dirty_map, mut dirty_pre, leader_vote, place, mv4, space, slot) {
+                                written += 1
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+    }
+
+    .Ok(written)
+}
+
+/// Strict 3-state known-key guard used by live full replay (`strict_known_keys == true`).
+/// Fails immediately with `UnknownAccount { address, slot, step }` if any key touched by the
+/// block or any runtime step has never been queried (`!store.knows(k)`). Never treats an unasked key as empty.
+priv fn fr_check_strict_known_key(store: Store, k: Key, slot: u64, step: str) -> Result<(), ReplayCaseError> {
+    if k == INSTRUCTIONS || k == SYSTEM { return .Ok(()) }
+    if !store.knows(k) {
+        return .Err(.UnknownAccount { address: k.text(), slot, step: step.clone() })
+    }
+    .Ok(())
+}
+
+priv fn fr_check_strict_loader_v3_home(store: Store, k: Key, slot: u64) -> Result<(), ReplayCaseError> {
+    let place = store.place(k)
+    if place == NO_PLACE { return .Ok(()) }
+    let acc: view Account = store.kept[place].account
+    if acc.lamports > 0 && acc.owner == THIRD_LOADER && acc.data.len() >= 36 && std.bytes.load_u32_le(acc.data, 0) == 2u32 {
+        let home = key_at(acc.data, 4)
+        fr_check_strict_known_key(store, home, slot, "full_replay.loader_v3_home")?
+    }
+    .Ok(())
+}
+
+priv fn fr_check_strict_tx_known(store: Store, raw: [u8], slot: u64) -> Result<(), ReplayCaseError> {
+    let .Some(t) = read_transaction(raw) else { return .Ok(()) }
+    for k in t.keys {
+        fr_check_strict_known_key(store, k, slot, "full_replay.tx_accounts")?
+        fr_check_strict_loader_v3_home(store, k, slot)?
+    }
+    for lend in t.lendings {
+        fr_check_strict_known_key(store, lend.table, slot, "full_replay.tx_accounts")?
+        let stands = store.place(lend.table)
+        if stands == NO_PLACE { continue }
+        let table: view Account = store.kept[stands].account
+        if table.lamports == 0 || table.owner != LOOKUP_TABLE || table.data.len() < 56 { continue }
+        let total_entries = (table.data.len() - 56) / 32
+        let i: u64 = 0
+        while i < lend.writables + lend.readables {
+            let off = if i < lend.writables { lend.writable + i } else { lend.readable + i - lend.writables }
+            if off < raw.len() {
+                let idx = raw[off].to_u64()
+                if idx < total_entries {
+                    let ak = key_at(table.data, 56 + idx * 32)
+                    fr_check_strict_known_key(store, ak, slot, "full_replay.tx_accounts")?
+                    fr_check_strict_loader_v3_home(store, ak, slot)?
+                }
+            }
+            i += 1
+        }
+    }
+    .Ok(())
+}
+
+/// Checks whether any runtime step recorded an unknown-account violation on `store`.
+priv fn fr_check_runtime_unknown(mut store: Store, prev_strict: bool) -> Result<(), ReplayCaseError> {
+    if store.take_unknown_hit() is .Some((uk, uslot, ustep)) {
+        store.strict_unknown = prev_strict
+        return .Err(.UnknownAccount { address: uk.text(), slot: uslot, step: ustep })
+    }
+    .Ok(())
+}
+
+priv fn fr_account_differs_from_pre(store: Store, key: Key, pre: view Account) -> bool {
+    let place = store.place(key)
+    let pre_live = pre.lamports > 0
+    let post_live = place != NO_PLACE && store.kept[place].account.lamports > 0
+    if pre_live != post_live { return true }
+    if !pre_live { return false }
+    let post: view Account = store.kept[place].account
+    if post.lamports != pre.lamports || post.owner != pre.owner || post.executable != pre.executable {
+        return true
+    }
+    !std.bytes.eq(post.data, pre.data)
+}
+
+priv fn fr_set_epoch_comm_bps(
+    mut rstate: FrReplayState,
+    entries: [(Key, u16)],
+) {
+    let next_map: std.SecureMap<Key, u16> = std.SecureMap.with_key_and_capacity(fr_sip_key(), entries.len() + 16)
+    for pair in entries {
+        next_map.insert(pair.0, pair.1)
+    }
+    rstate.epoch_comm_bps = move next_map
+}
+
+priv fn fr_collect_partition_bacc_rewards(
+    store: Store,
+    slot: u64,
+    block_height: u64,
+    state: view EpochRewardsRuntimeState,
+    comm_bps: view std.SecureMap<Key, u16>,
+) -> Vec<BaccReward> {
+    if !state.partitioned || block_height < state.distribution_starting_block_height {
+        return []
+    }
+    let part_idx = block_height - state.distribution_starting_block_height
+    if part_idx >= state.partition_indices.len() {
+        return []
+    }
+    let indices: view Vec<u64> = state.partition_indices[part_idx]
+    let out: Vec<BaccReward> = Vec.with_capacity(indices.len())
+    for r_idx in indices {
+        if r_idx >= state.rewards.len() { continue }
+        let item = state.rewards[r_idx]
+        let amt = item.stake_reward.saturating_add(item.block_reward)
+        if amt == 0 { continue }
+        let place = store.place(item.stake_pubkey)
+        if place == NO_PLACE { continue }
+        if store.kept[place].changed != slot { continue }
+        let acc: view Account = store.kept[place].account
+        if acc.lamports == 0
+            || acc.owner != STAKE_PROGRAM_ID
+            || acc.data.len() < STAKE_STATE_MIN_BYTES
+            || std.bytes.load_u32_le(acc.data, 0) != 2u32
+        {
+            continue
+        }
+        let bps = comm_bps.get(item.updated_delegation.voter_pubkey) ?? BACC_COMM_NONE
+        out.push(bacc_staking_reward(item.stake_pubkey, amt, acc.lamports, bps))
+    }
+    out
+}
+
+pub fn fr_replay_one_block(
+    mut bank: Bank,
+    mut rstate: FrReplayState,
+    mut pool: StrictWorkerPool,
+    blk: view CaseBlock,
+    hard_forks: [(u64, u64)],
+    verify_hash: bool,
+    sip: std.crypto.SipKey,
+    use_fast_path: bool = true,
+    strict_known_keys: bool = false,
+    collect_changed: bool = false,
+    record_results: bool = false,
+) -> Result<FrSingleBlockResult, ReplayCaseError> {
+    let t0 = std.perf.now_ns()
+    let parsed = parse_block_parts(blk.parts)?
+
+    let made_ns = match parsed.footer_time_nanos {
+        .Some(ns) => if ns > 0 { ns } else { blk.made_ms * 1_000_000 },
+        .None => blk.made_ms * 1_000_000,
+    }
+    let last_blockhash = match parsed.last_tick_hash {
+        .Some(h) => if h != SYSTEM { h } else { blk.last_blockhash },
+        .None => blk.last_blockhash,
+    }
+    let zero32: [u8; 32] = [0u8; 32]
+    let expected_hash = if !std.bytes.eq(blk.bank_hash, zero32) {
+        blk.bank_hash
+    } else {
+        parsed.footer_bank_hash ?? zero32
+    }
+
+    let schedule = bank.store.epoch_schedule()
+    let epoch = schedule.get_epoch(blk.slot)
+    let parent_epoch = schedule.get_epoch(blk.parent)
+
+    let prev_strict = bank.store.strict_unknown
+    bank.store.strict_unknown = strict_known_keys
+    let _ = bank.store.take_unknown_hit()
+
+    // Strict 3-state guard (only active in live full-replay mode):
+    // 1. Verify every transaction / ALT / Loader v3 ProgramData key is known BEFORE mutating state.
+    // 2. Runtime steps (`epoch_change`, `epoch_rewards`, `vote_reward`, `footer`, `full_replay`)
+    //    guard their own account reads via `store.require_known(key, slot, step)` and abort below
+    //    naming the exact address, slot, and runtime step.
+    if strict_known_keys {
+        bank.store.require_known(SCHEDULE, blk.slot, "full_replay.block_setup")
+        fr_check_runtime_unknown(mut bank.store, prev_strict)?
+        for raw in parsed.txs {
+            if fr_check_strict_tx_known(bank.store, raw, blk.slot) is .Err(err) {
+                bank.store.strict_unknown = prev_strict
+                return .Err(err)
+            }
+        }
+    }
+
+    rstate.block_height += 1
+
+    // 0. Epoch boundary (`process_new_epoch`) and partitioned epoch rewards distribution
+    //    run BEFORE `track_lthash` is deferred so every mutated feature/stake/vote/sysvar account
+    //    updates `bank.store.lthash` directly with zero overhead on mid-epoch blocks.
+    let epoch_or_rewards_ran = parent_epoch < epoch || rstate.rewards_needs_recalc || rstate.rewards_state.active
+    let pending_stake_history: Option<StakeHistoryData> = .None
+    let epoch_incinerator_touched = false
+    let only_paid = parent_epoch == epoch && !rstate.rewards_needs_recalc && rstate.rewards_state.active
+    let paid_keys: Vec<Key> = []
+    let block_rewards: Vec<BaccReward> = []
+    let epoch_boundary_started: Option<u64> = .None
+    let epoch_rewards_finished: Option<u64> = .None
+    if parent_epoch < epoch {
+        let parent_bh = if !rstate.blockhash_queue.is_empty() {
+            rstate.blockhash_queue[rstate.blockhash_queue.len() - 1].0
+        } else {
+            last_blockhash
+        }
+        let ep_stakes_entries = fr_manifest_stakes_to_epoch_entries_at(mut bank.store, blk.slot, rstate.epoch_stakes)
+        fr_check_runtime_unknown(mut bank.store, prev_strict)?
+        let ep_ctx = EpochChangeContext {
+            slot: blk.slot,
+            parent_slot: blk.parent,
+            block_height: rstate.block_height,
+            parent_capitalization: rstate.capitalization,
+            parent_blockhash: parent_bh,
+            ns_per_slot: rstate.baseline_ns_per_slot,
+            schedule,
+            active_features: rstate.active_features.clone(),
+            inflation: rstate.inflation,
+            burn_percent: rstate.burn_percent,
+            epoch_stakes: move ep_stakes_entries,
+            pre_evicted_inert_stakes: rstate.evicted_inert_stakes.clone(),
+        }
+        let ep_out = process_new_epoch_in(mut pool, mut bank.store, ep_ctx)
+        fr_check_runtime_unknown(mut bank.store, prev_strict)?
+        fr_set_epoch_comm_bps(mut rstate, ep_out.comm_bps_entries)
+        epoch_boundary_started = .Some(parent_epoch)
+        if collect_changed {
+            for c in ep_out.commissions {
+                let comm_pk = c.0
+                let comm_lam = c.1
+                let _burned = c.2
+                let is_vote = c.3
+                if comm_lam > 0 && (is_vote || (comm_pk != INCINERATOR && !comm_pk.reserved())) {
+                    let place = bank.store.place(comm_pk)
+                    if place != NO_PLACE
+                        && bank.store.kept[place].changed == blk.slot
+                        && bank.store.kept[place].account.lamports > 0
+                        && (is_vote || bank.store.kept[place].account.owner == SYSTEM)
+                    {
+                        let bps = rstate.epoch_comm_bps.get(comm_pk) ?? BACC_COMM_NONE
+                        block_rewards.push(bacc_voting_reward(comm_pk, comm_lam, bank.store.kept[place].account.lamports, bps))
+                    }
+                }
+            }
+        }
+        rstate.capitalization = ep_out.capitalization
+        rstate.active_features = move ep_out.active_features
+        rstate.inflation = ep_out.inflation
+        rstate.burn_percent = ep_out.burn_percent
+        rstate.ns_per_slot = ep_out.slot_params.ns_per_slot
+        rstate.rewards_state = move ep_out.rewards_state
+        rstate.rewards_needs_recalc = false
+        rstate.evicted_inert_stakes = move ep_out.evicted_inert_stakes
+        epoch_incinerator_touched = ep_out.incinerator_touched
+        if !ep_out.newly_activated_features.is_empty() {
+            let feat_ids: Vec<u64> = Vec.with_capacity(rstate.active_features.len())
+            for fa in rstate.active_features { feat_ids.push(fa.id) }
+            rstate.tx_features = tx_features_from_list(feat_ids)
+        }
+        fr_upsert_manifest_epoch_stakes(
+            mut rstate.epoch_stakes,
+            ep_out.leader_schedule_epoch,
+            blk.slot,
+            ep_out.filtered_distribution_votes,
+            mut bank.store,
+        )
+        fr_check_runtime_unknown(mut bank.store, prev_strict)?
+        rstate.cached_sched_epoch = std.u64.MAX
+        rstate.cached_sched = .None
+        rstate.cached_bls.clear()
+        pending_stake_history = .Some(move ep_out.stake_history)
+    } else if rstate.rewards_needs_recalc {
+        let ep_stakes_entries = fr_manifest_stakes_to_epoch_entries_at(mut bank.store, blk.slot, rstate.epoch_stakes)
+        fr_check_runtime_unknown(mut bank.store, prev_strict)?
+        let dist_ctx = EpochRewardsDistributionContext {
+            slot: blk.slot,
+            block_height: rstate.block_height,
+            capitalization: rstate.capitalization,
+            schedule,
+            active_features: rstate.active_features.clone(),
+            epoch_stakes: move ep_stakes_entries,
+            pre_evicted_inert_stakes: rstate.evicted_inert_stakes.clone(),
+        }
+        let dist_out = prepare_and_distribute_epoch_rewards(mut bank.store, dist_ctx)
+        fr_check_runtime_unknown(mut bank.store, prev_strict)?
+        fr_set_epoch_comm_bps(mut rstate, dist_out.comm_bps_entries)
+        let dist_did_run = dist_out.did_run
+        rstate.capitalization = dist_out.capitalization
+        rstate.rewards_state = move dist_out.rewards_state
+        rstate.rewards_needs_recalc = false
+        if dist_did_run && !rstate.rewards_state.active {
+            epoch_rewards_finished = .Some(epoch.saturating_sub(1))
+        }
+        if collect_changed && dist_did_run {
+            let part_rews = fr_collect_partition_bacc_rewards(
+                bank.store,
+                blk.slot,
+                rstate.block_height,
+                rstate.rewards_state,
+                rstate.epoch_comm_bps,
+            )
+            for rw in part_rews {
+                block_rewards.push(rw)
+            }
+        }
+    } else if rstate.rewards_state.active {
+        let was_rewards_active = rstate.rewards_state.active
+        rstate.capitalization = distribute_partitioned_epoch_rewards(
+            mut bank.store,
+            blk.slot,
+            rstate.block_height,
+            epoch,
+            rstate.tx_features.relax_post_exec_min_balance_check,
+            feature_is_active(rstate.active_features, FEAT_BLOCK_REVENUE_SHARING),
+            mut rstate.rewards_state,
+            rstate.capitalization,
+        )
+        fr_check_runtime_unknown(mut bank.store, prev_strict)?
+        if was_rewards_active && !rstate.rewards_state.active {
+            epoch_rewards_finished = .Some(epoch.saturating_sub(1))
+        }
+        if collect_changed {
+            paid_keys = rstate.rewards_state.paid_at(rstate.block_height)
+            let part_rews = fr_collect_partition_bacc_rewards(
+                bank.store,
+                blk.slot,
+                rstate.block_height,
+                rstate.rewards_state,
+                rstate.epoch_comm_bps,
+            )
+            for rw in part_rews {
+                block_rewards.push(rw)
+            }
+        }
+    }
+
+    if rstate.cached_sched_epoch != epoch {
+        rstate.cached_sched = fr_build_leader_schedule_for_epoch(epoch, schedule, rstate.epoch_stakes)
+        rstate.cached_sched_epoch = epoch
+        fr_seed_epoch_stake_table(mut bank.store, rstate.epoch_stakes, epoch)
+    }
+
+    let (leader_vote, collector_id, commission_bps) = fr_resolve_leader_meta(
+        blk.slot,
+        blk.leader,
+        epoch,
+        schedule,
+        rstate.epoch_stakes,
+        rstate.cached_sched_epoch,
+        rstate.cached_sched,
+    )
+
+    // Defer incremental `LtHash` mixing across the entire block so every unique modified account
+    // is hashed AT MOST ONCE (and in parallel across up to 16 threads!) at freeze time.
+    let use_deferred = use_fast_path
+    let was_track = bank.store.track_lthash
+    let tx_count = parsed.txs.len()
+    let dirty_map: std.SecureMap<Key, u64> = std.SecureMap.with_key_and_capacity(
+        sip,
+        if use_deferred { std.num.max(2048u64, tx_count * 4) } else { 16u64 },
+    )
+    let dirty_pre: Vec<(Key, Account)> = if use_deferred {
+        Vec.with_capacity(std.num.max(1024u64, tx_count * 2))
+    } else {
+        []
+    }
+
+    let collector_for_snap: FeeCollector = if blk.leader == SYSTEM {
+        .None
+    } else {
+        .Simd0096 { leader: collector_id }
+    }
+    let pre_kept_len = bank.store.kept.len()
+    let empty_snaps: Vec<FrAccountSnap> = []
+    let (pre_snaps, pre_seen) = if !use_deferred && verify_hash {
+        fr_collect_candidate_keys(bank.store, parsed.txs, collector_for_snap, sip)
+    } else {
+        (move empty_snaps, std.SecureMap.with_key<Key, bool>(sip))
+    }
+    if use_deferred {
+        bank.store.track_lthash = false
+    }
+
+    // 1. Enter slot: update slot, Clock (Alpenglow start-of-block), and roll SlotHashes with parent_bank_hash.
+    let parent_bank_hash = bank.tracker.parent_bank_hash
+    bank.spent = 0
+    bank.store.slot = blk.slot
+    bank.tracker.slot = blk.slot
+    bank.tracker.parent_slot = blk.parent
+    bank.tracker.sig_count = 0
+    bank.tracker.slot_base_fees = 0
+    bank.tracker.slot_priority_fees = 0
+    bank.tracker.last_block_executed_txs = 0
+    bank.tracker.last_block_failed_txs = 0
+    bank.tracker.last_block_unknown_txs = 0
+
+    if use_deferred {
+        fr_mark_dirty(bank.store, mut dirty_map, mut dirty_pre, CLOCK)
+        fr_mark_dirty(bank.store, mut dirty_map, mut dirty_pre, SLOT_HASHES)
+    }
+    fr_roll_slot_hashes_direct(mut bank, blk.parent, parent_bank_hash)
+    if pending_stake_history is .Some(sh) {
+        if use_deferred {
+            fr_mark_dirty(bank.store, mut dirty_map, mut dirty_pre, STAKE_HISTORY)
+        }
+        rstate.capitalization = update_stake_history_sysvar(mut bank.store, blk.slot, rstate.capitalization, sh)
+    }
+    update_clock_slot_for_alpenglow(mut bank.store, blk.slot, parent_epoch, rstate.genesis_time)
+    if strict_known_keys {
+        bank.store.require_known(RENT, blk.slot, "full_replay.block_setup")
+    }
+    if bank.store.take_unknown_hit() is .Some((uk, uslot, ustep)) {
+        bank.store.track_lthash = was_track
+        bank.store.strict_unknown = prev_strict
+        return .Err(.UnknownAccount { address: uk.text(), slot: uslot, step: ustep })
+    }
+
+    // 2. Execute transactions strictly under Agave 4.5.2 rules using wave-free Conflict-DAG execution on up to 16 threads.
+    let cached_rent = read_rent_sysvar_raw(bank.store)
+    let tx_cfg = TxExecConfig {
+        features: rstate.tx_features.clone(),
+        blockhash_queue: rstate.blockhash_queue.clone(),
+        rbh_lamports_per_signature: rstate.lps,
+        lamports_per_signature: rstate.lps,
+        total_epoch_stake: match fr_find_epoch_stakes_idx(rstate.epoch_stakes, epoch + 1) {
+            .Some(ei) => rstate.epoch_stakes[ei].total_stake,
+            .None => 0u64,
+        },
+        commit_to_store: !use_deferred,
+        verify_signatures: false,
+        record_outputs: !use_deferred,
+        cached_rent: .Some(cached_rent),
+        record_results: record_results,
+    }
+    let incinerator_modified = epoch_incinerator_touched
+    let bres_tx_entries: Vec<Vec<u8>> = if record_results && use_deferred && tx_count > 0 {
+        Vec.with_capacity(tx_count)
+    } else {
+        []
+    }
+
+    if use_deferred && tx_count > 0 {
+        let remove_exec = tx_cfg.features.remove_accounts_executable_flag_checks
+        let sh_block = std.sync.Shared.new(SlBlockShared {
+            raws: std.mem.take(mut parsed.txs),
+            cfg: move tx_cfg,
+        })
+        let locks = pool.extract_locks(mut bank.store, sh_block, tx_count)
+
+        let any_code_invalidated = false
+        let cur: u64 = 0
+        while cur < tx_count {
+            if locks[cur].needs_barrier {
+                if !locks[cur].unread_programs.is_empty() {
+                    prewarm_tx_programs(mut bank.store, locks[cur].unread_programs, remove_exec)
+                }
+                prewarm_tx_programs(mut bank.store, locks[cur].reads, remove_exec)
+                prewarm_tx_programs(mut bank.store, locks[cur].writes, remove_exec)
+                let delta = std.sync.Shared.with(sh_block, { b =>
+                    execute_tx_strict_readonly(bank.store, b.raws[cur], b.cfg)
+                })
+                let alt_or_loader_written = false
+                for wp in delta.writes {
+                    if wp.1.owner == LOOKUP_TABLE || wp.1.owner.loads() {
+                        alt_or_loader_written = true
+                        break
+                    }
+                    if bank.store.owner(wp.0) is .Some(prev_o) {
+                        if prev_o == LOOKUP_TABLE || prev_o.loads() {
+                            alt_or_loader_written = true
+                            break
+                        }
+                    }
+                }
+                if record_results {
+                    bres_tx_entries.push(std.mem.take(mut delta.bres_entry))
+                }
+                let (inc_hit, code_inv) = fr_commit_strict_delta(mut bank, mut dirty_map, mut dirty_pre, move delta)
+                if inc_hit { incinerator_modified = true }
+                if code_inv { any_code_invalidated = true }
+                // If this barrier mutated an ALT or loader-owned account, refresh locks for remaining txs
+                // so newly extended ALT indices or newly deployed/upgraded programs are reflected accurately.
+                if alt_or_loader_written && cur + 1 < tx_count {
+                    std.sync.Shared.with(sh_block, { b =>
+                        let ri = cur + 1
+                        while ri < tx_count {
+                            locks[ri] = extract_strict_tx_locks(bank.store, ri, b.raws[ri])
+                            ri += 1
+                        }
+                    })
+                    mark_strict_alt_write_barriers(bank.store.slot, mut locks)
+                }
+                cur += 1
+                continue
+            }
+
+            let seg_start = cur
+            while cur < tx_count && !locks[cur].needs_barrier {
+                cur += 1
+            }
+            let seg_end = cur
+
+            let ti = seg_start
+            while ti < seg_end {
+                if !locks[ti].unread_programs.is_empty() {
+                    prewarm_tx_programs(mut bank.store, locks[ti].unread_programs, remove_exec)
+                }
+                if any_code_invalidated {
+                    prewarm_tx_programs(mut bank.store, locks[ti].reads, remove_exec)
+                    prewarm_tx_programs(mut bank.store, locks[ti].writes, remove_exec)
+                }
+                ti += 1
+            }
+
+            let seg = pool.exec_dag_segment(mut bank.store, sh_block, locks, seg_start, seg_end)
+
+            bank.tracker.last_block_executed_txs += seg.executed_txs
+            bank.tracker.last_block_failed_txs += seg.failed_txs
+            bank.tracker.sig_count += seg.sig_count
+            bank.tracker.slot_base_fees = bank.tracker.slot_base_fees.saturating_add(seg.base_fees)
+            bank.tracker.slot_priority_fees = bank.tracker.slot_priority_fees.saturating_add(seg.priority_fees)
+            if seg.incinerator_modified { incinerator_modified = true }
+            if record_results {
+                for entry in move std.mem.take(mut seg.bres_entries) {
+                    bres_tx_entries.push(move entry)
+                }
+            }
+
+            let slot_now = bank.store.slot
+            for pair in move seg.final_writes {
+                let (key, acc) = move pair
+                fr_mark_dirty(bank.store, mut dirty_map, mut dirty_pre, key)
+                if acc.lamports == 0 {
+                    if bank.store.knows(key) { bank.store.put_empty_at(key, slot_now) }
+                } else {
+                    bank.store.put_at(key, move acc, slot_now)
+                }
+            }
+        }
+        std.sync.Shared.release(move sh_block)
+    } else {
+        for raw in parsed.txs {
+            let out = bank.execute_tx_strict(raw, tx_cfg)
+            bank.tracker.last_block_executed_txs += 1
+            if !out.executed || out.txn_error != 0u32 {
+                bank.tracker.last_block_failed_txs += 1
+            }
+            if out.executed && out.txn_error == 0u32 {
+                for mod_pair in out.modified_accounts {
+                    if mod_pair.0 == INCINERATOR {
+                        incinerator_modified = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let bres_payload: Vec<u8> = if record_results {
+        lres_assemble_block_bres(blk.slot, blk.parent, last_blockhash.bytes, blk.made_ms, bres_tx_entries)
+    } else {
+        []
+    }
+
+    // 3. Register final tick blockhash into blockhash_queue & SysvarRecentBlockhashes.
+    rstate.blockhash_queue.push((last_blockhash, rstate.lps))
+    if rstate.blockhash_queue.len() > 301 {
+        let trim = rstate.blockhash_queue.len() - 301
+        let trimmed: Vec<(Key, u64)> = Vec.with_capacity(301)
+        for qi in trim..rstate.blockhash_queue.len() {
+            trimmed.push(rstate.blockhash_queue[qi])
+        }
+        rstate.blockhash_queue = move trimmed
+    }
+    if use_deferred {
+        fr_mark_dirty(bank.store, mut dirty_map, mut dirty_pre, BLOCKHASHES)
+    }
+    fr_roll_rbh_sysvar(mut bank, last_blockhash, rstate.lps)
+    if bank.store.take_unknown_hit() is .Some((uk, uslot, ustep)) {
+        bank.store.track_lthash = was_track
+        bank.store.strict_unknown = prev_strict
+        return .Err(.UnknownAccount { address: uk.text(), slot: uslot, step: ustep })
+    }
+
+    // 4. Process Alpenglow BlockFooterV1: nanosecond clock + vote reward & finalization certs.
+    if parsed.footer_payload is .Some(fbytes) {
+        if parse_block_footer(fbytes) is .Some(footer) {
+            let f_ns = if footer.block_producer_time_nanos > 0 {
+                footer.block_producer_time_nanos.to_i64()
+            } else {
+                made_ns.to_i64()
+            }
+            if use_deferred {
+                fr_mark_dirty(bank.store, mut dirty_map, mut dirty_pre, CLOCK)
+                fr_mark_dirty(bank.store, mut dirty_map, mut dirty_pre, NANOSECOND_CLOCK_ACCOUNT)
+            }
+            let _ = update_clock_from_footer(mut bank.store, blk.slot, parent_epoch, f_ns, rstate.genesis_time)
+            let has_certs = footer.skip_reward_cert is .Some(_)
+                || footer.notar_reward_cert is .Some(_)
+                || footer.block_final_cert is .Some(_)
+            if has_certs {
+                let reward_epoch = match footer.skip_reward_cert {
+                    .Some(sc) => schedule.get_epoch(sc.slot),
+                    .None => match footer.notar_reward_cert {
+                        .Some(nc) => schedule.get_epoch(nc.slot),
+                        .None => epoch,
+                    },
+                }
+                let final_epoch = match footer.block_final_cert {
+                    .Some(fc) => schedule.get_epoch(fc.slot),
+                    .None => epoch,
+                }
+                if use_deferred {
+                    let r_ci = fr_ensure_epoch_bls_idx(mut rstate, reward_epoch, rstate.epoch_stakes, sip)
+                    let f_ci = fr_ensure_epoch_bls_idx(mut rstate, final_epoch, rstate.epoch_stakes, sip)
+                    let _cert_res = fr_apply_alpenglow_vote_certs_cached(
+                        mut bank.store,
+                        mut dirty_map,
+                        mut dirty_pre,
+                        blk.slot,
+                        epoch,
+                        rstate.migration_epoch,
+                        rstate.migration_slot,
+                        leader_vote,
+                        f_ns,
+                        rstate.ns_per_slot,
+                        footer,
+                        rstate.cached_bls,
+                        r_ci,
+                        f_ci,
+                        sip,
+                    )
+                } else {
+                    let empty_es = ManifestEpochStakes { epoch, total_stake: 0, votes: [] }
+                    let rew_idx = fr_find_epoch_stakes_idx(rstate.epoch_stakes, reward_epoch)
+                    let fin_idx = fr_find_epoch_stakes_idx(rstate.epoch_stakes, final_epoch)
+                    let _cert_res = match (rew_idx, fin_idx) {
+                        (.Some(ri), .Some(fi)) => apply_alpenglow_vote_certs(
+                            mut bank.store,
+                            blk.slot,
+                            epoch,
+                            rstate.migration_epoch,
+                            rstate.migration_slot,
+                            leader_vote,
+                            f_ns,
+                            rstate.ns_per_slot,
+                            footer,
+                            rstate.epoch_stakes[ri],
+                            rstate.epoch_stakes[fi],
+                            false,
+                            0u16,
+                        ),
+                        (.Some(ri), .None) => apply_alpenglow_vote_certs(
+                            mut bank.store,
+                            blk.slot,
+                            epoch,
+                            rstate.migration_epoch,
+                            rstate.migration_slot,
+                            leader_vote,
+                            f_ns,
+                            rstate.ns_per_slot,
+                            footer,
+                            rstate.epoch_stakes[ri],
+                            empty_es,
+                            false,
+                            0u16,
+                        ),
+                        (.None, .Some(fi)) => apply_alpenglow_vote_certs(
+                            mut bank.store,
+                            blk.slot,
+                            epoch,
+                            rstate.migration_epoch,
+                            rstate.migration_slot,
+                            leader_vote,
+                            f_ns,
+                            rstate.ns_per_slot,
+                            footer,
+                            empty_es,
+                            rstate.epoch_stakes[fi],
+                            false,
+                            0u16,
+                        ),
+                        (.None, .None) => Result<u64, str>.Ok(0u64),
+                    }
+                }
+            }
+        }
+    } else if made_ns > 0 {
+        if use_deferred {
+            fr_mark_dirty(bank.store, mut dirty_map, mut dirty_pre, CLOCK)
+            fr_mark_dirty(bank.store, mut dirty_map, mut dirty_pre, NANOSECOND_CLOCK_ACCOUNT)
+        }
+        let _ = update_clock_from_footer(mut bank.store, blk.slot, parent_epoch, made_ns.to_i64(), rstate.genesis_time)
+    }
+    if bank.store.take_unknown_hit() is .Some((uk, uslot, ustep)) {
+        bank.store.track_lthash = was_track
+        bank.store.strict_unknown = prev_strict
+        return .Err(.UnknownAccount { address: uk.text(), slot: uslot, step: ustep })
+    }
+
+    // 5. Freeze in exact Agave 4.5.2 order:
+    //    distribute_block_fees_agave -> update_slot_history -> run_incinerator -> parallel LtHash -> bank_hash_agave.
+    if blk.leader != SYSTEM {
+        if use_deferred {
+            fr_mark_dirty(bank.store, mut dirty_map, mut dirty_pre, collector_id)
+            fr_mark_dirty(bank.store, mut dirty_map, mut dirty_pre, blk.leader)
+            if leader_vote != SYSTEM {
+                fr_mark_dirty(bank.store, mut dirty_map, mut dirty_pre, leader_vote)
+            }
+        }
+        let fee_out = distribute_block_fees_agave(
+            mut bank.store,
+            blk.slot,
+            bank.tracker.slot_base_fees,
+            bank.tracker.slot_priority_fees,
+            blk.leader,
+            leader_vote,
+            collector_id,
+            commission_bps,
+            true,
+            false,
+            true,
+            rstate.burn_percent,
+        )
+        rstate.capitalization = fr_cap_sub_wrap(rstate.capitalization, fee_out.total_burned)
+        if fee_out.incinerator_touched {
+            incinerator_modified = true
+        }
+        if collect_changed {
+            for rw in bacc_rewards_from_fee_outcome(bank.store, collector_id, fee_out, leader_vote) {
+                block_rewards.push(rw)
+            }
+        }
+    }
+    if use_deferred {
+        fr_mark_dirty(bank.store, mut dirty_map, mut dirty_pre, SLOT_HISTORY)
+        if incinerator_modified {
+            fr_mark_dirty(bank.store, mut dirty_map, mut dirty_pre, INCINERATOR)
+        }
+    }
+    bank.store.require_known(SLOT_HISTORY, blk.slot, "full_replay.update_slot_history")
+    let _ = bank.update_slot_history(blk.parent, blk.slot)
+    let inc_burned = run_incinerator(mut bank.store, incinerator_modified)
+    rstate.capitalization = fr_cap_sub_wrap(rstate.capitalization, inc_burned)
+    if bank.store.take_unknown_hit() is .Some((uk, uslot, ustep)) {
+        bank.store.track_lthash = was_track
+        bank.store.strict_unknown = prev_strict
+        return .Err(.UnknownAccount { address: uk.text(), slot: uslot, step: ustep })
+    }
+    bank.store.strict_unknown = prev_strict
+
+    let changed_keys: Vec<Key> = []
+    if collect_changed {
+        if use_deferred {
+            changed_keys = Vec.with_capacity(dirty_pre.len())
+            for pair in dirty_pre {
+                if fr_account_differs_from_pre(bank.store, pair.0, pair.1) {
+                    changed_keys.push(pair.0)
+                }
+            }
+        }
+        if epoch_or_rewards_ran || !use_deferred {
+            let ck_seen: std.SecureMap<Key, bool> = std.SecureMap.with_key_and_capacity(sip, changed_keys.len() + paid_keys.len() + 64)
+            for k in changed_keys { ck_seen.insert(k, true) }
+            if only_paid && use_deferred {
+                // One of the 508 blocks that pay: nobody but these and the sysvars below was written to outside of `dirty_pre`.
+                for k in paid_keys {
+                    if !ck_seen.contains(k) {
+                        ck_seen.insert(k, true)
+                        changed_keys.push(k)
+                    }
+                }
+            } else {
+                let accounts = EpochWork.over_accounts(.Changed, bank.store, blk.slot)
+                for k in epoch_keys(pool.epoch_pass(mut bank.store, mut accounts)) {
+                    if !ck_seen.contains(k) {
+                        ck_seen.insert(k, true)
+                        changed_keys.push(k)
+                    }
+                }
+            }
+            for sk in [CLOCK, RENT, SCHEDULE, REWARDS, RESTART, SLOT_HASHES, STAKE_HISTORY, BLOCKHASHES, SLOT_HISTORY, NANOSECOND_CLOCK_ACCOUNT, VOTE_REWARD_ACCOUNT_ADDR, REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT, INCINERATOR] {
+                if bank.store.knows(sk) && !ck_seen.contains(sk) {
+                    ck_seen.insert(sk, true)
+                    changed_keys.push(sk)
+                }
+            }
+            for ek in rstate.evicted_inert_stakes {
+                if !ck_seen.contains(ek) {
+                    ck_seen.insert(ek, true)
+                    changed_keys.push(ek)
+                }
+            }
+        }
+    }
+
+    let accounts_changed: u64 = if use_deferred {
+        let (delta_lt, chg) = pool.finalize_lthash(mut bank.store, move dirty_pre)
+        bank.store.lthash.mix_in(delta_lt)
+        bank.store.track_lthash = was_track
+        chg
+    } else {
+        0u64
+    }
+    bank.sync_tracker_lthash()
+
+    let hf_count = fr_hard_fork_count(hard_forks, blk.slot, blk.parent)
+    let ours = bank_hash_agave(
+        parent_bank_hash,
+        bank.tracker.sig_count,
+        last_blockhash.bytes,
+        bank.store.lthash,
+        hf_count,
+    )
+    bank.tracker.last_computed_bank_hash = ours
+    let matched = if verify_hash {
+        bank.tell_hash(blk.slot, expected_hash)
+        std.bytes.eq(ours, expected_hash)
+    } else {
+        true
+    }
+    bank.tracker.parent_bank_hash = if (!matched || !verify_hash) && !std.bytes.eq(expected_hash, zero32) {
+        expected_hash
+    } else {
+        ours
+    }
+
+    if !use_deferred && verify_hash {
+        accounts_changed = fr_count_changed_accounts(bank.store, pre_snaps, pre_seen, pre_kept_len)
+    }
+    let t1 = std.perf.now_ns()
+    let elapsed_ms = if t1 > t0 { (t1 - t0) / 1_000_000 } else { 0u64 }
+
+    .Ok(FrSingleBlockResult {
+        tx_count,
+        accounts_changed,
+        ours,
+        chain: expected_hash,
+        matched,
+        elapsed_ms,
+        next_poh_hash: last_blockhash,
+        next_time_ns: made_ns,
+        changed_keys: move changed_keys,
+        rewards: move block_rewards,
+        bres_payload: move bres_payload,
+        last_blockhash,
+        made_ms: blk.made_ms,
+        epoch_boundary_started,
+        epoch_rewards_finished,
+    })
+}
+
+priv fn fr_replay_in_memory_with_pool(
+    meta: CaseMeta,
+    from_archive: SnapshotArchive,
+    extra_accounts: [(Key, Option<Account>)],
+    blocks: [CaseBlock],
+    to_archive: Option<SnapshotArchive>,
+    mut pool: StrictWorkerPool,
+    use_fast_path: bool,
+) -> Result<ReplayCaseSummary, ReplayCaseError> {
+    let from_slot = if meta.from_slot > 0 { meta.from_slot } else { from_archive.manifest.manifest_slot }
+    let to_slot = if meta.to_slot > 0 {
+        meta.to_slot
+    } else {
+        match to_archive {
+            .Some(ta) => ta.manifest.manifest_slot,
+            .None => 0u64,
+        }
+    }
+
+    let bank = fr_seed_bank(from_slot, from_archive, extra_accounts)
+    let rstate = fr_init_replay_state(from_archive, bank)
+    let sip = fr_sip_key()
+
+    let lines: Vec<ReplayBlockLine> = []
+    let blocks_replayed: u64 = 0
+    let blocks_matched: u64 = 0
+    let first_diverged_slot: Option<u64> = .None
+    let first_account_diff: Option<ReplayAccountDiff> = .None
+    let total_account_diffs: u64 = 0
+
+    let idx: u64 = 0
+    while idx < blocks.len() {
+        let blk: view CaseBlock = blocks[idx]
+        if blk.slot <= from_slot {
+            idx += 1
+            continue
+        }
+        let step = fr_replay_one_block(
+            mut bank,
+            mut rstate,
+            mut pool,
+            blk,
+            from_archive.manifest.header.hard_forks,
+            true,
+            sip,
+            use_fast_path,
+        )?
+        blocks_replayed += 1
+
+        if step.matched {
+            blocks_matched += 1
+            let line = fr_format_ok_line(blk.slot, step.tx_count, step.accounts_changed, step.ours, step.elapsed_ms)
+            lines.push(ReplayBlockLine {
+                slot: blk.slot,
+                matched: true,
+                tx_count: step.tx_count,
+                accounts_changed: step.accounts_changed,
+                ours: step.ours,
+                chain: step.chain,
+                elapsed_ms: step.elapsed_ms,
+                first_diff: .None,
+                line: move line,
+            })
+            idx += 1
+            continue
+        }
+
+        // First diverging block: stop normal replay and run answer-sheet mode to slot T if available.
+        first_diverged_slot = .Some(blk.slot)
+        let diff_text = "unknown (no to.tar.zst answer sheet)"
+
+        if to_archive is .Some(ta) {
+            let answer_slot = if to_slot > 0 { to_slot } else { ta.manifest.manifest_slot }
+            if blk.slot <= answer_slot {
+                let tail_idx = idx + 1
+                while tail_idx < blocks.len() {
+                    let tblk: view CaseBlock = blocks[tail_idx]
+                    if tblk.slot > answer_slot { break }
+                    let _tail_step = fr_replay_one_block(
+                        mut bank,
+                        mut rstate,
+                        mut pool,
+                        tblk,
+                        from_archive.manifest.header.hard_forks,
+                        false,
+                        sip,
+                        use_fast_path,
+                    )?
+                    tail_idx += 1
+                }
+                let diffs = diff_store_against_accounts(bank.store, ta.accounts)
+                total_account_diffs = diffs.len()
+                if !diffs.is_empty() {
+                    let first = ReplayAccountDiff {
+                        key: diffs[0].key,
+                        kind: diffs[0].kind.clone(),
+                        detail: diffs[0].detail.clone(),
+                    }
+                    diff_text = fr_format_diff(first)
+                    first_account_diff = .Some(move first)
+                } else {
+                    diff_text = "none at slot $answer_slot (intermediate bank hash mismatch)"
+                }
+            } else {
+                diff_text = "past answer sheet slot $answer_slot"
+            }
+        }
+
+        let line = fr_format_differs_line(blk.slot, step.ours, step.chain, diff_text)
+        let line_diff: Option<ReplayAccountDiff> = match first_account_diff {
+            .Some(d) => .Some(ReplayAccountDiff { key: d.key, kind: d.kind.clone(), detail: d.detail.clone() }),
+            .None => .None,
+        }
+        lines.push(ReplayBlockLine {
+            slot: blk.slot,
+            matched: false,
+            tx_count: step.tx_count,
+            accounts_changed: step.accounts_changed,
+            ours: step.ours,
+            chain: step.chain,
+            elapsed_ms: step.elapsed_ms,
+            first_diff: move line_diff,
+            line: move line,
+        })
+        break
+    }
+
+    .Ok(ReplayCaseSummary {
+        from_slot,
+        to_slot,
+        blocks_replayed,
+        blocks_matched,
+        first_diverged_slot,
+        first_account_diff: move first_account_diff,
+        total_account_diffs,
+        lines: move lines,
+    })
+}
+
+/// Multi-threaded in-memory full-replay engine spawning a persistent pool of `max_workers` OS threads
+/// (`1` = sequential reference path, `2..=16` = parallel Sealevel + deferred parallel `LtHash` path).
+pub fn replay_case_in_memory_threaded(
+    meta: CaseMeta,
+    from_archive: SnapshotArchive,
+    extra_accounts: [(Key, Option<Account>)],
+    blocks: [CaseBlock],
+    to_archive: Option<SnapshotArchive>,
+    max_workers: u64,
+) -> Result<ReplayCaseSummary, ReplayCaseError> needs { std.sys.Threads } {
+    let pool = if max_workers > 1 { StrictWorkerPool.start(max_workers) } else { StrictWorkerPool.start_inline() }
+    defer { pool.shutdown() }
+    fr_replay_in_memory_with_pool(meta, from_archive, extra_accounts, blocks, to_archive, mut pool, max_workers > 1)
+}
+
+/// Pure in-memory full-replay engine over an already-loaded case (100% unit-testable with zero filesystem I/O).
+///
+/// Replays blocks in `blocks` with `slot > from_slot` in order, checking every block's bank hash.
+/// Stops at the first diverging block; if `to_archive` is `.Some`, continues silently in answer-sheet
+/// mode through `to_slot` and diffs every account in `to_archive` against our `Store` to identify
+/// the exact first differing account.
+pub fn replay_case_in_memory(
+    meta: CaseMeta,
+    from_archive: SnapshotArchive,
+    extra_accounts: [(Key, Option<Account>)],
+    blocks: [CaseBlock],
+    to_archive: Option<SnapshotArchive>,
+) -> Result<ReplayCaseSummary, ReplayCaseError> {
+    let pool = StrictWorkerPool.start_inline()
+    defer { pool.shutdown() }
+    fr_replay_in_memory_with_pool(meta, from_archive, extra_accounts, blocks, to_archive, mut pool, true)
+}
+
+priv fn fr_trim_trailing_slash(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let end = raw.len()
+    while end > 1 && (raw[end - 1] == '/' || raw[end - 1] == '\\') {
+        end -= 1
+    }
+    std.text.from_utf8_lossy(raw.view_of()[0..end])
+}
+
+priv fn fr_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(yes) => yes,
+        .Err(_) => false,
+    }
+}
+
+priv fn fr_fs_read(path: str) -> Result<Vec<u8>, ReplayCaseError> needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => .Ok(move bytes),
+        .Err(err) => .Err(.Io { why: "read $path failed: ${err.kind}" }),
+    }
+}
+
+priv fn fr_write_line(line: str) -> Result<(), ReplayCaseError> needs { std.sys.Stdio } {
+    let buf = std.bytes.of_str("$line\n")
+    match (try std.sys.Stdio.write_out(buf)) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(.Io { why: "stdout write failed: ${err.kind}" }),
+    }
+}
+
+priv fn fr_load_snapshot_prefer_tar(tar_path: str, zst_path: str) -> Result<SnapshotArchive, ReplayCaseError> needs { std.sys.Fs } {
+    if fr_fs_exists(tar_path) {
+        return match read_snapshot_tar(tar_path) {
+            .Ok(arc) => .Ok(move arc),
+            .Err(err) => .Err(.Manifest { why: "$tar_path: $err" }),
+        }
+    }
+    match read_snapshot_tar_zst(zst_path) {
+        .Ok(arc) => .Ok(move arc),
+        .Err(err) => .Err(.Manifest { why: "$zst_path: $err" }),
+    }
+}
+
+/// Loads a recorded full-replay case from `case_dir`, replays block by block printing one line
+/// per block, stops on the first mismatch, and if `to.tar.zst` is present
+/// continues in answer-sheet mode to slot `T` to report the exact first differing account.
+pub fn run_full_replay_case(case_dir: str) -> Result<ReplayCaseSummary, ReplayCaseError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
+    let dir = fr_trim_trailing_slash(case_dir)
+    let from_tar_path = "$dir/from.tar"
+    let from_path = "$dir/from.tar.zst"
+    let to_tar_path = "$dir/to.tar"
+    let to_path = "$dir/to.tar.zst"
+    let accounts_path = "$dir/accounts.bin"
+    let blocks_path = "$dir/blocks.bin"
+    let meta_path = "$dir/case.json"
+
+    let from_archive = fr_load_snapshot_prefer_tar(from_tar_path, from_path)?
+
+    let meta = if fr_fs_exists(meta_path) {
+        let meta_bytes = fr_fs_read(meta_path)?
+        read_case_meta(meta_bytes)?
+    } else {
+        CaseMeta {
+            from_slot: from_archive.manifest.manifest_slot,
+            to_slot: 0,
+            base_slot: 0,
+            blocks: 0,
+            accounts: 0,
+        }
+    }
+
+    let extra_accounts = if fr_fs_exists(accounts_path) {
+        let acct_bytes = fr_fs_read(accounts_path)?
+        read_accounts_bin(acct_bytes)?
+    } else {
+        []
+    }
+
+    let blocks_bytes = fr_fs_read(blocks_path)?
+    let blocks = read_blocks_bin(blocks_bytes)?
+
+    let from_slot = if meta.from_slot > 0 { meta.from_slot } else { from_archive.manifest.manifest_slot }
+    let to_slot = meta.to_slot
+
+    let bank = fr_seed_bank(from_slot, from_archive, extra_accounts)
+    let rstate = fr_init_replay_state(from_archive, bank)
+    let sip = fr_sip_key()
+
+    let lines: Vec<ReplayBlockLine> = []
+    let blocks_replayed: u64 = 0
+    let blocks_matched: u64 = 0
+    let first_diverged_slot: Option<u64> = .None
+    let first_account_diff: Option<ReplayAccountDiff> = .None
+    let total_account_diffs: u64 = 0
+
+    let pool = StrictWorkerPool.start(FR_DEFAULT_WORKERS)
+    defer { pool.shutdown() }
+
+    let idx: u64 = 0
+    while idx < blocks.len() {
+        let blk: view CaseBlock = blocks[idx]
+        if blk.slot <= from_slot {
+            idx += 1
+            continue
+        }
+        let step = fr_replay_one_block(
+            mut bank,
+            mut rstate,
+            mut pool,
+            blk,
+            from_archive.manifest.header.hard_forks,
+            true,
+            sip,
+            true,
+        )?
+        blocks_replayed += 1
+
+        if step.matched {
+            blocks_matched += 1
+            let line = fr_format_ok_line(blk.slot, step.tx_count, step.accounts_changed, step.ours, step.elapsed_ms)
+            fr_write_line(line)?
+            lines.push(ReplayBlockLine {
+                slot: blk.slot,
+                matched: true,
+                tx_count: step.tx_count,
+                accounts_changed: step.accounts_changed,
+                ours: step.ours,
+                chain: step.chain,
+                elapsed_ms: step.elapsed_ms,
+                first_diff: .None,
+                line: move line,
+            })
+            idx += 1
+            continue
+        }
+
+        // First diverging block: emit immediate stderr diagnostic, then load `to.tar` / `to.tar.zst`
+        // lazily if present and run answer-sheet mode to slot T.
+        let diag = "[full-replay] diverged at slot ${blk.slot}: ours=${fr_short_hash(step.ours)} chain=${fr_short_hash(step.chain)} txs=${step.tx_count} sigs=${bank.tracker.sig_count}/${blk.signatures} failed=${bank.tracker.last_block_failed_txs} fees=${bank.tracker.slot_base_fees}/${bank.tracker.slot_priority_fees}\n"
+        let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(diag))
+        first_diverged_slot = .Some(blk.slot)
+        let diff_text = "unknown (no to.tar.zst answer sheet)"
+        if fr_fs_exists(to_tar_path) || fr_fs_exists(to_path) {
+            let ta = fr_load_snapshot_prefer_tar(to_tar_path, to_path)?
+            let answer_slot = if to_slot > 0 { to_slot } else { ta.manifest.manifest_slot }
+            if to_slot == 0 { to_slot = answer_slot }
+            if blk.slot <= answer_slot {
+                let tail_idx = idx + 1
+                while tail_idx < blocks.len() {
+                    let tblk: view CaseBlock = blocks[tail_idx]
+                    if tblk.slot > answer_slot { break }
+                    let _tail_step = fr_replay_one_block(
+                        mut bank,
+                        mut rstate,
+                        mut pool,
+                        tblk,
+                        from_archive.manifest.header.hard_forks,
+                        false,
+                        sip,
+                        true,
+                    )?
+                    tail_idx += 1
+                }
+                let diffs = diff_store_against_accounts(bank.store, ta.accounts)
+                total_account_diffs = diffs.len()
+                if !diffs.is_empty() {
+                    let first = ReplayAccountDiff {
+                        key: diffs[0].key,
+                        kind: diffs[0].kind.clone(),
+                        detail: diffs[0].detail.clone(),
+                    }
+                    diff_text = fr_format_diff(first)
+                    first_account_diff = .Some(move first)
+                } else {
+                    diff_text = "none at slot $answer_slot (intermediate bank hash mismatch)"
+                }
+            } else {
+                diff_text = "past answer sheet slot $answer_slot"
+            }
+        }
+
+        let line = fr_format_differs_line(blk.slot, step.ours, step.chain, diff_text)
+        fr_write_line(line)?
+        let line_diff: Option<ReplayAccountDiff> = match first_account_diff {
+            .Some(d) => .Some(ReplayAccountDiff { key: d.key, kind: d.kind.clone(), detail: d.detail.clone() }),
+            .None => .None,
+        }
+        lines.push(ReplayBlockLine {
+            slot: blk.slot,
+            matched: false,
+            tx_count: step.tx_count,
+            accounts_changed: step.accounts_changed,
+            ours: step.ours,
+            chain: step.chain,
+            elapsed_ms: step.elapsed_ms,
+            first_diff: move line_diff,
+            line: move line,
+        })
+        break
+    }
+
+    .Ok(ReplayCaseSummary {
+        from_slot,
+        to_slot,
+        blocks_replayed,
+        blocks_matched,
+        first_diverged_slot,
+        first_account_diff: move first_account_diff,
+        total_account_diffs,
+        lines: move lines,
+    })
+}

@@ -1,0 +1,564 @@
+/// Local-only HTTP client for the door of the state database: accounts by address, and the addresses of all stake accounts.
+///
+/// Strictly enforces loopback-only endpoints (`127.0.0.1`, `localhost`, `[::1]`, plain HTTP via
+/// `tls.Disabled` + `clerk_reach`) and NEVER contacts any external RPC or network host.
+namespace svm
+
+// ---------------------------------------------------------------------------
+// Public Constants & Types
+// ---------------------------------------------------------------------------
+
+/// Maximum addresses per `POST /state/accounts` request.
+pub const DOOR_BATCH_MAX: u64 = 1_000
+/// Default per-request timeout in milliseconds (10 seconds).
+pub const DOOR_TIMEOUT_MS: u64 = 10_000
+
+priv const LD_REPLY_MAX_BYTES: u64 = 512 * 1024 * 1024
+priv const LD_CHUNK_SIZE: u64 = 250
+priv const LD_STAKE_PAGE_DEFAULT_LIMIT: u64 = 10_000
+
+/// One decoded account record returned by `POST /state/accounts`.
+pub struct DoorAccountRecord {
+    key: Key
+    slot: u64
+    known: bool
+    exact: bool
+    changed_slot: Option<u64>
+    account: Option<Account>
+    /// The layer that the state answered from: the value is the one as of this slot.
+    exact_slot: u64 = 0
+}
+
+/// Decoded batch response from `POST /state/accounts`.
+pub struct DoorBatchReply {
+    slot: u64
+    exact_slot: u64
+    records: Vec<DoorAccountRecord>
+}
+
+/// Errors returned by the local State Door client.
+@derive(Eq, Show)
+pub enum DoorError {
+    Timeout { why: str }
+    Http { status: u64, why: str }
+    InvalidReply { why: str }
+    NonLocalUrl { url: str }
+}
+
+/// One paginated response page from `POST /state/rpc` (`getProgramAccountsV2` for Stake accounts).
+pub struct StakePageReply {
+    slot: u64
+    keys: Vec<Key>
+    next_pagination_key: Option<str>
+}
+
+// ---------------------------------------------------------------------------
+// Private JSON Wire Schemas (prefixed `Ld` / `ld_`)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct LdAccountDataJson {
+    lamports: u64
+    owner: str
+    executable: bool
+    space: u64 = 0
+    dataBase64: str = ""
+}
+
+@derive(std.Json)
+priv struct LdAccountItemJson {
+    slot: u64 = 0
+    known: bool
+    sure: bool = false
+    stale: bool = false
+    exact: bool = false
+    partial: bool = false
+    changedSlot: Option<u64> = .None
+    account: Option<LdAccountDataJson> = .None
+}
+
+@derive(std.Json)
+priv struct LdBatchReplyJson {
+    slot: u64
+    exactSlot: Option<u64> = .None
+    accounts: Vec<LdAccountItemJson>
+}
+
+@derive(std.Json)
+priv struct LdRpcErrorJson {
+    code: i64 = 0
+    message: str = ""
+}
+
+@derive(std.Json)
+priv struct LdRpcContextJson {
+    slot: u64 = 0
+}
+
+@derive(std.Json)
+priv struct LdStakeItemJson {
+    pubkey: str
+}
+
+@derive(std.Json)
+priv struct LdStakeValueJson {
+    accounts: Vec<LdStakeItemJson> = []
+    paginationKey: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct LdStakeResultJson {
+    context: Option<LdRpcContextJson> = .None
+    value: Option<LdStakeValueJson> = .None
+    accounts: Option<Vec<LdStakeItemJson>> = .None
+    paginationKey: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct LdStakeRpcReplyJson {
+    result: Option<LdStakeResultJson> = .None
+    error: Option<LdRpcErrorJson> = .None
+}
+
+priv linear struct LdChunkWorkerEnv {
+    door_url: str
+    timeout_ms: u64
+    work_rx: std.sync.Channel<(u64, Vec<Key>)>
+    res_tx: std.sync.Sink<(u64, Result<DoorBatchReply, DoorError>)>
+    abort_flag: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint & Wire Decoding Helpers
+// ---------------------------------------------------------------------------
+
+priv fn ld_accounts_endpoint(door_url: str) -> str {
+    if door_url.ends_with("/state/accounts") { return door_url.clone() }
+    if door_url.ends_with("/") { return "${door_url}state/accounts" }
+    "$door_url/state/accounts"
+}
+
+priv fn ld_rpc_endpoint(door_url: str) -> str {
+    if door_url.ends_with("/state/rpc") { return door_url.clone() }
+    if door_url.ends_with("/") { return "${door_url}state/rpc" }
+    "$door_url/state/rpc"
+}
+
+priv fn ld_map_client_error(err: http.ClientError) -> DoorError {
+    match err {
+        .Response { status, .. } => .Http { status: status.to_u64(), why: err.describe() },
+        .Request { .. } => .Timeout { why: err.describe() },
+    }
+}
+
+priv fn ld_decode_accounts_batch(body: [u8], keys: [Key]) -> Result<DoorBatchReply, DoorError> {
+    let parsed: Result<LdBatchReplyJson, std.json.Bad> = try {
+        std.json.decode_bytes<LdBatchReplyJson>(body)?
+    }
+    let said = match move parsed {
+        .Ok(v) => move v,
+        .Err(bad) => return .Err(.InvalidReply { why: "invalid /state/accounts JSON: ${bad.format()}" }),
+    }
+    if said.accounts.len() != keys.len() {
+        return .Err(.InvalidReply {
+            why: "/state/accounts length mismatch: got ${said.accounts.len()}, expected ${keys.len()}",
+        })
+    }
+    let records: Vec<DoorAccountRecord> = Vec.with_capacity(keys.len())
+    let i: u64 = 0
+    while i < keys.len() {
+        let item: view LdAccountItemJson = said.accounts[i]
+        let acc_opt: Option<Account> = match item.account {
+            .None => .None,
+            .Some(a) => {
+                let .Some(owner) = page_key(std.bytes.of_str(a.owner)) else {
+                    return .Err(.InvalidReply {
+                        why: "invalid owner pubkey '${a.owner}' for ${keys[i].text()}",
+                    })
+                }
+                let data: Vec<u8> = if a.dataBase64.is_empty() {
+                    []
+                } else {
+                    let dec: Option<Vec<u8>> = try {
+                        .Some(std.enc.base64_decode_vec(std.bytes.of_str(a.dataBase64), .Standard)?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    let .Some(raw) = move dec else {
+                        return .Err(.InvalidReply {
+                            why: "invalid base64 dataBase64 for ${keys[i].text()}",
+                        })
+                    }
+                    move raw
+                }
+                .Some(Account {
+                    owner,
+                    lamports: a.lamports,
+                    data: move data,
+                    executable: a.executable,
+                })
+            },
+        }
+        records.push(DoorAccountRecord {
+            key: keys[i],
+            slot: item.slot,
+            known: item.known,
+            exact: item.exact,
+            changed_slot: item.changedSlot,
+            account: move acc_opt,
+            exact_slot: said.exactSlot ?? 0u64,
+        })
+        i += 1
+    }
+    .Ok(DoorBatchReply {
+        slot: said.slot,
+        exact_slot: said.exactSlot ?? 0u64,
+        records: move records,
+    })
+}
+
+priv fn ld_decode_stake_page(body: [u8]) -> Result<StakePageReply, DoorError> {
+    let parsed: Result<LdStakeRpcReplyJson, std.json.Bad> = try {
+        std.json.decode_bytes<LdStakeRpcReplyJson>(body)?
+    }
+    let said = match move parsed {
+        .Ok(v) => move v,
+        .Err(bad) => return .Err(.InvalidReply { why: "invalid /state/rpc JSON: ${bad.format()}" }),
+    }
+    if said.error is .Some(rpc_err) {
+        return .Err(.InvalidReply { why: "/state/rpc error ${rpc_err.code}: ${rpc_err.message}" })
+    }
+    let .Some(res) = move said.result else {
+        return .Err(.InvalidReply { why: "/state/rpc missing result field" })
+    }
+    let slot = match res.context {
+        .Some(ctx) => ctx.slot,
+        .None => 0u64,
+    }
+    let (items, raw_next): (Vec<LdStakeItemJson>, Option<str>) = match move res.value {
+        .Some(val) => (move val.accounts, move val.paginationKey),
+        .None => match move res.accounts {
+            .Some(accs) => (move accs, move res.paginationKey),
+            .None => return .Err(.InvalidReply { why: "/state/rpc missing result.value.accounts and result.accounts" }),
+        },
+    }
+    let keys: Vec<Key> = Vec.with_capacity(items.len())
+    let i: u64 = 0
+    while i < items.len() {
+        let .Some(k) = page_key(std.bytes.of_str(items[i].pubkey)) else {
+            return .Err(.InvalidReply { why: "invalid stake pubkey '${items[i].pubkey}' at index $i" })
+        }
+        keys.push(k)
+        i += 1
+    }
+    let next_pagination_key: Option<str> = match move raw_next {
+        .Some(s) => if s.is_empty() { .None } else { .Some(move s) },
+        .None => .None,
+    }
+    .Ok(StakePageReply { slot, keys: move keys, next_pagination_key: move next_pagination_key })
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Fetches up to `DOOR_BATCH_MAX` (1,000) accounts from local `POST <door_url>/state/accounts`.
+/// Enforces local loopback URLs only (`127.0.0.1`, `localhost`, `[::1]`) with `tls.Disabled`.
+pub fn door_fetch_accounts_batch(
+    door_url: str,
+    keys: [Key],
+    timeout_ms: u64,
+) -> Result<DoorBatchReply, DoorError> needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+} {
+    if !clerk_is_local_url(door_url) {
+        return .Err(.NonLocalUrl { url: door_url.clone() })
+    }
+    if keys.len() > DOOR_BATCH_MAX {
+        return .Err(.InvalidReply { why: "batch size ${keys.len()} exceeds DOOR_BATCH_MAX ($DOOR_BATCH_MAX)" })
+    }
+    if keys.is_empty() {
+        return .Ok(DoorBatchReply { slot: 0, exact_slot: 0, records: [] })
+    }
+
+    let ep = ld_accounts_endpoint(door_url)
+    let eff_timeout = if timeout_ms > 0 { timeout_ms } else { DOOR_TIMEOUT_MS }
+    let body = std.bytes.Bytes.with_capacity(keys.len() * 46)
+    let i: u64 = 0
+    while i < keys.len() {
+        if i > 0 { body.push_byte('\n') }
+        body.push_str(keys[i].text())
+        i += 1
+    }
+    let body_str = std.bytes.Bytes.into_str(move body) ?? ""
+    let req = http.ClientRequest.post(ep)
+        .with_text_body(body_str)
+        .with_timeout(http.ClientTimeout { total_ms: eff_timeout })
+        .with_max_response_bytes(LD_REPLY_MAX_BYTES)
+
+    provide { tls.Disabled, http.ClientFetch(clerk_reach(door_url)) } {
+        match (try http.Client.execute(req)) {
+            .Err(err) => .Err(ld_map_client_error(err)),
+            .Ok(reply) => {
+                if reply.status != 200u16 {
+                    return .Err(.Http {
+                        status: reply.status.to_u64(),
+                        why: "POST /state/accounts HTTP ${reply.status}",
+                    })
+                }
+                ld_decode_accounts_batch(reply.body, keys)
+            },
+        }
+    }
+}
+
+priv fn ld_chunk_worker(move env: LdChunkWorkerEnv) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+} {
+    let LdChunkWorkerEnv { door_url, timeout_ms, work_rx, res_tx, abort_flag } = move env
+    defer {
+        std.sync.Channel.release(move work_rx)
+        std.sync.Sink.release(move res_tx)
+        std.sync.Shared.release_atomic(move abort_flag)
+    }
+    while true {
+        let .Ok((chunk_idx, chunk_keys)) = (try work_rx.recv()) else { break }
+        if std.sync.Shared.with(abort_flag, { a => a.load(std.sync.Ordering.Acquire) }) != 0u64 {
+            continue
+        }
+        let res = door_fetch_accounts_batch(door_url, chunk_keys, timeout_ms)
+        if res is .Err(_) {
+            std.sync.Shared.with(abort_flag, { a => a.store(1u64, std.sync.Ordering.Release) })
+        }
+        if res_tx.send((chunk_idx, move res)) is .Err(_) { break }
+    }
+}
+
+/// Splits `keys` into batches of `<= DOOR_BATCH_MAX` (1,000) and fetches up to `concurrency`
+/// (clamped to `1..=8`) batches in parallel, preserving exact input key order.
+pub fn door_fetch_accounts_chunked(
+    door_url: str,
+    keys: [Key],
+    timeout_ms: u64,
+    concurrency: u64,
+) -> Result<DoorBatchReply, DoorError> needs {
+    std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+} {
+    if !clerk_is_local_url(door_url) {
+        return .Err(.NonLocalUrl { url: door_url.clone() })
+    }
+    if keys.is_empty() {
+        return .Ok(DoorBatchReply { slot: 0, exact_slot: 0, records: [] })
+    }
+    if keys.len() <= LD_CHUNK_SIZE {
+        return door_fetch_accounts_batch(door_url, keys, timeout_ms)
+    }
+
+    let chunks: Vec<Vec<Key>> = []
+    let pos: u64 = 0
+    while pos < keys.len() {
+        let end = std.num.min(pos + LD_CHUNK_SIZE, keys.len())
+        chunks.push(keys[pos..end].to_vec())
+        pos = end
+    }
+    let num_chunks = chunks.len()
+    let workers = std.num.min(std.num.clamp(concurrency, 1u64, 8u64), num_chunks)
+
+    if workers <= 1 {
+        let all_records: Vec<DoorAccountRecord> = Vec.with_capacity(keys.len())
+        let max_slot: u64 = 0
+        let max_exact_slot: u64 = 0
+        let ci: u64 = 0
+        while ci < num_chunks {
+            let batch = door_fetch_accounts_batch(door_url, chunks[ci], timeout_ms)?
+            if batch.slot > max_slot { max_slot = batch.slot }
+            if batch.exact_slot > max_exact_slot { max_exact_slot = batch.exact_slot }
+            for rec in move batch.records {
+                all_records.push(move rec)
+            }
+            ci += 1
+        }
+        return .Ok(DoorBatchReply { slot: max_slot, exact_slot: max_exact_slot, records: move all_records })
+    }
+
+    // Spawn worker threads, each with its own work channel (round-robin pre-filled).
+    let res_ch = std.sync.Channel.new<(u64, Result<DoorBatchReply, DoorError>)>(num_chunks)
+    let abort_flag = std.sync.Shared.new_atomic(0u64)
+    let worker_sinks: Vec<std.sync.Sink<(u64, Vec<Key>)>> = Vec.with_capacity(workers)
+    let threads: Vec<std.sys.Thread<()>> = Vec.with_capacity(workers)
+
+    let wi: u64 = 0
+    while wi < workers {
+        let wch = std.sync.Channel.new<(u64, Vec<Key>)>(num_chunks)
+        let wsink = wch.sink()
+        let env = LdChunkWorkerEnv {
+            door_url: door_url.clone(),
+            timeout_ms,
+            work_rx: move wch,
+            res_tx: res_ch.sink(),
+            abort_flag: std.sync.Shared.share(abort_flag),
+        }
+        match std.sys.Thread.spawn(move env, std.sys.Thread.Options {}, { move e => ld_chunk_worker(move e) }) {
+            .Ok(t) => {
+                worker_sinks.push(move wsink)
+                threads.push(move t)
+            },
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move refused
+                let LdChunkWorkerEnv { door_url: _, timeout_ms: _, work_rx, res_tx, abort_flag: af } = move arg
+                std.sync.Channel.release(move work_rx)
+                std.sync.Sink.release(move res_tx)
+                std.sync.Shared.release_atomic(move af)
+                std.sync.Sink.release(move wsink)
+                break
+            },
+        }
+        wi += 1
+    }
+
+    // If no workers spawned, clean up and fall back to sequential fetch.
+    if threads.is_empty() {
+        for s in move worker_sinks { std.sync.Sink.release(move s) }
+        for t in move threads { std.sys.Thread.join(move t) }
+        std.sync.Channel.release(move res_ch)
+        std.sync.Shared.release_atomic(move abort_flag)
+        return door_fetch_accounts_chunked(door_url, keys, timeout_ms, 1u64)
+    }
+
+    // Distribute all chunks round-robin, then close/release all worker sinks so threads terminate when drained.
+    let active_workers = worker_sinks.len()
+    let ci: u64 = 0
+    while ci < num_chunks {
+        let target = ci % active_workers
+        let _ = worker_sinks[target].send((ci, chunks[ci].clone()))
+        ci += 1
+    }
+    for s in move worker_sinks {
+        std.sync.Sink.close(s)
+        std.sync.Sink.release(move s)
+    }
+
+    let ordered: Vec<Option<DoorBatchReply>> = Vec.with_capacity(num_chunks)
+    for _ in 0..num_chunks { ordered.push(.None) }
+    let first_err: Option<DoorError> = .None
+
+    let received: u64 = 0
+    while received < num_chunks {
+        let .Ok((idx, r)) = (try res_ch.recv()) else { break }
+        received += 1
+        match move r {
+            .Ok(batch) => {
+                if idx < num_chunks { ordered[idx] = .Some(move batch) }
+            },
+            .Err(err) => {
+                if first_err is .None { first_err = .Some(move err) }
+            },
+        }
+    }
+
+    for t in move threads {
+        std.sys.Thread.join(move t)
+    }
+    std.sync.Channel.release(move res_ch)
+    std.sync.Shared.release_atomic(move abort_flag)
+
+    if move first_err is .Some(err) {
+        return .Err(move err)
+    }
+
+    let all_records: Vec<DoorAccountRecord> = Vec.with_capacity(keys.len())
+    let max_slot: u64 = 0
+    let max_exact_slot: u64 = 0
+    for slot_opt in move ordered {
+        let .Some(batch) = move slot_opt else {
+            return .Err(.InvalidReply { why: "missing chunk result during door_fetch_accounts_chunked" })
+        }
+        if batch.slot > max_slot { max_slot = batch.slot }
+        if batch.exact_slot > max_exact_slot { max_exact_slot = batch.exact_slot }
+        for rec in move batch.records {
+            all_records.push(move rec)
+        }
+    }
+    .Ok(DoorBatchReply { slot: max_slot, exact_slot: max_exact_slot, records: move all_records })
+}
+
+/// Validates a `DoorAccountRecord` against the last finished replay slot `finished_slot`:
+/// - Requires `known == true` and `exact == true`.
+/// - Rejects any record whose `changed_slot` is strictly greater than `finished_slot` (from the future).
+/// - Returns `.Ok(.Some(account))` or `.Ok(.None)` (known to be empty).
+pub fn door_validate_record(rec: view DoorAccountRecord, finished_slot: u64) -> Result<Option<Account>, str> {
+    if !rec.known || !rec.exact {
+        return .Err("door account ${rec.key.text()} not known/exact (known=${rec.known}, exact=${rec.exact})")
+    }
+    if rec.changed_slot is .Some(cs) && cs > finished_slot {
+        return .Err("door account ${rec.key.text()} changedSlot=$cs > finished_slot=$finished_slot (from future)")
+    }
+    match rec.account {
+        .Some(acc) => .Ok(.Some(acc.clone())),
+        .None => .Ok(.None),
+    }
+}
+
+/// Fetches one paginated slice of all Stake program account pubkeys from local
+/// `POST <door_url>/state/rpc` using `getProgramAccountsV2` with zero-length `dataSlice`.
+pub fn door_fetch_stake_keys_page(
+    door_url: str,
+    pagination_key: Option<str>,
+    limit: u64,
+    timeout_ms: u64,
+) -> Result<StakePageReply, DoorError> needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+} {
+    door_fetch_program_keys_page(door_url, STAKE_PROGRAM_ID, pagination_key, limit, timeout_ms)
+}
+
+/// The same for the accounts of any other program.
+pub fn door_fetch_program_keys_page(
+    door_url: str,
+    program: Key,
+    pagination_key: Option<str>,
+    limit: u64,
+    timeout_ms: u64,
+) -> Result<StakePageReply, DoorError> needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+} {
+    if !clerk_is_local_url(door_url) {
+        return .Err(.NonLocalUrl { url: door_url.clone() })
+    }
+    let ep = ld_rpc_endpoint(door_url)
+    let eff_limit = if limit > 0 { limit } else { LD_STAKE_PAGE_DEFAULT_LIMIT }
+    let eff_timeout = if timeout_ms > 0 { timeout_ms } else { DOOR_TIMEOUT_MS }
+
+    let body = std.bytes.Bytes.with_capacity(256)
+    body.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getProgramAccountsV2\",\"params\":[\"")
+    body.push_str(program.text())
+    body.push_str("\",{\"encoding\":\"base64\",\"withContext\":true,\"limit\":")
+    body.push_u64(eff_limit)
+    body.push_str(",\"dataSlice\":{\"offset\":0,\"length\":0}")
+    if pagination_key is .Some(pk) && !pk.is_empty() {
+        body.push_str(",\"paginationKey\":")
+        page_quoted(mut body, pk)
+    }
+    body.push_str("}]}")
+
+    let body_str = std.bytes.Bytes.into_str(move body) ?? ""
+    let req = http.ClientRequest.post(ep)
+        .with_json_body(body_str)
+        .with_timeout(http.ClientTimeout { total_ms: eff_timeout })
+        .with_max_response_bytes(LD_REPLY_MAX_BYTES)
+
+    provide { tls.Disabled, http.ClientFetch(clerk_reach(door_url)) } {
+        match (try http.Client.execute(req)) {
+            .Err(err) => .Err(ld_map_client_error(err)),
+            .Ok(reply) => {
+                if reply.status != 200u16 {
+                    return .Err(.Http {
+                        status: reply.status.to_u64(),
+                        why: "POST /state/rpc HTTP ${reply.status}",
+                    })
+                }
+                ld_decode_stake_page(reply.body)
+            },
+        }
+    }
+}

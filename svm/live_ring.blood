@@ -1,0 +1,1063 @@
+/// Live full-replay ring reader, BTAP frame parsers/assemblers (kinds 1, 6, 7),
+/// dedicated non-blocking `BSHM` v3 tap thread (`LiveRingTap`), and `BSHM` v3 ring
+/// writer + shred encoder (`LiveRingWriter`) for tests and the stand-in.
+namespace svm
+
+// ---------------------------------------------------------------------------
+// Constants (private symbols prefixed `LRG_` / `lrg_`)
+// ---------------------------------------------------------------------------
+
+priv const LRG_TAP_MAGIC: [u8; 4] = [0x42u8, 0x54u8, 0x41u8, 0x50u8]
+priv const LRG_TAP_HEADER_LEN: u64 = 8
+priv const LRG_TAP_KIND_BLOCK: u8 = 1
+priv const LRG_TAP_KIND_PROOF: u8 = 6
+priv const LRG_TAP_KIND_SHREDS: u8 = 7
+
+priv const LRG_KIND1_FIXED_PAYLOAD_LEN: u64 = 61
+priv const LRG_KIND6_FIXED_PAYLOAD_LEN: u64 = 165
+priv const LRG_KIND6_FEC_ENTRY_LEN: u64 = 96
+priv const LRG_KIND7_FIXED_HEADER_LEN: u64 = 23
+
+priv const LRG_SHRED_HDR_LEN: u64 = 24
+priv const LRG_SHRED_SIG_LEN: u64 = 64
+priv const LRG_SHRED_MIN_SIZE: u64 = LRG_SHRED_HDR_LEN + LRG_SHRED_SIG_LEN // 88
+priv const LRG_SHRED_DATA_COMPLETE: u8 = 0x40
+priv const LRG_SHRED_LAST_IN_SLOT: u8 = 0x80
+priv const LRG_SHRED_MERKLE_DATA_VARIANT: u8 = 0x90
+priv const LRG_SHRED_PAYLOAD_CAP: u64 = 995
+priv const LRG_SHREDS_PER_SET: u64 = 32
+priv const LRG_MAX_FEC_SETS: u64 = 65_536
+
+priv const LRG_BSHM_DCACHE_DEFAULT: u64 = 67_108_864
+priv const LRG_RING_CHANNEL_CAP: u64 = 4_096
+
+// ---------------------------------------------------------------------------
+// Public Types
+// ---------------------------------------------------------------------------
+
+/// Decoded `BTAP` Kind 6 (`BLOCK_PROOF`) metadata header.
+@derive(Copy, Eq)
+pub struct RingBlockProof {
+    slot: u64
+    parent: u64
+    made_ms: u64
+    signatures: u64
+    leader: Key
+    block_id: Key
+    bank_hash: [u8; 32]
+    last_blockhash: Key
+    fec_count: u32
+}
+
+/// Events produced by the dedicated `LiveRingTap` reader thread.
+pub enum RingEvent {
+    Block { block: CaseBlock, received_ns: u64 }
+    Incomplete { slot: u64, why: str }
+    WriterRestarted { old_epoch: u64, new_epoch: u64 }
+    Overrun { lost: u64 }
+}
+
+/// Linear handle to the dedicated non-blocking `BSHM` v3 ring reader thread.
+pub linear struct LiveRingTap {
+    events: std.sync.Channel<RingEvent>
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    latest: std.sync.Shared<std.sync.Atomic<u64>>
+    thread: std.sys.Thread<()>
+}
+
+/// Linear owner of a `BSHM` v3 shared-memory ring writer matching `node/shm_ring.blood`.
+pub linear struct LiveRingWriter {
+    map: std.SharedReadWriteMap
+    dcache_size: u64
+    write_seq: u64
+    dcache_head: u64
+    writer_epoch: u64
+}
+
+// ---------------------------------------------------------------------------
+// Internal Helpers
+// ---------------------------------------------------------------------------
+
+priv struct LrgDataShred {
+    rel_idx: u64
+    flags: u8
+    payload: Vec<u8>
+}
+
+priv struct LrgEncodedShred {
+    w_set: u32
+    rel_idx: u32
+    bytes: Vec<u8>
+}
+
+priv linear struct LrgTapWorkerEnv {
+    ring_path: str
+    tx: std.sync.Sink<RingEvent>
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    latest: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn lrg_bytes32_at(buf: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        out[i] = buf[at + i]
+        i += 1
+    }
+    out
+}
+
+priv fn lrg_check_btap_header(frame: [u8], min_payload: u64, want_kind: u8) -> bool {
+    if frame.len() < LRG_TAP_HEADER_LEN + min_payload { return false }
+    if !frame[0..4].eq(LRG_TAP_MAGIC) { return false }
+    let frame_len = std.bytes.load_u32_le(frame, 4).to_u64()
+    if frame_len != frame.len() - LRG_TAP_HEADER_LEN { return false }
+    frame[8] == want_kind
+}
+
+// ---------------------------------------------------------------------------
+// 1. BTAP Frame Parsers & Shred Assembler (Kinds 1, 6, 7)
+// ---------------------------------------------------------------------------
+
+/// Parses a `BTAP` Kind 1 confirmed block frame (`slot | parent | block_time | blockhash | tx_count | txs`).
+/// Enforces exact frame and payload byte length; returns `(slot, blockhash, txs)`.
+pub fn parse_btap_kind1_txs(frame: [u8]) -> Option<(u64, Key, Vec<Vec<u8>>)> {
+    if !lrg_check_btap_header(frame, LRG_KIND1_FIXED_PAYLOAD_LEN, LRG_TAP_KIND_BLOCK) { return .None }
+    let slot = std.bytes.load_u64_le(frame, 9)
+    let blockhash = key_at(frame, 33)
+    let tx_count = std.bytes.load_u32_le(frame, 65).to_u64()
+    let r = std.bytes.Reader.new(frame[69..frame.len()])
+    if tx_count > r.remaining() / 4 { return .None }
+    let txs: Vec<Vec<u8>> = Vec.with_capacity(tx_count)
+    let i: u64 = 0
+    while i < tx_count {
+        let tx_len = r.u32_le()?.to_u64()
+        let tx_bytes = r.take(tx_len)?
+        txs.push(tx_bytes.to_vec())
+        i += 1
+    }
+    if r.remaining() != 0 { return .None }
+    .Some((slot, blockhash, move txs))
+}
+
+/// Parses a `BTAP` Kind 6 (`BLOCK_PROOF`) frame (`173 + fec_count * 96` bytes).
+pub fn parse_btap_kind6(frame: [u8]) -> Option<RingBlockProof> {
+    if !lrg_check_btap_header(frame, LRG_KIND6_FIXED_PAYLOAD_LEN, LRG_TAP_KIND_PROOF) { return .None }
+    let slot = std.bytes.load_u64_le(frame, 9)
+    let parent = std.bytes.load_u64_le(frame, 17)
+    let made_ms = std.bytes.load_u64_le(frame, 25)
+    let signatures = std.bytes.load_u64_le(frame, 33)
+    let leader = key_at(frame, 41)
+    let block_id = key_at(frame, 73)
+    let bank_hash = lrg_bytes32_at(frame, 105)
+    let last_blockhash = key_at(frame, 137)
+    let fec_count = std.bytes.load_u32_le(frame, 169)
+    let fc = fec_count.to_u64()
+    let tail = frame.len() - (LRG_TAP_HEADER_LEN + LRG_KIND6_FIXED_PAYLOAD_LEN)
+    if fc > tail / LRG_KIND6_FEC_ENTRY_LEN || fc * LRG_KIND6_FEC_ENTRY_LEN != tail {
+        return .None
+    }
+    .Some(RingBlockProof {
+        slot,
+        parent,
+        made_ms,
+        signatures,
+        leader,
+        block_id,
+        bank_hash,
+        last_blockhash,
+        fec_count,
+    })
+}
+
+/// Parses a `BTAP` Kind 7 (`BLOCK_SHREDS`) frame and reassembles its raw data shreds and trailing
+/// tick shred into `CaseBlock.parts` (`Vec<Vec<u8>>`).
+///
+/// Rejects truncated frames, trailing bytes, slot mismatches, missing FEC sets, shred index gaps
+/// or duplicates within a set, and an unclosed part at the end of the data sets.
+pub fn assemble_kind7_parts(frame: [u8]) -> Result<(u64, Vec<Vec<u8>>), str> {
+    if frame.len() < LRG_TAP_HEADER_LEN + LRG_KIND7_FIXED_HEADER_LEN {
+        return .Err("kind 7 frame shorter than header (${frame.len()} bytes)")
+    }
+    if !frame[0..4].eq(LRG_TAP_MAGIC) {
+        return .Err("kind 7 bad BTAP magic")
+    }
+    let frame_len = std.bytes.load_u32_le(frame, 4).to_u64()
+    if frame_len != frame.len() - LRG_TAP_HEADER_LEN {
+        return .Err("kind 7 length mismatch (header=$frame_len actual=${frame.len() - LRG_TAP_HEADER_LEN})")
+    }
+    if frame[8] != LRG_TAP_KIND_SHREDS {
+        return .Err("expected kind 7 frame, got kind ${frame[8]}")
+    }
+
+    let r = std.bytes.Reader.new(frame[9..frame.len()])
+    let .Some(slot) = r.u64_le() else { return .Err("truncated kind 7 slot") }
+    let .Some(_tick_fec_set_hdr) = r.u32_le() else { return .Err("truncated kind 7 tick_fec_set_index") }
+    let .Some(_tick_shred_idx_hdr) = r.u32_le() else { return .Err("truncated kind 7 tick_shred_idx") }
+    let .Some(_bh_off) = r.u32_le() else { return .Err("truncated kind 7 bh_off") }
+    let .Some(tick_len_u16) = r.u16_le() else { return .Err("truncated kind 7 tick_len") }
+    let tick_len = tick_len_u16.to_u64()
+    let .Some(tick_shred) = r.take(tick_len) else {
+        return .Err("truncated kind 7 tick_shred ($tick_len bytes) in slot $slot")
+    }
+    let .Some(tick_branch_u8) = r.u8() else { return .Err("truncated kind 7 tick_branch_len in slot $slot") }
+    let tick_branch_len = tick_branch_u8.to_u64()
+    let .Some(_) = r.skip(tick_branch_len * 21) else {
+        return .Err("truncated kind 7 tick_branch in slot $slot")
+    }
+    let .Some(num_data_u16) = r.u16_le() else { return .Err("truncated kind 7 num_data_shreds in slot $slot") }
+    let num_data_shreds = num_data_u16.to_u64()
+
+    // Validate tick shred header and extract its payload.
+    if tick_shred.len() < LRG_SHRED_HDR_LEN {
+        return .Err("tick shred shorter than 24 bytes in slot $slot")
+    }
+    let tick_sh_slot = std.bytes.load_u64_le(tick_shred, 1)
+    if tick_sh_slot != slot {
+        return .Err("tick shred slot mismatch ($tick_sh_slot != $slot)")
+    }
+    let tick_sh_fset = std.bytes.load_u32_le(tick_shred, 15).to_u64()
+    let tick_size = std.bytes.load_u16_le(tick_shred, 22).to_u64()
+    if tick_size < LRG_SHRED_MIN_SIZE || tick_size - LRG_SHRED_SIG_LEN > tick_shred.len() {
+        return .Err("invalid tick shred size $tick_size (len=${tick_shred.len()}) in slot $slot")
+    }
+    if tick_sh_fset % LRG_SHREDS_PER_SET != 0 {
+        return .Err("tick shred fec_set $tick_sh_fset is not a multiple of 32 in slot $slot")
+    }
+    let tick_payload = tick_shred[LRG_SHRED_HDR_LEN..tick_size - LRG_SHRED_SIG_LEN].to_vec()
+
+    let expected_sets = tick_sh_fset / LRG_SHREDS_PER_SET
+    if expected_sets > LRG_MAX_FEC_SETS {
+        return .Err("implausible FEC set count $expected_sets in slot $slot")
+    }
+
+    let sets: Vec<Vec<LrgDataShred>> = Vec.with_capacity(expected_sets)
+    let si: u64 = 0
+    while si < expected_sets {
+        sets.push([])
+        si += 1
+    }
+
+    let di: u64 = 0
+    while di < num_data_shreds {
+        let .Some(_w_set) = r.u32_le() else { return .Err("truncated data shred $di w_set in slot $slot") }
+        let .Some(_w_idx) = r.u32_le() else { return .Err("truncated data shred $di w_idx in slot $slot") }
+        let .Some(_) = r.skip(96) else { return .Err("truncated data shred $di root/seal in slot $slot") }
+        let .Some(blen_u8) = r.u8() else { return .Err("truncated data shred $di branch_len in slot $slot") }
+        let .Some(_) = r.skip(blen_u8.to_u64() * 21) else {
+            return .Err("truncated data shred $di branch in slot $slot")
+        }
+        let .Some(slen_u16) = r.u16_le() else { return .Err("truncated data shred $di slen in slot $slot") }
+        let slen = slen_u16.to_u64()
+        let .Some(shred) = r.take(slen) else {
+            return .Err("truncated data shred $di payload ($slen bytes) in slot $slot")
+        }
+        if shred.len() < LRG_SHRED_HDR_LEN {
+            return .Err("data shred $di shorter than 24 bytes in slot $slot")
+        }
+        let sh_slot = std.bytes.load_u64_le(shred, 1)
+        if sh_slot != slot {
+            return .Err("data shred $di slot mismatch ($sh_slot != $slot)")
+        }
+        let sh_idx = std.bytes.load_u32_le(shred, 9).to_u64()
+        let sh_fset = std.bytes.load_u32_le(shred, 15).to_u64()
+        let sh_flags = shred[21]
+        let sh_size = std.bytes.load_u16_le(shred, 22).to_u64()
+        if sh_size < LRG_SHRED_MIN_SIZE || sh_size - LRG_SHRED_SIG_LEN > shred.len() {
+            return .Err("invalid data shred $di size $sh_size (len=${shred.len()}) in slot $slot")
+        }
+        if sh_fset % LRG_SHREDS_PER_SET != 0 {
+            return .Err("data shred $di fec_set $sh_fset is not a multiple of 32 in slot $slot")
+        }
+        if sh_fset >= tick_sh_fset {
+            return .Err("data shred $di fec_set $sh_fset >= tick fec_set $tick_sh_fset in slot $slot")
+        }
+        if sh_idx < sh_fset || sh_idx - sh_fset >= LRG_SHREDS_PER_SET {
+            return .Err("data shred $di index $sh_idx out of range for fec_set $sh_fset in slot $slot")
+        }
+        let set_no = sh_fset / LRG_SHREDS_PER_SET
+        let rel_idx = sh_idx - sh_fset
+        sets[set_no].push(LrgDataShred {
+            rel_idx,
+            flags: sh_flags,
+            payload: shred[LRG_SHRED_HDR_LEN..sh_size - LRG_SHRED_SIG_LEN].to_vec(),
+        })
+        di += 1
+    }
+
+    if r.remaining() != 0 {
+        return .Err("trailing ${r.remaining()} bytes at end of kind 7 frame in slot $slot")
+    }
+
+    // Reassemble parts in ascending FEC set order (`0, 32, ..., tick_sh_fset - 32`).
+    let parts: Vec<Vec<u8>> = []
+    let cur: Vec<u8> = []
+    let part_open = false
+    let s: u64 = 0
+    while s < expected_sets {
+        let k = sets[s].len()
+        if k == 0 {
+            return .Err("missing FEC set ${s * LRG_SHREDS_PER_SET} in slot $slot")
+        }
+        if k > LRG_SHREDS_PER_SET {
+            return .Err("too many shreds ($k) in FEC set ${s * LRG_SHREDS_PER_SET} in slot $slot")
+        }
+        sets[s].sort_by({ a, b =>
+            if a.rel_idx < b.rel_idx { .Less } else if a.rel_idx > b.rel_idx { .Greater } else { .Equal }
+        })
+        let j: u64 = 0
+        while j < k {
+            if sets[s][j].rel_idx != j {
+                return .Err("missing or duplicate shred at rel_idx $j (got ${sets[s][j].rel_idx}) in FEC set ${s * LRG_SHREDS_PER_SET} slot $slot")
+            }
+            cur.push_bytes(sets[s][j].payload)
+            part_open = true
+            j += 1
+        }
+        let last_flags = sets[s][k - 1].flags
+        if (last_flags & LRG_SHRED_DATA_COMPLETE) != 0u8 || k < LRG_SHREDS_PER_SET {
+            parts.push(move cur)
+            cur = []
+            part_open = false
+        }
+        s += 1
+    }
+
+    if part_open || !cur.is_empty() {
+        return .Err("open part at end of block in slot $slot")
+    }
+
+    parts.push(move tick_payload)
+    .Ok((slot, move parts))
+}
+
+priv fn lrg_combine_owned(proof: RingBlockProof, move parts: Vec<Vec<u8>>) -> CaseBlock {
+    CaseBlock {
+        slot: proof.slot,
+        parent: proof.parent,
+        made_ms: proof.made_ms,
+        signatures: proof.signatures,
+        leader: proof.leader,
+        block_id: proof.block_id,
+        bank_hash: proof.bank_hash,
+        last_blockhash: proof.last_blockhash,
+        parts: move parts,
+    }
+}
+
+/// Combines a parsed `RingBlockProof` (Kind 6) and reassembled `parts` (Kind 7) into a `CaseBlock`.
+pub fn combine_ring_block(proof: RingBlockProof, parts: Vec<Vec<u8>>) -> CaseBlock {
+    lrg_combine_owned(proof, parts.clone())
+}
+
+// ---------------------------------------------------------------------------
+// 2. Dedicated Non-Blocking `BSHM` v3 Ring Reader Thread (`LiveRingTap`)
+// ---------------------------------------------------------------------------
+
+priv fn lrg_should_stop(stop_flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Acquire) }) != 0u64
+}
+
+priv fn lrg_send_event(
+    tx: std.sync.Sink<RingEvent>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    move ev: RingEvent,
+) -> bool needs { std.sys.Clock } {
+    let pending = move ev
+    while true {
+        match tx.try_send(move pending) {
+            .Ok(_) => return true,
+            .Err(err) => {
+                if lrg_should_stop(stop_flag) { return false }
+                match move err {
+                    .Full { item } => {
+                        pending = move item
+                        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+                    },
+                    .Closed { item: _ } => return false,
+                }
+            },
+        }
+    }
+    false
+}
+
+/// Walks backwards from `write_seq - 1` across up to `BSHM_MCACHE_ENTRIES` entries to find
+/// the earliest sequence number whose `mcache` metadata AND `dcache` payload bytes are still intact.
+priv fn lrg_earliest_safe_seq(map: std.SharedReadMap, dcache_size: u64, write_seq: u64) -> u64 {
+    if write_seq == 0 { return 0u64 }
+    let head_now = map.load_u64_le(24)
+    let min_seq = if write_seq > BSHM_MCACHE_ENTRIES { write_seq - BSHM_MCACHE_ENTRIES } else { 0u64 }
+    let earliest = write_seq
+    let wraps: u64 = 0
+    let prev_off: u64 = 0
+    let first = true
+    let s = write_seq
+    while s > min_seq {
+        s -= 1
+        let moff = BSHM_MCACHE_OFFSET + (s & BSHM_MCACHE_MASK) * BSHM_MCACHE_ENTRY_BYTES
+        let lock = map.load_u64_le(moff)
+        if lock != s * 2 + 2 { break }
+        let flen = map.load_u32_le(moff + 12).to_u64()
+        let off = map.load_u64_le(moff + 16)
+        if flen == 0 || off + flen > dcache_size { break }
+        if !first {
+            if off >= prev_off { wraps += 1 }
+            if wraps > 1 { break }
+            if wraps == 1 && off < head_now { break }
+        }
+        first = false
+        prev_off = off
+        earliest = s
+    }
+    earliest
+}
+
+/// Checks whether frame `seq`'s `dcache` bytes remain un-overwritten given current `(w_now, head_now)`.
+priv fn lrg_is_dcache_safe(
+    map: std.SharedReadMap,
+    dcache_size: u64,
+    seq: u64,
+    w_now: u64,
+    head_now: u64,
+) -> bool {
+    if w_now <= seq + 1 { return true }
+    if w_now - seq > BSHM_MCACHE_ENTRIES { return false }
+    let wraps: u64 = 0
+    let prev_off: u64 = 0
+    let first = true
+    let s = w_now
+    while s > seq {
+        s -= 1
+        let moff = BSHM_MCACHE_OFFSET + (s & BSHM_MCACHE_MASK) * BSHM_MCACHE_ENTRY_BYTES
+        let lock = map.load_u64_le(moff)
+        if lock != s * 2 + 2 { return false }
+        let flen = map.load_u32_le(moff + 12).to_u64()
+        let off = map.load_u64_le(moff + 16)
+        if flen == 0 || off + flen > dcache_size { return false }
+        if !first {
+            if off >= prev_off { wraps += 1 }
+            if wraps > 1 { return false }
+            if wraps == 1 && off < head_now { return false }
+        }
+        first = false
+        prev_off = off
+    }
+    true
+}
+
+priv fn lrg_try_open_ring(path: str) -> Option<(std.SharedReadMap, u64)> needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => move f,
+        .Err(_) => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let map = match (try std.sys.Fs.mmap_shm_ro_fd(fd)) {
+        .Ok(m) => move m,
+        .Err(_) => return .None,
+    }
+    if map.len() < BSHM_DCACHE_OFFSET {
+        let _ = try map.close()
+        return .None
+    }
+    if map.load_u32_le(0) != BSHM_MAGIC || map.load_u32_le(4) != BSHM_VERSION {
+        let _ = try map.close()
+        return .None
+    }
+    let mcache_entries = map.load_u32_le(8).to_u64()
+    let dcache_size = map.load_u32_le(12).to_u64()
+    if mcache_entries != BSHM_MCACHE_ENTRIES || dcache_size == 0 || BSHM_DCACHE_OFFSET + dcache_size > map.len() {
+        let _ = try map.close()
+        return .None
+    }
+    .Some((move map, dcache_size))
+}
+
+priv fn lrg_wait_open_ring(
+    ring_path: str,
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Option<(std.SharedReadMap, u64)> needs { std.sys.Fs, std.sys.Clock } {
+    while !lrg_should_stop(stop_flag) {
+        if lrg_try_open_ring(ring_path) is .Some(pair) {
+            return .Some(move pair)
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    .None
+}
+
+priv fn lrg_tap_worker(move env: LrgTapWorkerEnv) needs { std.sys.Fs, std.sys.Clock } {
+    let LrgTapWorkerEnv { ring_path, tx, stop_flag, latest } = move env
+    defer {
+        std.sync.Sink.release(move tx)
+        std.sync.Shared.release_atomic(move stop_flag)
+        std.sync.Shared.release_atomic(move latest)
+    }
+
+    // Wait cleanly until `ring_path` exists and carries a valid `BSHM` v3 header.
+    let .Some((map, dcache_size)) = lrg_wait_open_ring(ring_path, stop_flag) else { return }
+    defer { let _ = try map.close() }
+
+    let cur_epoch = map.load_u64_le(32)
+    let init_wseq = map.load_u64_le(16)
+    let next_seq = lrg_earliest_safe_seq(map, dcache_size, init_wseq)
+    let pending_k6: Option<RingBlockProof> = .None
+
+    while !lrg_should_stop(stop_flag) {
+        let epoch = map.load_u64_le(32)
+        let write_seq = map.load_u64_le(16)
+
+        if epoch != cur_epoch {
+            let old_epoch = cur_epoch
+            cur_epoch = epoch
+            pending_k6 = .None
+            if !lrg_send_event(tx, stop_flag, .WriterRestarted { old_epoch, new_epoch: epoch }) { break }
+            let w2 = map.load_u64_le(16)
+            next_seq = lrg_earliest_safe_seq(map, dcache_size, w2)
+            continue
+        }
+
+        if next_seq >= write_seq {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+            continue
+        }
+
+        // Check for mcache overrun before touching mcache[next_seq].
+        if write_seq - next_seq > BSHM_MCACHE_ENTRIES {
+            let safe = lrg_earliest_safe_seq(map, dcache_size, write_seq)
+            let lost = if safe > next_seq { safe - next_seq } else { write_seq - next_seq - BSHM_MCACHE_ENTRIES }
+            pending_k6 = .None
+            next_seq = safe
+            if !lrg_send_event(tx, stop_flag, .Overrun { lost }) { break }
+            continue
+        }
+
+        let seq = next_seq
+        let moff = BSHM_MCACHE_OFFSET + (seq & BSHM_MCACHE_MASK) * BSHM_MCACHE_ENTRY_BYTES
+        let want_lock = seq * 2 + 2
+        let s1 = map.load_u64_le(moff)
+        if s1 != want_lock {
+            let ep_chk = map.load_u64_le(32)
+            if ep_chk != cur_epoch { continue }
+            let w_chk = map.load_u64_le(16)
+            if s1 > want_lock || (w_chk > seq && w_chk - seq > BSHM_MCACHE_ENTRIES) {
+                let safe = lrg_earliest_safe_seq(map, dcache_size, w_chk)
+                let lost = if safe > next_seq { safe - next_seq } else { 1u64 }
+                pending_k6 = .None
+                next_seq = safe
+                if !lrg_send_event(tx, stop_flag, .Overrun { lost }) { break }
+                continue
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 200_000 })
+            continue
+        }
+
+        let frame_type = map.load_u32_le(moff + 8)
+        let frame_len = map.load_u32_le(moff + 12).to_u64()
+        let dcache_off = map.load_u64_le(moff + 16)
+        let slot = map.load_u64_le(moff + 24)
+        let _written_ns = map.load_u64_le(moff + 32)
+
+        // Ignore kinds 1..5 without copying their payload bytes out of shared memory.
+        if frame_type != 6u32 && frame_type != 7u32 {
+            let s_chk = map.load_u64_le(moff)
+            if s_chk != want_lock {
+                if map.load_u64_le(32) != cur_epoch { continue }
+                let w_chk = map.load_u64_le(16)
+                let safe = lrg_earliest_safe_seq(map, dcache_size, w_chk)
+                let lost = if safe > next_seq { safe - next_seq } else { 1u64 }
+                pending_k6 = .None
+                next_seq = safe
+                if !lrg_send_event(tx, stop_flag, .Overrun { lost }) { break }
+                continue
+            }
+            next_seq = seq + 1
+            continue
+        }
+
+        // Validate bounds and dcache safety before copying out.
+        if frame_len == 0 || dcache_off + frame_len > dcache_size {
+            if map.load_u64_le(32) != cur_epoch { continue }
+            if map.load_u64_le(moff) != want_lock {
+                let w_chk = map.load_u64_le(16)
+                let safe = lrg_earliest_safe_seq(map, dcache_size, w_chk)
+                let lost = if safe > next_seq { safe - next_seq } else { 1u64 }
+                pending_k6 = .None
+                next_seq = safe
+                if !lrg_send_event(tx, stop_flag, .Overrun { lost }) { break }
+                continue
+            }
+            next_seq = seq + 1
+            if !lrg_send_event(tx, stop_flag, .Incomplete { slot, why: "invalid mcache frame length $frame_len" }) { break }
+            continue
+        }
+
+        let w_pre = map.load_u64_le(16)
+        let h_pre = map.load_u64_le(24)
+        if !lrg_is_dcache_safe(map, dcache_size, seq, w_pre, h_pre) {
+            if map.load_u64_le(32) != cur_epoch { continue }
+            let w_chk = map.load_u64_le(16)
+            let safe = lrg_earliest_safe_seq(map, dcache_size, w_chk)
+            let lost = if safe > next_seq { safe - next_seq } else { 1u64 }
+            pending_k6 = .None
+            next_seq = safe
+            if !lrg_send_event(tx, stop_flag, .Overrun { lost }) { break }
+            continue
+        }
+
+        let bytes = Vec.zeroed_u8(frame_len)
+        let copied = map.copy_out(BSHM_DCACHE_OFFSET + dcache_off, mut bytes)
+
+        // Post-read seqlock, epoch, and dcache wrap verification.
+        if map.load_u64_le(32) != cur_epoch { continue }
+        let s2 = map.load_u64_le(moff)
+        let w_post = map.load_u64_le(16)
+        let h_post = map.load_u64_le(24)
+        if copied != frame_len || s2 != want_lock || !lrg_is_dcache_safe(map, dcache_size, seq, w_post, h_post) {
+            let safe = lrg_earliest_safe_seq(map, dcache_size, w_post)
+            let lost = if safe > next_seq { safe - next_seq } else { 1u64 }
+            pending_k6 = .None
+            next_seq = safe
+            if !lrg_send_event(tx, stop_flag, .Overrun { lost }) { break }
+            continue
+        }
+
+        next_seq = seq + 1
+
+        if frame_type == 6u32 {
+            if pending_k6 is .Some(prev) {
+                pending_k6 = .None
+                if !lrg_send_event(tx, stop_flag, .Incomplete { slot: prev.slot, why: "missing kind 7 frame" }) { break }
+            }
+            match parse_btap_kind6(bytes) {
+                .Some(proof) => { pending_k6 = .Some(proof) },
+                .None => {
+                    if !lrg_send_event(tx, stop_flag, .Incomplete { slot, why: "invalid kind 6 frame" }) { break }
+                },
+            }
+        } else {
+            // frame_type == 7
+            let cur_k6 = pending_k6
+            pending_k6 = .None
+            match cur_k6 {
+                .None => {
+                    if !lrg_send_event(tx, stop_flag, .Incomplete { slot, why: "kind 7 without matching kind 6" }) { break }
+                },
+                .Some(proof) => {
+                    if proof.slot != slot {
+                        if !lrg_send_event(tx, stop_flag, .Incomplete { slot: proof.slot, why: "missing kind 7 frame" }) { break }
+                        if !lrg_send_event(tx, stop_flag, .Incomplete { slot, why: "kind 7 without matching kind 6" }) { break }
+                    } else {
+                        match assemble_kind7_parts(bytes) {
+                            .Err(why) => {
+                                if !lrg_send_event(tx, stop_flag, .Incomplete { slot: proof.slot, why }) { break }
+                            },
+                            .Ok((k7_slot, parts)) => {
+                                if k7_slot != proof.slot {
+                                    if !lrg_send_event(tx, stop_flag, .Incomplete { slot: proof.slot, why: "kind 7 slot mismatch ($k7_slot != ${proof.slot})" }) { break }
+                                } else {
+                                    let received_ns = std.sys.Clock.now()
+                                    let blk = lrg_combine_owned(proof, move parts)
+                                    std.sync.Shared.with(latest, { a =>
+                                        let prev = a.load(std.sync.Ordering.Relaxed)
+                                        if proof.slot > prev { a.store(proof.slot, std.sync.Ordering.Release) }
+                                    })
+                                    if !lrg_send_event(tx, stop_flag, .Block { block: move blk, received_ns }) { break }
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Spawns the dedicated non-blocking `BSHM` v3 ring reader thread for `ring_path`.
+pub fn LiveRingTap.start(ring_path: str) -> Result<LiveRingTap, str> needs { std.sys.Threads, std.sys.Fs, std.sys.Clock } {
+    let events = std.sync.Channel.new<RingEvent>(LRG_RING_CHANNEL_CAP)
+    let tx = events.sink()
+    let stop_flag = std.sync.Shared.new_atomic(0u64)
+    let latest = std.sync.Shared.new_atomic(0u64)
+    let worker_stop = std.sync.Shared.share(stop_flag)
+    let worker_latest = std.sync.Shared.share(latest)
+    let env = LrgTapWorkerEnv {
+        ring_path: ring_path.clone(),
+        tx: move tx,
+        stop_flag: move worker_stop,
+        latest: move worker_latest,
+    }
+    match std.sys.Thread.spawn(move env, std.sys.Thread.Options {}, { move e => lrg_tap_worker(move e) }) {
+        .Ok(thread) => .Ok(LiveRingTap {
+            events: move events,
+            stop_flag: move stop_flag,
+            latest: move latest,
+            thread: move thread,
+        }),
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let LrgTapWorkerEnv { ring_path: _, tx: back_tx, stop_flag: s2, latest: l2 } = move arg
+            std.sync.Sink.release(move back_tx)
+            std.sync.Shared.release_atomic(move s2)
+            std.sync.Shared.release_atomic(move l2)
+            std.sync.Channel.release(move events)
+            std.sync.Shared.release_atomic(move stop_flag)
+            std.sync.Shared.release_atomic(move latest)
+            .Err("failed to spawn LiveRingTap thread: ${error.kind}")
+        },
+    }
+}
+
+/// Non-blocking pop of the next `RingEvent`, if any.
+pub fn LiveRingTap.try_recv(tap: LiveRingTap) -> Option<RingEvent> {
+    match tap.events.try_recv() {
+        .Ok(ev) => .Some(move ev),
+        .Err(_) => .None,
+    }
+}
+
+/// Blocks up to `timeout_ms` milliseconds waiting for the next `RingEvent`.
+pub fn LiveRingTap.recv_timeout(tap: LiveRingTap, timeout_ms: u64) -> Option<RingEvent> {
+    let ns = timeout_ms.saturating_mul(1_000_000u64)
+    match tap.events.recv_timeout(ns) {
+        .Ok(ev) => .Some(move ev),
+        .Err(_) => .None,
+    }
+}
+
+/// Highest complete block slot observed by the ring reader thread so far.
+pub fn LiveRingTap.latest_slot(tap: LiveRingTap) -> u64 {
+    std.sync.Shared.with(tap.latest, { a => a.load(std.sync.Ordering.Acquire) })
+}
+
+/// Signals the reader thread to stop, joins it, and releases all channel and atomic handles.
+pub fn LiveRingTap.stop(move tap: LiveRingTap) {
+    let LiveRingTap { events, stop_flag, latest, thread } = move tap
+    std.sync.Shared.with(stop_flag, { a => a.store(1u64, std.sync.Ordering.Release) })
+    std.sync.Channel.close(events)
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move events)
+    std.sync.Shared.release_atomic(move stop_flag)
+    std.sync.Shared.release_atomic(move latest)
+}
+
+// ---------------------------------------------------------------------------
+// 3. `BSHM` v3 Ring Writer & `CaseBlock` -> Kind 6 / Kind 7 Shred Encoder
+// ---------------------------------------------------------------------------
+
+priv fn lrg_write_bytes_aligned(pin: std.SharedRwPin, dst_off: u64, bytes: [u8]) -> bool {
+    let len = bytes.len()
+    let full = len & 0xffff_ffff_ffff_fff8u64
+    let i: u64 = 0
+    while i < full {
+        let word = std.bytes.load_u64_le(bytes, i)
+        if !pin.store_u64_le(dst_off + i, word) { return false }
+        i += 8
+    }
+    let rem = len - full
+    if rem > 0 {
+        let tail: u64 = 0
+        for b in 0..rem {
+            tail |= bytes[full + b].to_u64() << (b * 8)
+        }
+        if !pin.store_u64_le(dst_off + full, tail) { return false }
+    }
+    true
+}
+
+/// Opens or creates a `BSHM` v3 ring at `path` with explicit `dcache_size` and `epoch`.
+pub fn LiveRingWriter.open_sized(path: str, dcache_size: u64, epoch: u64) -> Result<LiveRingWriter, str> needs { std.sys.Fs } {
+    if dcache_size < 64 {
+        return .Err("ring dcache_size must be at least 64 bytes")
+    }
+    let aligned_size = dcache_size & 0xffff_ffff_ffff_fff8u64
+    let total = BSHM_DCACHE_OFFSET + aligned_size
+    let fd = match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o666)) {
+        .Ok(f) => move f,
+        .Err(err) => return .Err("open ring $path failed: ${err.kind}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.truncate(fd, total)) is .Err(err) {
+        return .Err("truncate ring $path to $total failed: ${err.kind}")
+    }
+    let map = match (try std.sys.mmap_shm_rw_fd(fd)) {
+        .Ok(m) => move m,
+        .Err(err) => return .Err("mmap ring $path failed: ${err.kind}"),
+    }
+    let h = map.handle()
+    if h.try_pin() is .Some(pin) {
+        let _ = pin.zero(0, BSHM_DCACHE_OFFSET)
+        let _ = pin.store_u32_le(4, BSHM_VERSION)
+        let _ = pin.store_u32_le(8, BSHM_MCACHE_ENTRIES.to_u32())
+        let _ = pin.store_u32_le(12, aligned_size.to_u32())
+        let _ = pin.store_u64_le(16, 0)
+        let _ = pin.store_u64_le(24, 0)
+        let _ = pin.store_u64_le(32, epoch)
+        pin.fence_release()
+        let _ = pin.store_u32_le(0, BSHM_MAGIC)
+        pin.fence_release()
+        pin.release()
+    }
+    .Ok(LiveRingWriter {
+        map: move map,
+        dcache_size: aligned_size,
+        write_seq: 0,
+        dcache_head: 0,
+        writer_epoch: epoch,
+    })
+}
+
+/// Opens or creates a production-sized (64 MiB) `BSHM` v3 ring at `path`.
+pub fn LiveRingWriter.open(path: str, epoch: u64) -> Result<LiveRingWriter, str> needs { std.sys.Fs } {
+    LiveRingWriter.open_sized(path, LRG_BSHM_DCACHE_DEFAULT, epoch)
+}
+
+/// Publishes one raw `BTAP` wire frame into the `BSHM` v3 ring.
+pub fn LiveRingWriter.publish(mut w: LiveRingWriter, frame_type: u8, slot: u64, now_ns: u64, frame: [u8]) -> bool {
+    if !w.map.is_live() || frame.is_empty() { return false }
+    let aligned = (frame.len() + 7) & 0xffff_ffff_ffff_fff8u64
+    if aligned > w.dcache_size { return false }
+    let off = w.dcache_head
+    if off + aligned > w.dcache_size { off = 0 }
+
+    let h = w.map.handle()
+    let .Some(pin) = h.try_pin() else { return false }
+    defer pin.release()
+
+    let seq = w.write_seq
+    let moff = BSHM_MCACHE_OFFSET + (seq & BSHM_MCACHE_MASK) * BSHM_MCACHE_ENTRY_BYTES
+
+    let _ = pin.store_u64_le(moff, seq * 2 + 1)
+    pin.fence_release()
+
+    if !lrg_write_bytes_aligned(pin, BSHM_DCACHE_OFFSET + off, frame) { return false }
+
+    let _ = pin.store_u32_le(moff + 8, frame_type.to_u32())
+    let _ = pin.store_u32_le(moff + 12, frame.len().to_u32())
+    let _ = pin.store_u64_le(moff + 16, off)
+    let _ = pin.store_u64_le(moff + 24, slot)
+    let _ = pin.store_u64_le(moff + 32, now_ns)
+    pin.fence_release()
+
+    let _ = pin.store_u64_le(moff, seq * 2 + 2)
+    let next_head = off + aligned
+    let _ = pin.store_u64_le(24, next_head)
+    pin.fence_release()
+    let _ = pin.store_u64_le(16, seq + 1)
+    pin.fence_release()
+
+    w.write_seq = seq + 1
+    w.dcache_head = next_head
+    true
+}
+
+/// Resets `write_seq = 0`, `dcache_head = 0`, zeroes `mcache`, and atomically updates `writer_epoch`
+/// so readers observe a clean node/writer restart (`RingEvent.WriterRestarted`).
+pub fn LiveRingWriter.reset_epoch(mut w: LiveRingWriter, new_epoch: u64) {
+    if !w.map.is_live() { return }
+    let h = w.map.handle()
+    if h.try_pin() is .Some(pin) {
+        let _ = pin.zero(BSHM_MCACHE_OFFSET, BSHM_MCACHE_ENTRIES * BSHM_MCACHE_ENTRY_BYTES)
+        let _ = pin.store_u64_le(16, 0)
+        let _ = pin.store_u64_le(24, 0)
+        pin.fence_release()
+        let _ = pin.store_u64_le(32, new_epoch)
+        pin.fence_release()
+        pin.release()
+    }
+    w.write_seq = 0
+    w.dcache_head = 0
+    w.writer_epoch = new_epoch
+}
+
+/// Builds one raw data or tick shred (`variant | slot | index | version | fec_set | parent_off | flags | size | payload`).
+priv fn lrg_build_raw_shred(
+    slot: u64,
+    parent: u64,
+    sh_idx: u32,
+    sh_fset: u32,
+    flags: u8,
+    payload: [u8],
+) -> Vec<u8> {
+    let parent_off: u16 = if slot >= parent && slot - parent <= 65_535 {
+        (slot - parent).to_u16()
+    } else {
+        1u16
+    }
+    let size_field = (LRG_SHRED_HDR_LEN + payload.len() + LRG_SHRED_SIG_LEN).to_u16()
+    let out = std.bytes.Bytes.with_capacity(LRG_SHRED_HDR_LEN + payload.len())
+    out.push_byte(LRG_SHRED_MERKLE_DATA_VARIANT)
+    out.push_u64_le(slot)
+    out.push_u32_le(sh_idx)
+    out.push_u16_le(0u16)
+    out.push_u32_le(sh_fset)
+    out.push_u16_le(parent_off)
+    out.push_byte(flags)
+    out.push_u16_le(size_field)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// Encodes `blk` into valid `BTAP` Kind 6 (`BLOCK_PROOF`) and Kind 7 (`BLOCK_SHREDS`) frames.
+///
+/// Cuts `blk.parts[0 .. n - 1]` into data shreds (`<= 995` payload bytes per shred, 32 shreds per
+/// FEC set, `flags = 0x40` on the final shred of each part) and places `blk.parts[n - 1]` into
+/// the tick shred at `tick_sh_fset = num_sets * 32`. When `drop_shred == true`, omits one data
+/// shred so `assemble_kind7_parts` reports an incomplete block.
+pub fn encode_case_block_to_kind6_kind7(blk: view CaseBlock, drop_shred: bool) -> (Vec<u8>, Vec<u8>) {
+    // 1. Kind 6 (`BLOCK_PROOF`)
+    let k6 = std.bytes.Bytes.with_capacity(LRG_TAP_HEADER_LEN + LRG_KIND6_FIXED_PAYLOAD_LEN)
+    k6.push_bytes(LRG_TAP_MAGIC)
+    k6.push_u32_le(LRG_KIND6_FIXED_PAYLOAD_LEN.to_u32())
+    k6.push_byte(LRG_TAP_KIND_PROOF)
+    k6.push_u64_le(blk.slot)
+    k6.push_u64_le(blk.parent)
+    k6.push_u64_le(blk.made_ms)
+    k6.push_u64_le(blk.signatures)
+    k6.push_bytes(blk.leader.bytes)
+    k6.push_bytes(blk.block_id.bytes)
+    k6.push_bytes(blk.bank_hash)
+    k6.push_bytes(blk.last_blockhash.bytes)
+    k6.push_u32_le(0u32)
+
+    // 2. Kind 7 (`BLOCK_SHREDS`)
+    let data_shreds: Vec<LrgEncodedShred> = []
+    let cur_set: u32 = 0
+    let tick_payload: Vec<u8> = []
+
+    if !blk.parts.is_empty() {
+        let data_part_count = blk.parts.len() - 1
+        tick_payload = blk.parts[data_part_count].clone()
+
+        let pi: u64 = 0
+        while pi < data_part_count {
+            let part: [u8] = blk.parts[pi]
+            let total_chunks: u64 = if part.is_empty() {
+                1u64
+            } else {
+                (part.len() + LRG_SHRED_PAYLOAD_CAP - 1) / LRG_SHRED_PAYLOAD_CAP
+            }
+            let chunk_i: u64 = 0
+            while chunk_i < total_chunks {
+                let set_chunks = std.num.min(LRG_SHREDS_PER_SET, total_chunks - chunk_i)
+                let sh_fset = cur_set * 32u32
+                let rel: u64 = 0
+                while rel < set_chunks {
+                    let c_idx = chunk_i + rel
+                    let start = c_idx * LRG_SHRED_PAYLOAD_CAP
+                    let end = std.num.min(start + LRG_SHRED_PAYLOAD_CAP, part.len())
+                    let is_last_of_part = c_idx + 1 == total_chunks
+                    let flags = if is_last_of_part { LRG_SHRED_DATA_COMPLETE } else { 0u8 }
+                    let sh_bytes = lrg_build_raw_shred(
+                        blk.slot,
+                        blk.parent,
+                        sh_fset + rel.to_u32(),
+                        sh_fset,
+                        flags,
+                        if start < end { part[start..end] } else { part[0..0] },
+                    )
+                    data_shreds.push(LrgEncodedShred {
+                        w_set: cur_set,
+                        rel_idx: rel.to_u32(),
+                        bytes: move sh_bytes,
+                    })
+                    rel += 1
+                }
+                cur_set += 1
+                chunk_i += set_chunks
+            }
+            pi += 1
+        }
+    }
+
+    // Inject missing-shred fault when requested.
+    let drop_idx: Option<u64> = .None
+    if drop_shred {
+        if !data_shreds.is_empty() {
+            // Prefer dropping rel_idx 0 of set 1 when present, else index 0.
+            let chosen: u64 = 0
+            let di: u64 = 0
+            while di < data_shreds.len() {
+                if data_shreds[di].w_set == 1u32 && data_shreds[di].rel_idx == 0u32 {
+                    chosen = di
+                    break
+                }
+                di += 1
+            }
+            drop_idx = .Some(chosen)
+        } else {
+            // No data shreds: advance tick set by 1 so FEC set 0 is missing.
+            cur_set += 1
+        }
+    }
+
+    let tick_set = cur_set
+    let tick_sh_fset = tick_set * 32u32
+    let tick_shred = lrg_build_raw_shred(
+        blk.slot,
+        blk.parent,
+        tick_sh_fset,
+        tick_sh_fset,
+        LRG_SHRED_DATA_COMPLETE | LRG_SHRED_LAST_IN_SLOT,
+        tick_payload,
+    )
+
+    let emit_count = data_shreds.len() - (if drop_idx is .Some(_) { 1u64 } else { 0u64 })
+    let est_size = 64 + tick_shred.len() + emit_count * 1_150
+    let k7 = std.bytes.Bytes.with_capacity(est_size)
+    k7.push_bytes(LRG_TAP_MAGIC)
+    k7.push_u32_le(0u32)
+    k7.push_byte(LRG_TAP_KIND_SHREDS)
+    k7.push_u64_le(blk.slot)
+    k7.push_u32_le(tick_set)
+    k7.push_u32_le(0u32)
+    k7.push_u32_le(0u32)
+    k7.push_u16_le(tick_shred.len().to_u16())
+    k7.push_bytes(tick_shred)
+    k7.push_byte(0u8) // tick_branch_len = 0
+    k7.push_u16_le(emit_count.to_u16())
+
+    let zero_root: [u8; 32] = [0u8; 32]
+    let zero_seal: [u8; 64] = [0u8; 64]
+    let i: u64 = 0
+    while i < data_shreds.len() {
+        if drop_idx is .Some(skip) && skip == i {
+            i += 1
+            continue
+        }
+        let rec: view LrgEncodedShred = data_shreds[i]
+        k7.push_u32_le(rec.w_set)
+        k7.push_u32_le(rec.rel_idx)
+        k7.push_bytes(zero_root)
+        k7.push_bytes(zero_seal)
+        k7.push_byte(0u8) // branch_len = 0
+        k7.push_u16_le(rec.bytes.len().to_u16())
+        k7.push_bytes(rec.bytes)
+        i += 1
+    }
+
+    let k7_payload_len = (k7.len() - LRG_TAP_HEADER_LEN).to_u32()
+    k7.put_u32_le(4, k7_payload_len)
+    (k6.into_vec(), k7.into_vec())
+}
+
+/// Encodes and publishes one `CaseBlock` into the ring as Kind 6 followed by Kind 7
+/// (with optional fault injection for omitting Kind 7 or omitting a data shred).
+pub fn LiveRingWriter.publish_case_block(
+    mut w: LiveRingWriter,
+    blk: view CaseBlock,
+    now_ns: u64,
+    drop_kind7: bool = false,
+    drop_shred: bool = false,
+) -> bool {
+    let (k6, k7) = encode_case_block_to_kind6_kind7(blk, drop_shred)
+    if !w.publish(LRG_TAP_KIND_PROOF, blk.slot, now_ns, k6) { return false }
+    if drop_kind7 { return true }
+    w.publish(LRG_TAP_KIND_SHREDS, blk.slot, now_ns, k7)
+}
+
+/// Closes and unmaps the `BSHM` v3 ring cleanly.
+pub fn LiveRingWriter.close(move w: LiveRingWriter) -> bool {
+    let LiveRingWriter { map, .. } = move w
+    try { map.close()?; true } catch { std.os.Errno { .. } => false }
+}

@@ -21,6 +21,45 @@ priv const NONCE_SIZE: u64 = 80
 
 /// Runs an instruction of a program that needs no machine.
 pub fn Run.native(mut r: Run, store: Store, frame: Frame, data: [u8]) fails { Wrong } {
+    if r.strict_features is .Some(feat_list) {
+        if frame.id == COMPUTE_BUDGET {
+            if r.left < 150 { r.left = 0; fail NO_UNITS }
+            r.left -= 150
+            return
+        }
+        if frame.id == SYSTEM {
+            let tf = tx_features_from_list(feat_list)
+            r.system_strict_with_lps(store, frame, data, tf, r.strict_nonce_env)?
+            return
+        }
+        if frame.id == VOTE {
+            r.vote_program_with(store, frame, data, vote_features_from_list(feat_list))?
+            return
+        }
+        if frame.id == FIRST_LOADER {
+            r.loader_v1(store, frame, data)?
+            return
+        }
+        if frame.id == SECOND_LOADER {
+            r.loader_v2(store, frame, data)?
+            return
+        }
+        if frame.id == THIRD_LOADER {
+            r.loader_v3(store, frame, data, loader_features_from_list(feat_list))?
+            return
+        }
+        if frame.id == FOURTH_LOADER {
+            r.loader_v4(store, frame, data, loader_features_from_list(feat_list))?
+            return
+        }
+        if frame.id == ZK_PROOFS {
+            let tf = tx_features_from_list(feat_list)
+            let disabled = tf.zk_elgamal_disabled && !tf.zk_elgamal_reenabled
+            r.zk_elgamal_proof(store, frame, data, disabled)?
+            return
+        }
+        fail UNSUPPORTED_PROGRAM
+    }
     if frame.id == SYSTEM || frame.id == COMPUTE_BUDGET {
         if r.left < 150 { r.left = 0; fail NO_UNITS }
         r.left -= 150

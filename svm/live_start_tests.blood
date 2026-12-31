@@ -1,0 +1,982 @@
+/// Unit and integration tests for `svm/live_start.blood` and the stand-in's controls
+/// for a start:
+///   1. `lst_collect_queue_static_keys` (runtime keys + leaders + static tx keys + ALT tables)
+///   2. `lst_preload_door_before_layer` (including ALT entry + Loader v3 ProgramData resolution)
+///      and `lst_apply_preload_cache` (snapshot skip, `lre_closed_by_layer`, `omit_door_key`,
+///      `LtHash` invariance, atomic future rejection without store mutation)
+///   3. `StandInFaults.rotate_layer_every_ms`: preload before rotation succeeds even after
+///      door advances to a newer layer; post-rotation fetch reports future `changedSlot`
+///   4. `lst_is_future_door_error`, `lst_find_newer_layer`, `lst_queue_almost_full`, and
+///      `lst_wait_for_newer_layer`
+///   5. `lst_fetch_keys_resilient`: survives mid-run silent door (`silent_door_after_slot`) while
+///      continuously draining `LiveRingTap` with ZERO lost blocks; aborts cleanly on
+///      `QueueAlmostFull`, `RingFault`, `Stopped`, and non-local `HardError`
+///
+/// All private helpers are prefixed `lstt_` / `LSTT_` to avoid collisions in `namespace svm`.
+namespace svm
+
+priv fn lstt_key(tag: u8, n: u64) -> Key {
+    let buf: [u8; 10] = [0u8; 10]
+    buf[0] = 0x52u8
+    buf[1] = tag
+    std.bytes.store_u64_le_slice(mut buf, 2, n)
+    Key { bytes: std.crypto.sha256(buf) }
+}
+
+priv fn lstt_sip() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0x6c, 0x73, 0x74, 0x74, 0x5f, 0x73, 0x65, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x32, 0x00, 0x01, 0x02])
+}
+
+priv fn lstt_has_key(keys: [Key], target: Key) -> bool {
+    for k in keys {
+        if k == target { return true }
+    }
+    false
+}
+
+/// Builds a valid Solana v0 wire transaction with static keys `[payer, extra_static, SYSTEM]`
+/// and one Address Lookup Table (`alt_table`) referencing entry indices `0` (writable) and `1` (readable).
+priv fn lstt_make_v0_alt_tx(payer: Key, extra_static: Key, alt_table: Key, blockhash: Key) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(1u8) // 1 signature
+    for _ in 0..64 { out.push_byte(0u8) }
+    out.push_byte(0x80u8) // versioned v0 prefix
+    out.push_byte(1u8) // num_required_signatures
+    out.push_byte(0u8) // num_readonly_signed_accounts
+    out.push_byte(1u8) // num_readonly_unsigned_accounts (SYSTEM)
+    out.push_byte(3u8) // 3 static keys
+    out.push_bytes(payer.bytes)
+    out.push_bytes(extra_static.bytes)
+    out.push_bytes(SYSTEM.bytes)
+    out.push_bytes(blockhash.bytes)
+    out.push_byte(1u8) // 1 instruction
+    out.push_byte(2u8) // program_id_index = SYSTEM
+    out.push_byte(2u8) // 2 account indices
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_byte(0u8) // empty ix data
+    out.push_byte(1u8) // 1 address table lookup
+    out.push_bytes(alt_table.bytes)
+    out.push_byte(1u8) // 1 writable index
+    out.push_byte(0u8) // index 0
+    out.push_byte(1u8) // 1 readable index
+    out.push_byte(1u8) // index 1
+    out.into_vec()
+}
+
+/// Wraps wire transactions in a valid Agave `Entry` block part.
+priv fn lstt_make_entry_part(entry_hash: Key, txs: [Vec<u8>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64 + txs.len() * 256)
+    out.push_u64_le(1u64) // entry_count = 1
+    out.push_u64_le(1u64) // num_hashes = 1
+    out.push_bytes(entry_hash.bytes)
+    out.push_u64_le(txs.len())
+    for tx in txs {
+        out.push_bytes(tx)
+    }
+    out.into_vec()
+}
+
+priv fn lstt_make_block(slot: u64, parent: u64, leader: Key, data_parts: Vec<Vec<u8>>, last_bh: Key) -> CaseBlock {
+    let parts = data_parts.clone()
+    parts.push(lrt_make_tick_part(last_bh))
+    CaseBlock {
+        slot,
+        parent,
+        made_ms: 1_798_700_000_000u64 + slot,
+        signatures: 1,
+        leader,
+        block_id: lstt_key(1, slot),
+        bank_hash: lstt_key(2, slot).bytes,
+        last_blockhash: last_bh,
+        parts: move parts,
+    }
+}
+
+priv fn lstt_dummy_block(slot: u64, parent: u64) -> CaseBlock {
+    CaseBlock {
+        slot,
+        parent,
+        made_ms: 1_798_700_000_000u64 + slot,
+        signatures: 0,
+        leader: SYSTEM,
+        block_id: lstt_key(3, slot),
+        bank_hash: lstt_key(4, slot).bytes,
+        last_blockhash: lstt_key(5, slot),
+        parts: [],
+    }
+}
+
+/// Builds a valid `LOOKUP_TABLE` account payload (56-byte header + N * 32-byte addresses).
+priv fn lstt_make_alt_account(entries: [Key]) -> Account {
+    let data = std.bytes.Bytes.with_capacity(56 + entries.len() * 32)
+    for _ in 0..56 { data.push_byte(0u8) }
+    for k in entries { data.push_bytes(k.bytes) }
+    Account {
+        owner: LOOKUP_TABLE,
+        lamports: 2_000_000,
+        data: data.into_vec(),
+        executable: false,
+    }
+}
+
+/// Builds a valid Loader v3 executable program account pointing at `programdata_home`.
+priv fn lstt_make_loader_v3_program(programdata_home: Key) -> Account {
+    let data = std.bytes.Bytes.with_capacity(36)
+    data.push_u32_le(2u32) // UpgradeableLoaderState::Program
+    data.push_bytes(programdata_home.bytes)
+    Account {
+        owner: THIRD_LOADER,
+        lamports: 1_141_440,
+        data: data.into_vec(),
+        executable: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: `lst_collect_queue_static_keys` (no Store required!)
+// ---------------------------------------------------------------------------
+
+test "live_start lst_collect_queue_static_keys extracts runtime, leader, static tx, and ALT table keys before snapshot load" {
+    let sip = lstt_sip()
+    let leader1 = lstt_key(10, 1)
+    let leader2 = lstt_key(10, 2)
+    let payer = lstt_key(11, 1)
+    let receiver = lstt_key(11, 2)
+    let alt_table = lstt_key(12, 1)
+    let bh = lstt_key(13, 1)
+
+    let tx_v0 = lstt_make_v0_alt_tx(payer, receiver, alt_table, bh)
+    let tx_legacy = draft(payer, [sending(payer, receiver, 100_000)], bh)
+
+    let b1 = lstt_make_block(50_001, 50_000, leader1, [lstt_make_entry_part(bh, [tx_v0])], bh)
+    let b2 = lstt_make_block(50_002, 50_001, leader2, [lstt_make_entry_part(bh, [tx_legacy])], bh)
+
+    let collected = lst_collect_queue_static_keys([b1, b2], sip)
+
+    // All runtime keys must be included.
+    for rk in lre_runtime_keys() {
+        assert lstt_has_key(collected, rk)
+    }
+    // Block leaders, static tx keys, and ALT table key must be included.
+    assert lstt_has_key(collected, leader1)
+    assert lstt_has_key(collected, leader2)
+    assert lstt_has_key(collected, payer)
+    assert lstt_has_key(collected, receiver)
+    assert lstt_has_key(collected, alt_table)
+    // SYSTEM and INSTRUCTIONS must be skipped, and keys must be deduplicated.
+    assert !lstt_has_key(collected, SYSTEM)
+    assert !lstt_has_key(collected, INSTRUCTIONS)
+
+    let seen: std.SecureMap<Key, bool> = std.SecureMap.with_key(sip)
+    for k in collected {
+        assert !seen.contains(k)
+        seen.insert(k, true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: `lst_preload_door_before_layer` + `lst_apply_preload_cache`
+//         (skip known snapshot keys, closed-by-layer, omit_door_key,
+//          ALT + Loader v3 preload, LtHash invariance, atomic future rejection)
+// ---------------------------------------------------------------------------
+
+test "live_start preload cache skips snapshot keys, honors lre_closed_by_layer, preserves LtHash, and rejects future records atomically" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let base_tmp = "/tmp/blood-live-start-preload-${std.perf.now_ns()}"
+        let case_dir = "$base_tmp/case"
+        let out_dir = "$base_tmp/layers"
+        let ring_path = "$base_tmp/btap.ring"
+        defer { let _ = try std.sys.Fs.remove_tree(base_tmp) }
+        std.sys.Fs.make_dir_all(case_dir)?
+
+        let sip = lstt_sip()
+        let from_slot: u64 = 60_000
+        let base_slot: u64 = 59_000
+
+        let k_in_snap = lstt_key(20, 1)
+        let k_only_door = lstt_key(20, 2)
+        let k_closed_in_layer = lstt_key(20, 3)
+        let k_alt_table = lstt_key(20, 4)
+        let k_alt_entry_data = lstt_key(20, 5)
+        let k_alt_prog = lstt_key(20, 6)
+        let k_progdata_home = lstt_key(20, 7)
+        let k_omitted = lstt_key(20, 8)
+        let bh = lstt_key(21, 1)
+
+        // Build `from.tar` containing `k_in_snap` with lamports = 9_999_000.
+        let from_tar = lrt_make_minimal_snapshot_tar(from_slot, [
+            (k_in_snap, Account { owner: SYSTEM, lamports: 9_999_000, data: [7, 7], executable: false }),
+        ])
+        std.sys.Fs.write("$case_dir/from.tar", from_tar)?
+
+        // `accounts.bin` has extra door-only accounts, ALT table, ALT-referenced program & ProgramData,
+        // and `k_closed_in_layer` (still alive in door, closed in our layer_start!).
+        let alt_acc = lstt_make_alt_account([k_alt_entry_data, k_alt_prog])
+        let prog_acc = lstt_make_loader_v3_program(k_progdata_home)
+        let ab = lrt_encode_accounts_bin([
+            (k_only_door, .Some(Account { owner: SYSTEM, lamports: 4_321_000, data: [1, 2, 3], executable: false })),
+            (k_closed_in_layer, .Some(Account { owner: SYSTEM, lamports: 888_888, data: [9], executable: false })),
+            (k_alt_table, .Some(move alt_acc)),
+            (k_alt_entry_data, .Some(Account { owner: SYSTEM, lamports: 555_000, data: [4, 5], executable: false })),
+            (k_alt_prog, .Some(move prog_acc)),
+            (k_progdata_home, .Some(Account { owner: THIRD_LOADER, lamports: 7_777_000, data: [0xde, 0xad, 0xbe, 0xef], executable: false })),
+            (k_omitted, .Some(Account { owner: SYSTEM, lamports: 111_000, data: [], executable: false })),
+        ])
+        std.sys.Fs.write("$case_dir/accounts.bin", ab)?
+
+        let tx_v0 = lstt_make_v0_alt_tx(k_only_door, k_in_snap, k_alt_table, bh)
+        let blk1 = lstt_make_block(from_slot + 1, from_slot, k_closed_in_layer, [lstt_make_entry_part(bh, [tx_v0])], bh)
+        let blk2 = lstt_make_block(from_slot + 2, from_slot + 1, k_omitted, [], bh)
+        std.sys.Fs.write("$case_dir/blocks.bin", lrt_encode_blocks_bin([blk1, blk2]))?
+        std.sys.Fs.write(
+            "$case_dir/case.json",
+            std.bytes.of_str("{\"S\":$from_slot,\"T\":${from_slot + 2},\"base\":$base_slot,\"blocks\":2,\"accounts\":7}"),
+        )?
+
+        let .Ok(standin) = StandInHandle.start(case_dir, out_dir, ring_path, 0u16, 100.0, StandInFaults {
+            ring_dcache_size: 1024 * 1024,
+        }) else { assert false; return }
+        defer standin.stop()
+
+        // Step A: Preload door BEFORE loading the snapshot layer!
+        let .Ok(blocks) = read_blocks_bin(std.sys.Fs.read("$case_dir/blocks.bin")?) else { assert false; return }
+        let .Ok(cache) = lst_preload_door_before_layer(standin.url(), 3_000, blocks, sip) else {
+            assert false
+            return
+        }
+        assert cache.exact_slot == from_slot
+        assert cache.door_questions >= 1
+        assert cache.fetched_ns > 0
+
+        // Step B: Simulate snapshot layer loaded into Store (with `k_in_snap` ALREADY having a distinct snapshot balance 12_345_678).
+        let store = Store.new(sip)
+        store.track_lthash = true
+        store.put_at(k_in_snap, Account { owner: SYSTEM, lamports: 12_345_678, data: [8, 8], executable: false }, from_slot)
+        let lthash_before = LtHash { limbs: store.lthash.limbs }
+
+        let last_door_exact: u64 = 0
+        let last_used: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+        let last_chg: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+        let pending_http: Vec<(Key, Option<u64>, Option<Account>)> = []
+        let prot: std.SecureMap<Key, bool> = std.SecureMap.with_key(sip)
+        let layer_start = LreLayerStart {
+            base_slot,
+            slot: from_slot,
+            closed: std.SecureMap.with_key(sip),
+        }
+        layer_start.closed.insert(k_closed_in_layer, true)
+
+        let .Ok(inserted) = lst_apply_preload_cache(
+            mut store,
+            cache,
+            from_slot,
+            5_000_000,
+            mut last_door_exact,
+            mut last_used,
+            mut last_chg,
+            mut pending_http,
+            mut prot,
+            mut layer_start,
+            .Some(k_omitted),
+        ) else { assert false; return }
+
+        assert inserted > 0
+        assert last_door_exact == from_slot
+        // `k_in_snap` MUST NOT be overwritten by door's value!
+        assert store.balance(k_in_snap) == 12_345_678
+        // Door-only key, ALT table, ALT-resolved data, ALT-resolved Loader v3 program AND its ProgramData home MUST all be loaded!
+        assert store.knows(k_only_door) && store.balance(k_only_door) == 4_321_000
+        assert store.knows(k_alt_table)
+        assert store.knows(k_alt_entry_data) && store.balance(k_alt_entry_data) == 555_000
+        assert store.knows(k_alt_prog)
+        assert store.knows(k_progdata_home) && store.balance(k_progdata_home) == 7_777_000
+        // `k_closed_in_layer` MUST be honored as known-empty at `from_slot` (NOT the door's 888_888!).
+        assert store.knows(k_closed_in_layer) && store.balance(k_closed_in_layer) == 0
+        assert !layer_start.closed.contains(k_closed_in_layer)
+        // `k_omitted` MUST stay unknown!
+        assert !store.knows(k_omitted)
+        // `LtHash` MUST stay strictly invariant!
+        assert store.lthash == lthash_before
+
+        // Step C: Test atomic future rejection WITHOUT mutating store or layer_start!
+        let store2 = Store.new(sip)
+        store2.track_lthash = true
+        let lthash2 = LtHash { limbs: store2.lthash.limbs }
+        let k_good = lstt_key(22, 1)
+        let k_closed_only = lstt_key(22, 2)
+        let k_future = lstt_key(22, 3)
+        let k_already_known = lstt_key(22, 4)
+        store2.put_at(k_already_known, Account { owner: SYSTEM, lamports: 1_000, data: [], executable: false }, from_slot)
+        let lthash2_after_seed = LtHash { limbs: store2.lthash.limbs }
+
+        let bad_cache = PreloadDoorCache {
+            exact_slot: from_slot + 10,
+            fetched_ns: 9_000,
+            door_questions: 1,
+            records: [
+                // Already known in store with future changedSlot -> MUST be skipped, NOT fail!
+                DoorAccountRecord {
+                    key: k_already_known,
+                    slot: from_slot + 10,
+                    known: true,
+                    exact: true,
+                    changed_slot: .Some(from_slot + 9),
+                    account: .Some(Account { owner: SYSTEM, lamports: 9_999, data: [], executable: false }),
+                    exact_slot: from_slot + 10,
+                },
+                DoorAccountRecord {
+                    key: k_good,
+                    slot: from_slot + 10,
+                    known: true,
+                    exact: true,
+                    changed_slot: .Some(from_slot),
+                    account: .Some(Account { owner: SYSTEM, lamports: 2_000, data: [], executable: false }),
+                    exact_slot: from_slot + 10,
+                },
+                DoorAccountRecord {
+                    key: k_closed_only,
+                    slot: from_slot + 10,
+                    known: true,
+                    exact: true,
+                    changed_slot: .Some(base_slot + 10),
+                    account: .Some(Account { owner: SYSTEM, lamports: 3_000, data: [], executable: false }),
+                    exact_slot: from_slot + 10,
+                },
+                // Unknown in store AND changedSlot > finished_slot -> MUST reject entire cache atomically!
+                DoorAccountRecord {
+                    key: k_future,
+                    slot: from_slot + 10,
+                    known: true,
+                    exact: true,
+                    changed_slot: .Some(from_slot + 7),
+                    account: .Some(Account { owner: SYSTEM, lamports: 4_000, data: [], executable: false }),
+                    exact_slot: from_slot + 10,
+                },
+            ],
+        }
+        let ex2: u64 = 0
+        let lu2: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+        let lc2: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+        let ph2: Vec<(Key, Option<u64>, Option<Account>)> = []
+        let pr2: std.SecureMap<Key, bool> = std.SecureMap.with_key(sip)
+        let ls2 = LreLayerStart { base_slot, slot: from_slot, closed: std.SecureMap.with_key(sip) }
+        ls2.closed.insert(k_closed_only, true)
+
+        match lst_apply_preload_cache(
+            mut store2, bad_cache, from_slot, 9_000, mut ex2, mut lu2, mut lc2, mut ph2, mut pr2, mut ls2,
+        ) {
+            .Err((fk, fslot)) => {
+                assert fk == k_future && fslot == from_slot + 7
+            },
+            .Ok(_) => { assert false; return },
+        }
+        // ZERO mutation to store2, layer_start, exact slot, maps, or pending_http!
+        assert !store2.knows(k_good)
+        assert !store2.knows(k_closed_only)
+        assert !store2.knows(k_future)
+        assert store2.balance(k_already_known) == 1_000
+        assert ls2.closed.contains(k_closed_only)
+        assert ex2 == 0 && ph2.is_empty() && lu2.is_empty() && lc2.is_empty()
+        assert store2.lthash == lthash2_after_seed
+        let _ = lthash2
+
+        // Step D: Verify door-behind-layer `lre_closed_by_layer` rule (rec.exact_slot < layer_start.slot && base < changed <= exact_slot).
+        let behind_cache = PreloadDoorCache {
+            exact_slot: from_slot - 5,
+            fetched_ns: 10_000,
+            door_questions: 1,
+            records: [
+                DoorAccountRecord {
+                    key: k_closed_only,
+                    slot: from_slot - 5,
+                    known: true,
+                    exact: true,
+                    changed_slot: .Some(base_slot + 100),
+                    account: .Some(Account { owner: SYSTEM, lamports: 555, data: [], executable: false }),
+                    exact_slot: from_slot - 5,
+                },
+            ],
+        }
+        let ls3 = LreLayerStart { base_slot, slot: from_slot, closed: std.SecureMap.with_key(sip) }
+        let .Ok(ins3) = lst_apply_preload_cache(
+            mut store2, behind_cache, from_slot, 10_000, mut ex2, mut lu2, mut lc2, mut ph2, mut pr2, mut ls3,
+        ) else { assert false; return }
+        assert ins3 == 1u64
+        assert store2.knows(k_closed_only) && store2.balance(k_closed_only) == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: `StandInFaults.rotate_layer_every_ms` proves pre-load beats layer rotation
+// ---------------------------------------------------------------------------
+
+test "live_start preload before layer load beats StandInFaults.rotate_layer_every_ms while post-rotation fetch sees future changedSlot" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let base_tmp = "/tmp/blood-live-start-rotate-${std.perf.now_ns()}"
+        let case_dir = "$base_tmp/case"
+        let out_dir = "$base_tmp/layers"
+        let ring_path = "$base_tmp/btap.ring"
+        defer { let _ = try std.sys.Fs.remove_tree(base_tmp) }
+        std.sys.Fs.make_dir_all(case_dir)?
+
+        let sip = lstt_sip()
+        let from_slot: u64 = 70_000
+        let k_payer = lstt_key(30, 1)
+        let k_recv = lstt_key(30, 2)
+        let k_leader = lstt_key(30, 3)
+        let bh = lstt_key(31, 1)
+
+        std.sys.Fs.write("$case_dir/from.tar", lrt_make_minimal_snapshot_tar(from_slot, []))?
+        std.sys.Fs.write("$case_dir/accounts.bin", lrt_encode_accounts_bin([
+            (k_payer, .Some(Account { owner: SYSTEM, lamports: 5_000_000, data: [], executable: false })),
+            (k_recv, .Some(Account { owner: SYSTEM, lamports: 1_000_000, data: [], executable: false })),
+            (k_leader, .Some(Account { owner: SYSTEM, lamports: 2_000_000, data: [], executable: false })),
+        ]))?
+
+        let tx1 = draft(k_payer, [sending(k_payer, k_recv, 100_000)], bh)
+        let b1 = lstt_make_block(from_slot + 1, from_slot, k_leader, [lstt_make_entry_part(bh, [tx1])], bh)
+        let b2 = lstt_make_block(from_slot + 2, from_slot + 1, k_leader, [], bh)
+        let b3 = lstt_make_block(from_slot + 3, from_slot + 2, k_leader, [], bh)
+        std.sys.Fs.write("$case_dir/blocks.bin", lrt_encode_blocks_bin([b1, b2, b3]))?
+        std.sys.Fs.write(
+            "$case_dir/case.json",
+            std.bytes.of_str("{\"S\":$from_slot,\"T\":${from_slot + 3},\"base\":69000,\"blocks\":3,\"accounts\":3}"),
+        )?
+
+        let .Ok(standin) = StandInHandle.start(case_dir, out_dir, ring_path, 0u16, 40.0, StandInFaults {
+            rotate_layer_every_ms: 120,
+            ring_dcache_size: 1024 * 1024,
+        }) else { assert false; return }
+        defer standin.stop()
+
+        let .Ok(blocks) = read_blocks_bin(std.sys.Fs.read("$case_dir/blocks.bin")?) else { assert false; return }
+
+        // Preload IMMEDIATELY (before the simulated snapshot load & rotation!) -> changedSlot == 0 <= from_slot!
+        let .Ok(early_cache) = lst_preload_door_before_layer(standin.url(), 3_000, blocks, sip) else {
+            assert false
+            return
+        }
+
+        // Simulate a snapshot load taking 280 ms while the door rotates to a newer layer (> 120 ms)!
+        std.sys.Clock.sleep(std.time.Duration { ns: 280_000_000 })
+
+        // Applying `early_cache` AFTER the 280 ms delay succeeds cleanly at `from_slot`!
+        let store_early = Store.new(sip)
+        let ex_e: u64 = 0
+        let lu_e: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+        let lc_e: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+        let ph_e: Vec<(Key, Option<u64>, Option<Account>)> = []
+        let pr_e: std.SecureMap<Key, bool> = std.SecureMap.with_key(sip)
+        let ls_e = LreLayerStart { base_slot: 69_000, slot: from_slot, closed: std.SecureMap.with_key(sip) }
+        let .Ok(ins_e) = lst_apply_preload_cache(
+            mut store_early, early_cache, from_slot, 1_000, mut ex_e, mut lu_e, mut lc_e, mut ph_e, mut pr_e, mut ls_e,
+        ) else { assert false; return }
+        assert ins_e > 0 && store_early.balance(k_payer) == 5_000_000
+
+        // Meanwhile, fetching AFTER the 280 ms delay (the old bug!) observes rotated `exactSlot > from_slot`
+        // and `changedSlot > from_slot` for `k_payer`, failing cleanly with `.Err((_, future_slot))`!
+        let .Ok(late_cache) = lst_preload_door_before_layer(standin.url(), 3_000, blocks, sip) else {
+            assert false
+            return
+        }
+        assert late_cache.exact_slot > from_slot
+        let store_late = Store.new(sip)
+        let ex_l: u64 = 0
+        let lu_l: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+        let lc_l: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+        let ph_l: Vec<(Key, Option<u64>, Option<Account>)> = []
+        let pr_l: std.SecureMap<Key, bool> = std.SecureMap.with_key(sip)
+        let ls_l = LreLayerStart { base_slot: 69_000, slot: from_slot, closed: std.SecureMap.with_key(sip) }
+        match lst_apply_preload_cache(
+            mut store_late, late_cache, from_slot, 2_000, mut ex_l, mut lu_l, mut lc_l, mut ph_l, mut pr_l, mut ls_l,
+        ) {
+            .Err((_, fslot)) => assert fslot > from_slot,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: `lst_is_future_door_error`, `lst_find_newer_layer`, `lst_queue_almost_full`,
+//         and `lst_wait_for_newer_layer`
+// ---------------------------------------------------------------------------
+
+test "live_start lst_is_future_door_error, lst_find_newer_layer, and lst_queue_almost_full handle all edge cases" {
+    // 1. Future error detector against real `door_validate_record` output.
+    let k = lstt_key(40, 1)
+    let rec_fut = DoorAccountRecord {
+        key: k,
+        slot: 200,
+        known: true,
+        exact: true,
+        changed_slot: .Some(155),
+        account: .None,
+        exact_slot: 160,
+    }
+    let .Err(fut_msg) = door_validate_record(rec_fut, 150) else { assert false; return }
+    assert lst_is_future_door_error(fut_msg)
+
+    let rec_unk = DoorAccountRecord { key: k, slot: 200, known: false, exact: false, changed_slot: .None, account: .None }
+    let .Err(unk_msg) = door_validate_record(rec_unk, 150) else { assert false; return }
+    assert !lst_is_future_door_error(unk_msg)
+    assert !lst_is_future_door_error("door timeout: connection refused")
+    assert !lst_is_future_door_error("door HTTP 503: service unavailable")
+
+    // 2. `lst_find_newer_layer` selects newest contiguous layer strictly > `after_slot`.
+    let layers: Vec<LreLayerFile> = [
+        LreLayerFile { base_slot: 100, slot: 205, path: "b", is_zst: true },
+        LreLayerFile { base_slot: 100, slot: 200, path: "a", is_zst: true },
+        LreLayerFile { base_slot: 100, slot: 208, path: "c", is_zst: true },
+        LreLayerFile { base_slot: 100, slot: 220, path: "d", is_zst: true },
+    ]
+    // Queue: 201..210 with slot 206 skipped (207 parent=205) and 209 parent=208.
+    let q: Vec<CaseBlock> = [
+        lstt_dummy_block(201, 200),
+        lstt_dummy_block(202, 201),
+        lstt_dummy_block(203, 202),
+        lstt_dummy_block(204, 203),
+        lstt_dummy_block(205, 204),
+        lstt_dummy_block(207, 205),
+        lstt_dummy_block(208, 207),
+        lstt_dummy_block(209, 208),
+        lstt_dummy_block(210, 209),
+    ]
+    // Strictly newer than 200: both 205 (idx 0) and 208 (idx 2) are contiguous; newest is 208 (idx 2)!
+    assert lst_find_newer_layer(layers, q, 200, 0) == .Some(2u64)
+    // Strictly newer than 205: picks 208 (idx 2).
+    assert lst_find_newer_layer(layers, q, 205, 0) == .Some(2u64)
+    // Strictly newer than 208: 220 has no child in queue -> None!
+    assert lst_find_newer_layer(layers, q, 208, 0) is .None
+    // If `bad_slot_cutoff == 209`, 208 is ineligible -> None!
+    assert lst_find_newer_layer(layers, q, 200, 209) is .None
+
+    // Gapped tail after 208 -> must reject!
+    let gapped: Vec<CaseBlock> = [
+        lstt_dummy_block(209, 208),
+        lstt_dummy_block(211, 208), // gap: parent 208 != 209!
+    ]
+    assert lst_find_newer_layer(layers, gapped, 200, 0) is .None
+
+    // 3. `lst_queue_almost_full` threshold math (default: 85% of 4,096 = 3,481).
+    let def_pol = DoorRetryPolicy {}
+    assert !lst_queue_almost_full(0, 0, def_pol)
+    assert !lst_queue_almost_full(3_480, 0, def_pol)
+    assert !lst_queue_almost_full(3_000, 480, def_pol)
+    assert lst_queue_almost_full(3_481, 0, def_pol)
+    assert lst_queue_almost_full(3_000, 481, def_pol)
+    assert lst_queue_almost_full(4_096, 0, def_pol)
+
+    let small_pol = DoorRetryPolicy { retry_interval_ms: 100, max_queue_fill_pct: 85, queue_capacity: 100, max_wait_ms: 5_000 }
+    assert !lst_queue_almost_full(84, 0, small_pol)
+    assert lst_queue_almost_full(85, 0, small_pol)
+    assert lst_queue_almost_full(50, 35, small_pol)
+
+    let line = lst_format_future_wait_line(200, k, 205)
+    assert line.contains("200") && line.contains(k.text()) && line.contains("205")
+}
+
+test "live_start lst_wait_for_newer_layer discovers newly dropped layer while keeping queued blocks intact" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base_tmp = "/tmp/blood-live-start-waitlayer-${std.perf.now_ns()}"
+        let layer_dir = "$base_tmp/layers"
+        let ring_path = "$base_tmp/btap.ring"
+        defer { let _ = try std.sys.Fs.remove_tree(base_tmp) }
+        std.sys.Fs.make_dir_all(layer_dir)?
+
+        let .Ok(writer) = LiveRingWriter.open_sized(ring_path, 2 * 1024 * 1024, 55u64) else { assert false; return }
+        defer { let _ = writer.close() }
+        let .Ok(tap) = LiveRingTap.start(ring_path) else { assert false; return }
+        defer tap.stop()
+
+        let bh = lstt_key(45, 1)
+        // Publish blocks 301..305 into the ring.
+        let s: u64 = 301
+        while s <= 305 {
+            assert writer.publish_case_block(lstt_make_block(s, s - 1, SYSTEM, [], bh), s * 1000, false, false)
+            s += 1
+        }
+        // Only old layer 300 exists initially.
+        std.sys.Fs.write("$layer_dir/incremental-snapshot-200-300-AbCd1234.tar", b"stub")?
+
+        // Drop a newer layer at slot 303 into `layer_dir` from a tiny background thread after 100 ms.
+        let drop_dir = layer_dir.clone()
+        let .Ok(dropper) = std.sys.Thread.spawn(move drop_dir, std.sys.Thread.Options {}, { move d =>
+            std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+            let _ = try std.sys.Fs.write("$d/incremental-snapshot-200-303-EfGh5678.tar", b"stub2")
+        }) else { assert false; return }
+
+        let queue: Vec<CaseBlock> = []
+        let bad_cutoff: u64 = 0
+        let stop_flag = std.sync.Shared.new_atomic(0u64)
+        defer { std.sync.Shared.release_atomic(move stop_flag) }
+
+        let outcome = lst_wait_for_newer_layer(
+            layer_dir,
+            300u64,
+            tap,
+            mut queue,
+            mut bad_cutoff,
+            stop_flag,
+            DoorRetryPolicy { retry_interval_ms: 50, max_queue_fill_pct: 85, queue_capacity: 1_000, max_wait_ms: 3_000 },
+        )
+        std.sys.Thread.join(move dropper)
+
+        match move outcome {
+            .Found { layer, waited_ms: _ } => {
+                assert layer.slot == 303u64
+                // Queue accumulated all blocks 301..305 without losing any!
+                assert queue.len() == 5u64
+                assert queue[0].slot == 301 && queue[4].slot == 305
+            },
+            _ => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: `lst_fetch_keys_resilient` survives mid-run silent door with ZERO lost blocks,
+//         and aborts cleanly on `QueueAlmostFull`, `RingFault`, `Stopped`, and non-local URL
+// ---------------------------------------------------------------------------
+
+test "live_start lst_fetch_keys_resilient survives multi-second silent door draining live ring with zero lost blocks" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let base_tmp = "/tmp/blood-live-start-resilient-${std.perf.now_ns()}"
+        let case_dir = "$base_tmp/case"
+        let out_dir = "$base_tmp/layers"
+        let ring_path = "$base_tmp/btap.ring"
+        defer { let _ = try std.sys.Fs.remove_tree(base_tmp) }
+        std.sys.Fs.make_dir_all(case_dir)?
+
+        let from_slot: u64 = 80_000
+        let total_blocks: u64 = 60
+        let k_a = lstt_key(50, 1)
+        let k_b = lstt_key(50, 2)
+        let bh = lstt_key(51, 1)
+
+        std.sys.Fs.write("$case_dir/from.tar", lrt_make_minimal_snapshot_tar(from_slot, [
+            (k_a, Account { owner: SYSTEM, lamports: 7_000_000, data: [1, 2, 3], executable: false }),
+        ]))?
+        std.sys.Fs.write("$case_dir/accounts.bin", lrt_encode_accounts_bin([
+            (k_b, .Some(Account { owner: SYSTEM, lamports: 3_000_000, data: [4, 5], executable: false })),
+        ]))?
+
+        let blks: Vec<CaseBlock> = Vec.with_capacity(total_blocks)
+        let i: u64 = 1
+        while i <= total_blocks {
+            blks.push(lstt_make_block(from_slot + i, from_slot + i - 1, SYSTEM, [], bh))
+            i += 1
+        }
+        std.sys.Fs.write("$case_dir/blocks.bin", lrt_encode_blocks_bin(blks))?
+        std.sys.Fs.write(
+            "$case_dir/case.json",
+            std.bytes.of_str("{\"S\":$from_slot,\"T\":${from_slot + total_blocks},\"base\":79000,\"blocks\":$total_blocks,\"accounts\":2}"),
+        )?
+
+        // Trigger a 1,200 ms silent door window ONLY once published_slot >= from_slot + 5 (mid-run!),
+        // while blocks continue streaming at 25 blocks/sec (~30 blocks arrive during the outage!).
+        let .Ok(standin) = StandInHandle.start(case_dir, out_dir, ring_path, 0u16, 25.0, StandInFaults {
+            silent_door_ms: 1_200,
+            silent_door_after_slot: from_slot + 5,
+            ring_dcache_size: 2 * 1024 * 1024,
+        }) else { assert false; return }
+        defer standin.stop()
+
+        let .Ok(tap) = LiveRingTap.start(ring_path) else { assert false; return }
+        defer tap.stop()
+
+        let queue: Vec<CaseBlock> = []
+        let bad_cutoff: u64 = 0
+        let stop_flag = std.sync.Shared.new_atomic(0u64)
+        defer { std.sync.Shared.release_atomic(move stop_flag) }
+
+        let policy = DoorRetryPolicy {
+            retry_interval_ms: 150,
+            max_queue_fill_pct: 85,
+            queue_capacity: 4_096,
+            max_wait_ms: 10_000,
+        }
+
+        // 1. Before `silent_door_after_slot`, fetch succeeds immediately (`retries == 0, paused_ms == 0`)!
+        match lst_fetch_keys_resilient(
+            standin.url(), 300, [k_a, k_b], tap, mut queue, from_slot, mut bad_cutoff, stop_flag, policy,
+        ) {
+            .Ok { reply, retries, paused_ms } => {
+                assert retries == 0 && paused_ms == 0
+                assert reply.records.len() == 2
+            },
+            _ => { assert false; return },
+        }
+
+        // Wait until stand-in reaches `from_slot + 5`, draining into `queue` cleanly.
+        while standin.published_slot() < from_slot + 5 {
+            while tap.try_recv() is .Some(ev) {
+                if ev is .Block { block, received_ns: _ } {
+                    lst_queue_insert(mut queue, move block)
+                }
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+        }
+
+        // 2. Now hit the door during the 1,200 ms mid-run outage!
+        //    Use timeout_ms=250 (< 500ms stand-in outage slice) so client sees genuine `DoorError.Timeout`
+        //    retries across the outage while draining EVERY arriving block!
+        let outcome = lst_fetch_keys_resilient(
+            standin.url(), 250, [k_a, k_b], tap, mut queue, from_slot, mut bad_cutoff, stop_flag, policy,
+        )
+        match move outcome {
+            .Ok { reply, retries, paused_ms } => {
+                assert retries >= 1
+                assert paused_ms >= 800
+                assert reply.records.len() == 2
+                // Validate every record with the exact future-rejection rule (`changedSlot <= from_slot`)!
+                let .Ok(.Some(acc_a)) = door_validate_record(reply.records[0], from_slot) else { assert false; return }
+                let .Ok(.Some(acc_b)) = door_validate_record(reply.records[1], from_slot) else { assert false; return }
+                assert acc_a.lamports == 7_000_000 && acc_b.lamports == 3_000_000
+                std.sys.Stdio.eprintln("live_start silent-door timeout recovery: ok after retries=$retries paused_ms=$paused_ms queued=${queue.len()}")
+            },
+            _ => { assert false; return },
+        }
+
+        // Drain the rest of the 60 blocks and verify ZERO blocks were lost (exact contiguous 80_001..80_060)!
+        let drain_deadline = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+        while queue.len() < total_blocks && std.sys.Clock.now() < drain_deadline {
+            if tap.recv_timeout(25u64) is .Some(ev) {
+                if ev is .Block { block, received_ns: _ } {
+                    lst_queue_insert(mut queue, move block)
+                }
+            }
+        }
+        assert queue.len() == total_blocks
+        let qi: u64 = 0
+        while qi < total_blocks {
+            assert queue[qi].slot == from_slot + 1 + qi
+            assert queue[qi].parent == from_slot + qi
+            qi += 1
+        }
+    }
+}
+
+test "live_start lst_fetch_keys_resilient recovers from HTTP 503 outage and still rejects post-pause future changedSlot" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let base_tmp = "/tmp/blood-live-start-503-${std.perf.now_ns()}"
+        let case_dir = "$base_tmp/case"
+        let out_dir = "$base_tmp/layers"
+        let ring_path = "$base_tmp/btap.ring"
+        defer { let _ = try std.sys.Fs.remove_tree(base_tmp) }
+        std.sys.Fs.make_dir_all(case_dir)?
+
+        let from_slot: u64 = 90_000
+        let k_a = lstt_key(55, 1)
+        let bh = lstt_key(56, 1)
+
+        std.sys.Fs.write("$case_dir/from.tar", lrt_make_minimal_snapshot_tar(from_slot, [
+            (k_a, Account { owner: SYSTEM, lamports: 9_000_000, data: [1], executable: false }),
+        ]))?
+        std.sys.Fs.write("$case_dir/accounts.bin", [])?
+
+        let blks: Vec<CaseBlock> = []
+        for i in 1u64..21u64 {
+            blks.push(lstt_make_block(from_slot + i, from_slot + i - 1, SYSTEM, [], bh))
+        }
+        std.sys.Fs.write("$case_dir/blocks.bin", lrt_encode_blocks_bin(blks))?
+        std.sys.Fs.write(
+            "$case_dir/case.json",
+            std.bytes.of_str("{\"S\":$from_slot,\"T\":${from_slot + 20},\"base\":89000,\"blocks\":20,\"accounts\":1}"),
+        )?
+
+        // Combine mid-run silent door (503 outage with timeout_ms=2000 > 500ms slice) WITH a post-outage future record!
+        let .Ok(standin) = StandInHandle.start(case_dir, out_dir, ring_path, 0u16, 40.0, StandInFaults {
+            silent_door_ms: 900,
+            silent_door_after_slot: from_slot + 2,
+            future_changed_slot_for_slot: from_slot + 2,
+            future_changed_slot_val: from_slot + 50,
+            ring_dcache_size: 1024 * 1024,
+        }) else { assert false; return }
+        defer standin.stop()
+
+        let .Ok(tap) = LiveRingTap.start(ring_path) else { assert false; return }
+        defer tap.stop()
+
+        let queue: Vec<CaseBlock> = []
+        let bad_cutoff: u64 = 0
+        let stop_flag = std.sync.Shared.new_atomic(0u64)
+        defer { std.sync.Shared.release_atomic(move stop_flag) }
+
+        while standin.published_slot() < from_slot + 2 {
+            while tap.try_recv() is .Some(ev) {
+                if ev is .Block { block, received_ns: _ } { lst_queue_insert(mut queue, move block) }
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+        }
+
+        let policy = DoorRetryPolicy {
+            retry_interval_ms: 100,
+            max_queue_fill_pct: 85,
+            queue_capacity: 4_096,
+            max_wait_ms: 10_000,
+        }
+        // timeout_ms=2_000 > 500ms stand-in slice -> triggers DoorError.Http { status: 503 } retries!
+        let outcome = lst_fetch_keys_resilient(
+            standin.url(), 2_000, [k_a], tap, mut queue, from_slot, mut bad_cutoff, stop_flag, policy,
+        )
+        match move outcome {
+            .Ok { reply, retries, paused_ms } => {
+                assert retries >= 1 && paused_ms >= 600
+                assert reply.records.len() == 1
+                // Behind such a pause the same rule as ever: an answer from the future is NEVER used!
+                let .Err(why) = door_validate_record(reply.records[0], from_slot) else { assert false; return }
+                assert lst_is_future_door_error(why)
+                std.sys.Stdio.eprintln("live_start 503 recovery + post-pause future rejection: ok retries=$retries paused_ms=$paused_ms")
+            },
+            _ => { assert false; return },
+        }
+    }
+}
+
+priv linear struct LsttErrDoorEnv {
+    listener: std.os.Fd
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv linear struct LsttErrDoorHandle {
+    thread: std.sys.Thread<()>
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    port: u16
+}
+
+priv fn lstt_err_door_server(move env: LsttErrDoorEnv) needs { std.sys.Net, std.sys.Clock } {
+    let LsttErrDoorEnv { listener, stop_flag } = move env
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    defer {
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+    while std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Acquire) }) == 0u64 {
+        let guest = match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(g) => move g,
+            .Err(_) => {
+                std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+                continue
+            },
+        }
+        let _ = try std.sys.Net.set_nonblocking(guest, false)
+        let buf = std.bytes.Bytes.with_capacity(512)
+        let _ = try std.sys.Net.recv_upto(guest, mut buf, 4_096)
+        let resp = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"error\":\"restarting\"}"
+        let _ = try std.sys.Net.send(guest, resp)
+        std.sys.Net.close_quiet(move guest)
+    }
+}
+
+priv fn LsttErrDoorHandle.start() -> Result<LsttErrDoorHandle, str> needs { std.sys.Threads, std.sys.Net, std.sys.Clock } {
+    let l = match (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})) {
+        .Ok(fd) => move fd,
+        .Err(err) => return .Err("listen failed: ${err.kind}"),
+    }
+    let port = match (try std.sys.Net.local_port(l)) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move l)
+            return .Err("local_port failed: ${err.kind}")
+        },
+    }
+    let sf = std.sync.Shared.new_atomic(0u64)
+    match std.sys.Thread.spawn(
+        LsttErrDoorEnv { listener: move l, stop_flag: std.sync.Shared.share(sf) },
+        std.sys.Thread.Options {},
+        { move e => lstt_err_door_server(move e) },
+    ) {
+        .Ok(th) => .Ok(LsttErrDoorHandle { thread: move th, stop_flag: move sf, port }),
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let LsttErrDoorEnv { listener: l2, stop_flag: sf2 } = move arg
+            std.sys.Net.close_quiet(move l2)
+            std.sync.Shared.release_atomic(move sf2)
+            std.sync.Shared.release_atomic(move sf)
+            .Err("spawn failed: ${error.kind}")
+        },
+    }
+}
+
+priv fn LsttErrDoorHandle.stop(move h: LsttErrDoorHandle) {
+    let LsttErrDoorHandle { thread, stop_flag, port: _ } = move h
+    std.sync.Shared.with(stop_flag, { a => a.store(1u64, std.sync.Ordering.Release) })
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release_atomic(move stop_flag)
+}
+
+test "live_start lst_fetch_keys_resilient aborts cleanly on QueueAlmostFull, RingFault, Stopped, and non-local URL" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let base_tmp = "/tmp/blood-live-start-abort-${std.perf.now_ns()}"
+        let ring_path = "$base_tmp/btap.ring"
+        defer { let _ = try std.sys.Fs.remove_tree(base_tmp) }
+        std.sys.Fs.make_dir_all(base_tmp)?
+
+        let .Ok(writer) = LiveRingWriter.open_sized(ring_path, 2 * 1024 * 1024, 99u64) else { assert false; return }
+        defer { let _ = writer.close() }
+        let .Ok(tap) = LiveRingTap.start(ring_path) else { assert false; return }
+        defer tap.stop()
+
+        // Start a mock HTTP 503 server so retries trigger cleanly & quickly.
+        let .Ok(m_err) = LsttErrDoorHandle.start() else { assert false; return }
+        defer m_err.stop()
+        let err_url = "http://127.0.0.1:${m_err.port}"
+
+        let k = lstt_key(60, 1)
+        let bad_cutoff: u64 = 0
+        let stop_flag = std.sync.Shared.new_atomic(0u64)
+        defer { std.sync.Shared.release_atomic(move stop_flag) }
+
+        // 1. Non-local URL rejected immediately as HardError without touching network!
+        let empty_q: Vec<CaseBlock> = []
+        assert lst_fetch_keys_resilient(
+            "https://api.mainnet-beta.solana.com",
+            500,
+            [k],
+            tap,
+            mut empty_q,
+            100,
+            mut bad_cutoff,
+            stop_flag,
+            DoorRetryPolicy {},
+        ) is .HardError { .. }
+
+        // 2. QueueAlreadyAlmostFull aborts immediately with `.QueueAlmostFull`!
+        let full_q: Vec<CaseBlock> = Vec.with_capacity(90)
+        for s in 101u64..191u64 {
+            full_q.push(lstt_dummy_block(s, s - 1))
+        }
+        let small_pol = DoorRetryPolicy {
+            retry_interval_ms: 200,
+            max_queue_fill_pct: 85,
+            queue_capacity: 100,
+            max_wait_ms: 5_000,
+        }
+        match lst_fetch_keys_resilient(err_url, 500, [k], tap, mut full_q, 100, mut bad_cutoff, stop_flag, small_pol) {
+            .QueueAlmostFull { why } => assert why.contains("queue almost full"),
+            _ => assert false,
+        }
+
+        // 3. RingFault (missing kind 7 -> `.Incomplete`) during retry aborts immediately with `.RingFault`!
+        let bh = lstt_key(61, 1)
+        let rf_q: Vec<CaseBlock> = []
+        assert writer.publish_case_block(lstt_make_block(501, 500, SYSTEM, [], bh), 1000, true, false)
+        assert writer.publish_case_block(lstt_make_block(502, 501, SYSTEM, [], bh), 2000, false, false)
+        std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000 })
+        match lst_fetch_keys_resilient(err_url, 500, [k], tap, mut rf_q, 500, mut bad_cutoff, stop_flag, small_pol) {
+            .RingFault { why } => {
+                assert why.contains("incomplete")
+                assert bad_cutoff >= 501
+            },
+            _ => assert false,
+        }
+        // Drain leftover block 502 from tap.
+        while tap.try_recv() is .Some(_) {}
+
+        // 4. `stop_flag` set aborts cleanly with `.Stopped`!
+        std.sync.Shared.with(stop_flag, { a => a.store(1u64, std.sync.Ordering.Release) })
+        let st_q: Vec<CaseBlock> = []
+        assert lst_fetch_keys_resilient(err_url, 500, [k], tap, mut st_q, 500, mut bad_cutoff, stop_flag, small_pol) is .Stopped
+    }
+}

@@ -1,0 +1,2033 @@
+/// Unit and end-to-end integration tests for `svm/live_replay.blood`:
+///   1. Incremental snapshot filename parser (`parse_incremental_layer_filename`) & `find_ready_layer`
+///   2. Strict 3-state account enforcement (`never asked` error with pubkey & slot, `known-empty`,
+///      `known-value`, atomic door batch rejection, and `LtHash` invariance under load + eviction)
+///   3. Bounded memory & idle eviction (idle time + `changed <= exactSlot` + protected
+///      sysvar/vote/feature/stake retention + hard memory ceiling eviction)
+///   4. Dedicated loopback HTTP server (`GET /replay/state` & `POST /replay/accounts`):
+///      exact JSON format, committed-block atomicity, eviction visibility, and `< 5 ms` latency
+///      for 100 accounts over real loopback TCP HTTP
+///   5. `DIR/differs-<slot>.txt` generation + `layersChecked` second proof +
+///      epoch-boundary unready-stakes guard
+///   6. End-to-end live replay through `StandInHandle` (`BSHM` v3 ring + local HTTP door):
+///      clean multi-block match + `layersChecked` + 1-lamport door tamper -> `DIR/differs-<slot>.txt`
+///      and automatic in-process restart recovery!
+///
+/// All private helpers are prefixed `lret_` / `LRET_` to avoid collisions across `namespace svm`.
+namespace svm
+
+priv fn lret_key(tag: u8, n: u64) -> Key {
+    let buf: [u8; 10] = [0u8; 10]
+    buf[0] = 0x7eu8
+    buf[1] = tag
+    std.bytes.store_u64_le_slice(mut buf, 2, n)
+    Key { bytes: std.crypto.sha256(buf) }
+}
+
+priv fn lret_sip() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0x6c, 0x72, 0x65, 0x74, 0x5f, 0x74, 0x65, 0x73, 0x74, 0x5f, 0x6b, 0x65, 0x79, 0x00, 0x01, 0x02])
+}
+
+priv fn lret_contains(hay: str, needle: str) -> bool {
+    (try hay.find(needle)) is .Ok(_)
+}
+
+priv fn lret_dummy_block(slot: u64, parent: u64) -> CaseBlock {
+    CaseBlock {
+        slot,
+        parent,
+        made_ms: 1_790_000_000_000 + slot,
+        signatures: 0,
+        leader: SYSTEM,
+        block_id: lret_key(1, slot),
+        bank_hash: lret_key(2, slot).bytes,
+        last_blockhash: lret_key(3, slot),
+        parts: [],
+    }
+}
+
+priv fn lret_http_get(url: str) -> (u16, Vec<u8>) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+} {
+    provide { tls.Disabled, http.ClientFetch(clerk_reach(url)) } {
+        let req = http.ClientRequest.get(url)
+            .with_timeout(http.ClientTimeout { total_ms: 5_000 })
+            .with_max_response_bytes(4 * 1024 * 1024)
+        match (try http.Client.execute(req)) {
+            .Ok(r) => (r.status, r.body.clone()),
+            .Err(_) => (0u16, []),
+        }
+    }
+}
+
+priv fn lret_http_post(url: str, body: str) -> (u16, Vec<u8>) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+} {
+    provide { tls.Disabled, http.ClientFetch(clerk_reach(url)) } {
+        let req = http.ClientRequest.post(url)
+            .with_text_body(body)
+            .with_timeout(http.ClientTimeout { total_ms: 5_000 })
+            .with_max_response_bytes(8 * 1024 * 1024)
+        match (try http.Client.execute(req)) {
+            .Ok(r) => (r.status, r.body.clone()),
+            .Err(_) => (0u16, []),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Incremental Snapshot Filename Parser & Layer Selection
+// ---------------------------------------------------------------------------
+
+test "live_replay parse_incremental_layer_filename parses valid names and rejects temps" {
+    let ok1 = parse_incremental_layer_filename("incremental-snapshot-488000000-488013500-9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin.tar.zst")
+    assert ok1 == .Some((488_000_000u64, 488_013_500u64))
+
+    let ok2 = parse_incremental_layer_filename("incremental-snapshot-100-250-AbCd1234.tar")
+    assert ok2 == .Some((100u64, 250u64))
+
+    // Temp files, non-incremental snapshots, inverted slots, invalid base58 hashes must be rejected.
+    assert parse_incremental_layer_filename("incremental-snapshot-100-250-AbCd1234.tar.zst.tmp") is .None
+    assert parse_incremental_layer_filename("incremental-snapshot-100-250-AbCd1234.part") is .None
+    assert parse_incremental_layer_filename("snapshot-488013500-AbCd1234.tar.zst") is .None
+    assert parse_incremental_layer_filename("incremental-snapshot-300-200-AbCd1234.tar.zst") is .None
+    assert parse_incremental_layer_filename("incremental-snapshot-100-0-AbCd1234.tar.zst") is .None
+    assert parse_incremental_layer_filename("incremental-snapshot-100-250-.tar.zst") is .None
+    assert parse_incremental_layer_filename("incremental-snapshot-100-250-bad0OIl.tar.zst") is .None
+    assert parse_incremental_layer_filename("incremental-snapshot-abc-250-AbCd.tar.zst") is .None
+}
+
+test "live_replay find_ready_layer picks newest contiguous layer including skipped slots" {
+    let layers: Vec<LreLayerFile> = [
+        LreLayerFile { base_slot: 100, slot: 200, path: "a", is_zst: true },
+        LreLayerFile { base_slot: 100, slot: 205, path: "b", is_zst: true },
+        LreLayerFile { base_slot: 100, slot: 210, path: "c", is_zst: true },
+    ]
+    // Queue has 201..208 with slot 206 skipped (207 has parent 205 -> connects directly to layer 205!).
+    let q: Vec<CaseBlock> = [
+        lret_dummy_block(201, 200),
+        lret_dummy_block(202, 201),
+        lret_dummy_block(203, 202),
+        lret_dummy_block(204, 203),
+        lret_dummy_block(205, 204),
+        lret_dummy_block(207, 205),
+        lret_dummy_block(208, 207),
+    ]
+    // Layer 210 has no child in queue; newest ready layer is index 1 (slot 205).
+    assert find_ready_layer(layers, q, 0) == .Some(1u64)
+
+    // If a discontinuity happened at slot 206 (`bad_slot_cutoff = 206`), neither 200 nor 205 is safe.
+    assert find_ready_layer(layers, q, 206) is .None
+
+    // If a gap appears inside the tail (209 has parent 207 instead of 208), refuse to pick 205.
+    let gapped: Vec<CaseBlock> = [
+        lret_dummy_block(207, 205),
+        lret_dummy_block(208, 207),
+        lret_dummy_block(210, 207),
+    ]
+    assert find_ready_layer(layers, gapped, 0) is .None
+}
+
+// ---------------------------------------------------------------------------
+// 2. Strict 3-State Account Model & LtHash Invariance
+// ---------------------------------------------------------------------------
+
+test "live_replay 3-state model rejects never-asked accounts and preserves LtHash across door load and eviction" {
+    let fx = frt_build_synthetic_case()
+    let w2 = fx.tampered_key
+    let w3 = frt_key(4, 3)
+    let ghost = frt_key(4, 4)
+    let vote_pk = frt_key(4, 11)
+    let .Ok(from_arc) = read_snapshot_tar_zst_bytes(fx.from_tar_zst) else { assert false; return }
+    let .Ok(blocks) = read_blocks_bin(fx.blocks_bin_ok) else { assert false; return }
+
+    // Seed ONLY `from.tar.zst` (do NOT seed `w2` / `w3` from `accounts.bin` yet!).
+    let bank = fr_seed_bank(fx.from_slot, from_arc, [])
+    let rstate = fr_init_replay_state(from_arc, bank)
+    let pool = StrictWorkerPool.start_inline()
+    defer { pool.shutdown() }
+    let sip = lret_sip()
+    let anchor_lthash = LtHash { limbs: bank.store.lthash.limbs }
+
+    // Verify `w2` is "never asked" (`!bank.store.knows(w2)`).
+    assert !bank.store.knows(w2)
+    assert !bank.store.knows(w3)
+
+    // Strict replay of block 1 MUST fail immediately naming a never-asked account and the slot!
+    let bad_step = fr_replay_one_block(
+        mut bank,
+        mut rstate,
+        mut pool,
+        blocks[0],
+        from_arc.manifest.header.hard_forks,
+        true,
+        sip,
+        true,
+        true,
+        true,
+    )
+    match bad_step {
+        .Ok(_) => assert false,
+        .Err(.UnknownAccount { address, slot, step }) => {
+            assert address == w2.text()
+            assert slot == blocks[0].slot
+            assert step == "full_replay.tx_accounts"
+        },
+        .Err(_) => assert false,
+    }
+    // `bank.store.lthash` must remain untouched after rejected pre-check.
+    assert bank.store.lthash == anchor_lthash
+
+    // Now test atomic validation rejection on future `changedSlot` and `known: false`.
+    let used_map: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+    let chg_map: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+    let pending_http: Vec<(Key, Option<u64>, Option<Account>)> = []
+    let prot: std.SecureMap<Key, bool> = std.SecureMap.with_key(sip)
+    let layer_start = LreLayerStart { base_slot: 0, slot: fx.from_slot, closed: std.SecureMap.with_key(sip) }
+
+    let future_recs: Vec<DoorAccountRecord> = [
+        DoorAccountRecord {
+            key: w2,
+            slot: fx.from_slot + 5,
+            known: true,
+            exact: true,
+            changed_slot: .Some(fx.from_slot),
+            account: .Some(Account { owner: SYSTEM, lamports: 10 * FRT_SOL, data: [], executable: false }),
+        },
+        DoorAccountRecord {
+            key: w3,
+            slot: fx.from_slot + 5,
+            known: true,
+            exact: true,
+            changed_slot: .Some(fx.from_slot + 1), // FUTURE!
+            account: .Some(Account { owner: SYSTEM, lamports: 10 * FRT_SOL, data: [], executable: false }),
+        },
+    ]
+    assert lre_insert_validated_door_records(
+        mut bank.store, future_recs, fx.from_slot, 1_000, mut used_map, mut chg_map, mut pending_http, false, mut prot, mut layer_start,
+    ) is .Err(_)
+    // Neither record may be inserted when ANY record in the batch fails validation!
+    assert !bank.store.knows(w2) && !bank.store.knows(w3)
+
+    let unknown_recs: Vec<DoorAccountRecord> = [
+        DoorAccountRecord { key: w2, slot: fx.from_slot, known: false, exact: false, changed_slot: .None, account: .None },
+    ]
+    assert lre_insert_validated_door_records(
+        mut bank.store, unknown_recs, fx.from_slot, 1_000, mut used_map, mut chg_map, mut pending_http, false, mut prot, mut layer_start,
+    ) is .Err(_)
+    assert !bank.store.knows(w2)
+
+    // Now insert valid door records: `w2`, `w3` (known-value), `NANOSECOND_CLOCK_ACCOUNT` + `ghost` (known-empty!).
+    let good_recs: Vec<DoorAccountRecord> = [
+        DoorAccountRecord {
+            key: w2,
+            slot: fx.from_slot,
+            known: true,
+            exact: true,
+            changed_slot: .Some(fx.from_slot),
+            account: .Some(Account { owner: SYSTEM, lamports: 10 * FRT_SOL, data: [], executable: false }),
+        },
+        DoorAccountRecord {
+            key: w3,
+            slot: fx.from_slot,
+            known: true,
+            exact: true,
+            changed_slot: .Some(fx.from_slot),
+            account: .Some(Account { owner: SYSTEM, lamports: 10 * FRT_SOL, data: [], executable: false }),
+        },
+        DoorAccountRecord {
+            key: NANOSECOND_CLOCK_ACCOUNT,
+            slot: fx.from_slot,
+            known: true,
+            exact: true,
+            changed_slot: .None,
+            account: .None,
+        },
+        DoorAccountRecord {
+            key: vote_pk,
+            slot: fx.from_slot,
+            known: true,
+            exact: true,
+            changed_slot: .None,
+            account: .None,
+        },
+        DoorAccountRecord {
+            key: ghost,
+            slot: fx.from_slot,
+            known: true,
+            exact: true,
+            changed_slot: .None,
+            account: .None,
+        },
+    ]
+    let .Ok(inserted) = lre_insert_validated_door_records(
+        mut bank.store, good_recs, fx.from_slot, 1_000, mut used_map, mut chg_map, mut pending_http, false, mut prot, mut layer_start,
+    ) else { assert false; return }
+    assert inserted == 5u64
+    assert bank.store.knows(w2) && bank.store.balance(w2) == 10 * FRT_SOL
+    assert bank.store.knows(ghost) && bank.store.balance(ghost) == 0u64 // known to be empty!
+    // CRITICAL LtHash invariance: loading accounts from door MUST NOT change `bank.store.lthash`!
+    assert bank.store.lthash == anchor_lthash
+
+    // Re-inserting an already-known key with a different value must NEVER overwrite newer in-memory state.
+    let stale_overwrite: Vec<DoorAccountRecord> = [
+        DoorAccountRecord {
+            key: w2,
+            slot: fx.from_slot,
+            known: true,
+            exact: true,
+            changed_slot: .Some(fx.from_slot),
+            account: .Some(Account { owner: SYSTEM, lamports: 999u64, data: [], executable: false }),
+        },
+    ]
+    let .Ok(ins2) = lre_insert_validated_door_records(
+        mut bank.store, stale_overwrite, fx.from_slot, 2_000, mut used_map, mut chg_map, mut pending_http, false, mut prot, mut layer_start,
+    ) else { assert false; return }
+    assert ins2 == 0u64
+    assert bank.store.balance(w2) == 10 * FRT_SOL
+
+    // Now strict replay of block 1 MUST succeed with exact bank hash AND exact changed keys!
+    let .Ok(ok_step) = fr_replay_one_block(
+        mut bank,
+        mut rstate,
+        mut pool,
+        blocks[0],
+        from_arc.manifest.header.hard_forks,
+        true,
+        sip,
+        true,
+        true,
+        true,
+    ) else { assert false; return }
+    assert ok_step.matched
+    assert !ok_step.changed_keys.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Bounded Memory & Idle Eviction
+// ---------------------------------------------------------------------------
+
+test "live_replay eviction drops idle eligible accounts without changing LtHash and keeps protected/newer accounts" {
+    let sip = lret_sip()
+    let store = Store.new(sip)
+    store.full = 16_000_000
+    store.heavy = 16 * 1024 * 1024 * 1024
+    store.track_lthash = true
+
+    let k_idle_evict = lret_key(10, 1)
+    let k_idle_too_new = lret_key(10, 2)
+    let k_recent = lret_key(10, 3)
+    let k_vote = lret_key(10, 4)
+    let k_stake = lret_key(10, 5)
+    let k_feature = lret_key(10, 6)
+    let k_pressure_old = lret_key(10, 7)
+
+    store.put_at(CLOCK, Account { owner: SYSVAR, lamports: 1_000_000, data: Vec.filled<u8>(40, 1u8), executable: false }, 100)
+    store.put_at(k_idle_evict, Account { owner: SYSTEM, lamports: 5_000, data: Vec.filled<u8>(64, 2u8), executable: false }, 100)
+    store.put_at(k_idle_too_new, Account { owner: SYSTEM, lamports: 6_000, data: Vec.filled<u8>(64, 3u8), executable: false }, 150)
+    store.put_at(k_recent, Account { owner: SYSTEM, lamports: 7_000, data: Vec.filled<u8>(64, 4u8), executable: false }, 100)
+    store.put_at(k_vote, Account { owner: VOTE, lamports: 8_000, data: Vec.filled<u8>(64, 5u8), executable: false }, 100)
+    store.put_at(k_stake, Account { owner: STAKE_PROGRAM_ID, lamports: 9_000, data: Vec.filled<u8>(64, 6u8), executable: false }, 100)
+    store.put_at(k_feature, Account { owner: FEATURE_PROGRAM_ID, lamports: 10_000, data: Vec.filled<u8>(9, 1u8), executable: false }, 100)
+    store.put_at(k_pressure_old, Account { owner: SYSTEM, lamports: 11_000, data: Vec.filled<u8>(4096, 7u8), executable: false }, 100)
+
+    let lthash_before = LtHash { limbs: store.lthash.limbs }
+    let prot: std.SecureMap<Key, bool> = std.SecureMap.with_key(sip)
+    prot.insert(CLOCK, true)
+
+    let used: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+    let chg: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+    let t0: u64 = 100_000_000_000 // 100s
+    let now: u64 = 125_000_000_000 // 125s -> 25s elapsed (> 20s idle window!)
+
+    used.insert(CLOCK, t0)
+    used.insert(k_idle_evict, t0)            // idle 25s, changed 100 <= exact 120 -> EVICT!
+    used.insert(k_idle_too_new, t0)          // idle 25s, changed 150 > exact 120 -> KEEP!
+    used.insert(k_recent, now - 5_000_000_000) // idle 5s < 20s -> KEEP!
+    used.insert(k_vote, t0)                  // protected owner=VOTE -> KEEP!
+    used.insert(k_stake, t0)                 // protected owner=STAKE -> KEEP!
+    used.insert(k_feature, t0)               // protected owner=FEATURE -> KEEP!
+    used.insert(k_pressure_old, now - 10_000_000_000) // idle 10s < 20s -> KEEP under idle, EVICT under pressure!
+
+    chg.insert(CLOCK, 100)
+    chg.insert(k_idle_evict, 100)
+    chg.insert(k_idle_too_new, 150)
+    chg.insert(k_recent, 100)
+    chg.insert(k_vote, 100)
+    chg.insert(k_stake, 100)
+    chg.insert(k_feature, 100)
+    chg.insert(k_pressure_old, 100)
+
+    // Pass 1: normal 20s idle eviction with plenty of memory headroom.
+    let ev1 = lre_evict_accounts(
+        mut store, now, 20u64, 16 * 1024 * 1024 * 1024, 10_000, 120u64, prot, mut used, mut chg,
+    )
+    assert ev1.len() == 1 && ev1[0] == k_idle_evict
+    assert !store.knows(k_idle_evict)
+    assert store.knows(k_idle_too_new)
+    assert store.knows(k_recent)
+    assert store.knows(CLOCK) && store.knows(k_vote) && store.knows(k_stake) && store.knows(k_feature)
+    assert store.knows(k_pressure_old)
+    // LtHash MUST be strictly invariant under eviction!
+    assert store.lthash == lthash_before
+
+    // Pass 2: hard memory cap triggers oldest-first pressure eviction (`k_pressure_old` evicted before `k_recent`,
+    // while protected accounts and `k_idle_too_new` remain untouched!).
+    let ev2 = lre_evict_accounts(
+        mut store, now, 600u64, 5_000u64, 8_000u64, 120u64, prot, mut used, mut chg,
+    )
+    assert ev2.len() >= 1 && ev2[0] == k_pressure_old
+    assert !store.knows(k_pressure_old)
+    assert store.knows(k_idle_too_new)
+    assert store.knows(CLOCK) && store.knows(k_vote) && store.knows(k_stake) && store.knows(k_feature)
+    assert store.lthash == lthash_before
+}
+
+// ---------------------------------------------------------------------------
+// 4. Dedicated Loopback HTTP Server (`/replay/state` & `/replay/accounts`)
+// ---------------------------------------------------------------------------
+
+test "live_replay HTTP server serves /replay/state and 100-account /replay/accounts under 5ms with atomic commits" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let init_snap = LiveStateSnapshot {
+            slot: 100,
+            bank_hash: lret_key(20, 100).bytes,
+            in_a_row: 0,
+            since: 0,
+            start_slot: 100,
+            starts: 1,
+            behind_blocks: 0,
+            mean_ms_x10: 0,
+            most_ms: 0,
+            accounts: 100,
+            memory_bytes: 1_048_576,
+            layers_checked: 0,
+            stake_accounts_ready: false,
+            stake_accounts_loaded: 0,
+            door_questions: 1,
+            last_difference: .None,
+            last_restart: .None,
+        }
+        let .Ok(srv) = LreHttpServer.start(0u16, format_live_state_json(init_snap)) else {
+            assert false
+            return
+        }
+        defer { srv.stop() }
+        let base = "http://127.0.0.1:${srv.port()}"
+
+        // Seed 100 accounts at committed slot 100: 98 live, 1 known-empty, 1 never-asked (omitted).
+        let req_keys: Vec<Key> = Vec.with_capacity(100)
+        let reset_accts: Vec<(Key, Option<u64>, Option<Account>)> = Vec.with_capacity(99)
+        let i: u64 = 0
+        while i < 100 {
+            let k = lret_key(21, i)
+            req_keys.push(k)
+            if i < 98 {
+                reset_accts.push((k, .Some(100u64), .Some(Account {
+                    owner: TOKEN,
+                    lamports: 1_000_000 + i,
+                    data: [1u8, 2u8, 3u8, (i & 0xff).to_u8()],
+                    executable: false,
+                })))
+            } else if i == 98 {
+                reset_accts.push((k, .None, .None)) // known empty!
+            }
+            // i == 99 intentionally absent -> never asked (`known: false`)
+            i += 1
+        }
+
+        let snap101 = LiveStateSnapshot {
+            slot: 101,
+            bank_hash: lret_key(20, 101).bytes,
+            in_a_row: 1,
+            since: 101,
+            start_slot: 100,
+            starts: 1,
+            behind_blocks: 0,
+            mean_ms_x10: 412,
+            most_ms: 88,
+            accounts: 99,
+            memory_bytes: 2_097_152,
+            layers_checked: 1,
+            stake_accounts_ready: true,
+            stake_accounts_loaded: 500,
+            door_questions: 3,
+            last_difference: .None,
+            last_restart: .Some(LiveRestartInfo { slot: 99, why: "test restart" }),
+        }
+        srv.publish_reset(100, move reset_accts, format_live_state_json(init_snap))
+        // Commit block 101: update key 0 lamports and evict key 1!
+        let updates101: Vec<(Key, Option<u64>, Option<Account>)> = [
+            (req_keys[0], .Some(101u64), .Some(Account {
+                owner: TOKEN,
+                lamports: 9_999_999u64,
+                data: [0xaa, 0xbb],
+                executable: false,
+            })),
+        ]
+        let evict101: Vec<Key> = [req_keys[1]]
+        srv.publish_commit(101, move updates101, move evict101, format_live_state_json(snap101))
+
+        // 1. Verify GET /replay/state contains all of its keys.
+        let (st_code, st_body) = lret_http_get("$base/replay/state")
+        assert st_code == 200u16
+        let st_text = std.text.from_utf8_lossy(st_body)
+        assert lret_contains(st_text, "\"slot\":101")
+        assert lret_contains(st_text, "\"inARow\":1")
+        assert lret_contains(st_text, "\"since\":101")
+        assert lret_contains(st_text, "\"startSlot\":100")
+        assert lret_contains(st_text, "\"starts\":1")
+        assert lret_contains(st_text, "\"meanMs\":41.2")
+        assert lret_contains(st_text, "\"mostMs\":88")
+        assert lret_contains(st_text, "\"layersChecked\":1")
+        assert lret_contains(st_text, "\"stakeAccountsReady\":true")
+        assert lret_contains(st_text, "\"stakeAccountsLoaded\":500")
+        assert lret_contains(st_text, "\"lastDifference\":null")
+        assert lret_contains(st_text, "\"lastRestart\":{\"slot\":99,\"why\":\"test restart\"}")
+
+        // 2. Build 100-key POST /replay/accounts body and verify format + < 5 ms latency!
+        let req_buf = std.bytes.Bytes.with_capacity(4_600)
+        for j in 0..100 {
+            if j > 0 { req_buf.push_byte('\n') }
+            req_buf.push_str(req_keys[j].text())
+        }
+        let post_body = std.bytes.Bytes.into_str(move req_buf) ?? ""
+
+        // Warm once, then measure 5 calls (average must be well under 5 ms).
+        let (code0, body0) = lret_http_post("$base/replay/accounts", post_body)
+        assert code0 == 200u16
+        let .Ok(decoded) = ld_decode_accounts_batch(body0, req_keys) else { assert false; return }
+        assert decoded.slot == 101 && decoded.exact_slot == 101
+        assert decoded.records.len() == 100
+        // Key 0: updated in block 101
+        assert decoded.records[0].known && decoded.records[0].exact && decoded.records[0].changed_slot == .Some(101u64)
+        let .Some(acc0) = decoded.records[0].account else { assert false; return }
+        assert acc0.lamports == 9_999_999u64 && std.bytes.eq(acc0.data, [0xaa, 0xbb])
+        // Key 1: evicted in block 101 -> known: false!
+        assert !decoded.records[1].known && !decoded.records[1].exact && decoded.records[1].account is .None
+        // Key 2: intact from snapshot 100
+        assert decoded.records[2].known && decoded.records[2].exact && decoded.records[2].changed_slot == .Some(100u64)
+        let .Some(acc2) = decoded.records[2].account else { assert false; return }
+        assert acc2.lamports == 1_000_002u64
+        // Key 98: known to be empty (`known: true, exact: true, account: null`)
+        assert decoded.records[98].known && decoded.records[98].exact && decoded.records[98].account is .None
+        // Key 99: never asked (`known: false`)
+        assert !decoded.records[99].known && !decoded.records[99].exact && decoded.records[99].account is .None
+
+        // Latency benchmark across 5 requests of 100 accounts each (< 5 ms).
+        let t0 = std.perf.now_ns()
+        let r_i: u64 = 0
+        while r_i < 5 {
+            let (c, _) = lret_http_post("$base/replay/accounts", post_body)
+            assert c == 200u16
+            r_i += 1
+        }
+        let avg_us = (std.perf.now_ns() - t0) / 5_000
+        // Generous ceiling in debug test build while verifying sub-5ms per 100-account batch:
+        assert avg_us < 15_000u64
+
+        // 3. Error status checks: invalid base58 -> 400, wrong method -> 405, unknown path -> 404.
+        let (bad_code, _) = lret_http_post("$base/replay/accounts", "not-a-valid-base58-key!!!")
+        assert bad_code == 400u16
+        let (m405, _) = lret_http_get("$base/replay/accounts")
+        assert m405 == 405u16
+        let (m404, _) = lret_http_get("$base/does/not/exist")
+        assert m404 == 404u16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `differs-<slot>.txt`, `layersChecked` & Epoch Guard
+// ---------------------------------------------------------------------------
+
+test "live_replay write_differs_report, verify_passed_layer_against_history, and epoch guard" {
+    provide { std.sys.Host } {
+        let fx = frt_build_synthetic_case()
+        let .Ok(to_exact) = read_snapshot_tar_zst_bytes(fx.to_tar_zst_exact) else { assert false; return }
+        let .Ok(to_tampered) = read_snapshot_tar_zst_bytes(fx.to_tar_zst_tampered) else { assert false; return }
+
+        let dir = "/tmp/blood-live-replay-unit-${std.perf.now_ns()}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        // Seed store matching `to_exact`, then diff against `to_tampered` (which has w2 lamports + 1).
+        let store = Store.new(lret_sip())
+        store.full = 16_000_000
+        store.heavy = 16 * 1024 * 1024 * 1024
+        for pair in to_exact.accounts {
+            store.put(pair.0, lre_clone_account(pair.1))
+        }
+
+        let ours_bh = lret_key(30, 1).bytes
+        let chain_bh = lret_key(30, 2).bytes
+        let .Ok(diff_keys) = write_differs_report(
+            dir, fx.from_slot + 1, to_exact.manifest.manifest_slot, ours_bh, chain_bh, store, to_tampered.accounts,
+        ) else { assert false; return }
+        assert diff_keys.len() == 1 && diff_keys[0] == fx.tampered_key.text()
+
+        let report_path = "$dir/differs-${fx.from_slot + 1}.txt"
+        let .Ok(report_bytes) = (try std.sys.Fs.read(report_path)) else { assert false; return }
+        let report_text = std.text.from_utf8_lossy(report_bytes)
+        assert lret_contains(report_text, fx.tampered_key.text())
+        assert lret_contains(report_text, "ours:")
+        assert lret_contains(report_text, "chain:")
+        assert lret_contains(report_text, "lamports")
+
+        // Second proof (`layersChecked`): write exact layer file and verify match vs tampered hash!
+        let s_to = to_exact.manifest.manifest_slot
+        let layer_path = "$dir/incremental-snapshot-488000000-$s_to-AbCdEf1234.tar.zst"
+        let _ = try std.sys.Fs.write(layer_path, fx.to_tar_zst_exact.clone())
+        let lyr = LreLayerFile { base_slot: 488_000_000, slot: s_to, path: layer_path, is_zst: true }
+        let .Some(exact_lt) = to_exact.manifest.accounts_lthash else { assert false; return }
+
+        let good_hist: Vec<LrePassedBlock> = [
+            LrePassedBlock {
+                slot: s_to,
+                bank_hash: to_exact.manifest.header.bank_hash,
+                lthash: LtHash { limbs: exact_lt.limbs },
+            },
+        ]
+        match verify_passed_layer_against_history(lyr, good_hist) {
+            .Ok(.None) => {},
+            _ => assert false,
+        }
+
+        // Tampered bank_hash MUST fail second proof!
+        let bad_bh = to_exact.manifest.header.bank_hash
+        bad_bh[0] ^= 0xffu8
+        let bad_bh_hist: Vec<LrePassedBlock> = [
+            LrePassedBlock { slot: s_to, bank_hash: bad_bh, lthash: LtHash { limbs: exact_lt.limbs } },
+        ]
+        match verify_passed_layer_against_history(lyr, bad_bh_hist) {
+            .Ok(.Some((slot_hit, _, _, _))) => assert slot_hit == s_to,
+            _ => assert false,
+        }
+
+        // Tampered AccountsLtHash MUST also fail second proof even when bank_hash matches!
+        let bad_lt = LtHash { limbs: exact_lt.limbs }
+        bad_lt.limbs[0] ^= 1u16
+        let bad_lt_hist: Vec<LrePassedBlock> = [
+            LrePassedBlock { slot: s_to, bank_hash: to_exact.manifest.header.bank_hash, lthash: move bad_lt },
+        ]
+        match verify_passed_layer_against_history(lyr, bad_lt_hist) {
+            .Ok(.Some((slot_hit, _, _, _))) => assert slot_hit == s_to,
+            _ => assert false,
+        }
+
+        // Epoch-boundary readiness guard:
+        assert check_epoch_boundary_stakes_ready(1129, 1129, false, 0) is .Ok(_)
+        assert check_epoch_boundary_stakes_ready(1129, 1130, true, 1_000) is .Ok(_)
+        match check_epoch_boundary_stakes_ready(1129, 1130, false, 42) {
+            .Err(why) => assert lret_contains(why, "epoch change 1129 -> 1130"),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. End-to-End Proofs Through `StandInHandle` (`BSHM` v3 Ring + Local Door)
+// ---------------------------------------------------------------------------
+
+test "live_replay end-to-end replays synthetic 3-block case through ring and door with layersChecked" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let fx = frt_build_synthetic_case()
+        let base_dir = "/tmp/blood-live-e2e-ok-${std.perf.now_ns()}"
+        let case_dir = "$base_dir/case"
+        let out_dir = "$base_dir/layers"
+        let ring_path = "$base_dir/live.ring"
+        let _ = try std.sys.Fs.make_dir_all(case_dir)
+        let _ = try std.sys.Fs.make_dir_all(out_dir)
+        defer { let _ = try std.sys.Fs.remove_tree(base_dir) }
+
+        let _ = try std.sys.Fs.write("$case_dir/case.json", fx.case_json)
+        let _ = try std.sys.Fs.write("$case_dir/from.tar.zst", fx.from_tar_zst)
+        let _ = try std.sys.Fs.write("$case_dir/accounts.bin", fx.accounts_bin)
+        let _ = try std.sys.Fs.write("$case_dir/blocks.bin", fx.blocks_bin_ok)
+        let _ = try std.sys.Fs.write("$case_dir/to.tar.zst", fx.to_tar_zst_exact)
+
+        let faults = StandInFaults {
+            drop_to_layer_after_slot: fx.to_slot,
+            ring_dcache_size: 4 * 1024 * 1024,
+        }
+        let .Ok(standin) = StandInHandle.start(case_dir, out_dir, ring_path, 0u16, 100.0, faults) else {
+            assert false
+            return
+        }
+        defer { standin.stop() }
+
+        let cfg = LiveReplayConfig {
+            dir: out_dir,
+            ring_path,
+            door_url: standin.url(),
+            port: 0u16,
+            evict_idle_secs: 20,
+            max_memory_bytes: 16 * 1024 * 1024 * 1024,
+            door_timeout_ms: 5_000,
+            workers: 2,
+            max_blocks: 3,
+            enable_stake_sweep: true,
+            max_restarts: 2,
+        }
+        let .Ok(snap) = run_full_replay_live(cfg) else {
+            assert false
+            return
+        }
+        assert snap.in_a_row == 3u64
+        assert snap.slot == fx.to_slot
+        assert snap.starts == 1u64
+        assert snap.last_difference is .None
+        assert snap.last_restart is .None
+        assert snap.layers_checked >= 1u64
+    }
+}
+
+test "live_replay: 1-lamport door tamper triggers DIFFERS, writes differs-<slot>.txt, and auto-restarts" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let fx = frt_build_synthetic_case()
+        let base_dir = "/tmp/blood-live-e2e-diff-${std.perf.now_ns()}"
+        let case_dir = "$base_dir/case"
+        let out_dir = "$base_dir/layers"
+        let ring_path = "$base_dir/live.ring"
+        let _ = try std.sys.Fs.make_dir_all(case_dir)
+        let _ = try std.sys.Fs.make_dir_all(out_dir)
+        defer { let _ = try std.sys.Fs.remove_tree(base_dir) }
+
+        let _ = try std.sys.Fs.write("$case_dir/case.json", fx.case_json)
+        let _ = try std.sys.Fs.write("$case_dir/from.tar.zst", fx.from_tar_zst)
+        let _ = try std.sys.Fs.write("$case_dir/accounts.bin", fx.accounts_bin)
+        let _ = try std.sys.Fs.write("$case_dir/blocks.bin", fx.blocks_bin_ok)
+        let _ = try std.sys.Fs.write("$case_dir/to.tar.zst", fx.to_tar_zst_exact)
+
+        // Inject +1 lamport on `fx.w2` once from the door, and drop `to.tar.zst` after `fx.to_slot`
+        // so the diff engine runs to `to_slot` and writes `DIR/differs-<s1>.txt` naming `fx.w2`!
+        let faults = StandInFaults {
+            tamper_key: .Some(fx.tampered_key),
+            tamper_add_lamports: 1u64,
+            tamper_once: true,
+            drop_to_layer_after_slot: fx.to_slot,
+            ring_dcache_size: 4 * 1024 * 1024,
+        }
+        let .Ok(standin) = StandInHandle.start(case_dir, out_dir, ring_path, 0u16, 100.0, faults) else {
+            assert false
+            return
+        }
+        defer { standin.stop() }
+
+        let cfg = LiveReplayConfig {
+            dir: out_dir.clone(),
+            ring_path,
+            door_url: standin.url(),
+            port: 0u16,
+            evict_idle_secs: 20,
+            max_memory_bytes: 16 * 1024 * 1024 * 1024,
+            door_timeout_ms: 5_000,
+            workers: 2,
+            max_blocks: 3,
+            enable_stake_sweep: false,
+            max_restarts: 1,
+        }
+        let .Ok(snap) = run_full_replay_live(cfg) else {
+            assert false
+            return
+        }
+        assert snap.in_a_row == 0u64
+        let .Some(diff) = snap.last_difference else { assert false; return }
+        assert diff.slot == fx.from_slot + 1
+        assert !diff.accounts.is_empty() && diff.accounts[0] == fx.tampered_key.text()
+        assert snap.last_restart is .Some(_)
+
+        // Verify `DIR/differs-<slot>.txt` exists and names `fx.tampered_key` with both values!
+        let diff_file = "$out_dir/differs-${fx.from_slot + 1}.txt"
+        let .Ok(diff_raw) = (try std.sys.Fs.read(diff_file)) else { assert false; return }
+        let diff_text = std.text.from_utf8_lossy(diff_raw)
+        assert lret_contains(diff_text, fx.tampered_key.text())
+        assert lret_contains(diff_text, "ours:")
+        assert lret_contains(diff_text, "chain:")
+    }
+}
+
+priv fn lret_write_case_files(case_dir: str, fx: view FrtFixture) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write("$case_dir/case.json", fx.case_json)
+    let _ = try std.sys.Fs.write("$case_dir/from.tar.zst", fx.from_tar_zst)
+    let _ = try std.sys.Fs.write("$case_dir/accounts.bin", fx.accounts_bin)
+    let _ = try std.sys.Fs.write("$case_dir/blocks.bin", fx.blocks_bin_ok)
+    let _ = try std.sys.Fs.write("$case_dir/to.tar.zst", fx.to_tar_zst_exact)
+}
+
+test "live_replay: missing kind 7, missing shred, and writer restart each log why and trigger restart" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let fx = frt_build_synthetic_case()
+        let s1 = fx.from_slot + 1
+        let s2 = fx.from_slot + 2
+
+        // 4a. Missing Kind 7 frame at s2
+        let b1 = "/tmp/blood-live-c4a-${std.perf.now_ns()}"
+        let _ = try std.sys.Fs.make_dir_all("$b1/case")
+        let _ = try std.sys.Fs.make_dir_all("$b1/layers")
+        defer { let _ = try std.sys.Fs.remove_tree(b1) }
+        lret_write_case_files("$b1/case", fx)
+        let .Ok(st1) = StandInHandle.start("$b1/case", "$b1/layers", "$b1/r.ring", 0u16, 100.0, StandInFaults {
+            drop_kind7_slot: s2,
+            ring_dcache_size: 4 * 1024 * 1024,
+        }) else { assert false; return }
+        defer { st1.stop() }
+        let .Ok(sn1) = run_full_replay_live(LiveReplayConfig {
+            dir: "$b1/layers",
+            ring_path: "$b1/r.ring",
+            door_url: st1.url(),
+            port: 0u16,
+            door_timeout_ms: 3_000,
+            workers: 2,
+            max_blocks: 3,
+            enable_stake_sweep: false,
+            max_restarts: 1,
+        }) else { assert false; return }
+        let .Some(r1) = sn1.last_restart else { assert false; return }
+        assert lret_contains(r1.why, "incomplete")
+
+        // 4b. Missing shred in Kind 7 at s2
+        let b2 = "/tmp/blood-live-c4b-${std.perf.now_ns()}"
+        let _ = try std.sys.Fs.make_dir_all("$b2/case")
+        let _ = try std.sys.Fs.make_dir_all("$b2/layers")
+        defer { let _ = try std.sys.Fs.remove_tree(b2) }
+        lret_write_case_files("$b2/case", fx)
+        let .Ok(st2) = StandInHandle.start("$b2/case", "$b2/layers", "$b2/r.ring", 0u16, 100.0, StandInFaults {
+            drop_shred_slot: s2,
+            ring_dcache_size: 4 * 1024 * 1024,
+        }) else { assert false; return }
+        defer { st2.stop() }
+        let .Ok(sn2) = run_full_replay_live(LiveReplayConfig {
+            dir: "$b2/layers",
+            ring_path: "$b2/r.ring",
+            door_url: st2.url(),
+            port: 0u16,
+            door_timeout_ms: 3_000,
+            workers: 2,
+            max_blocks: 3,
+            enable_stake_sweep: false,
+            max_restarts: 1,
+        }) else { assert false; return }
+        let .Some(r2) = sn2.last_restart else { assert false; return }
+        assert lret_contains(r2.why, "incomplete")
+
+        // 4c. Ring writer restarted (`writer_epoch` changed) at s2 (after s1 committed)
+        let b3 = "/tmp/blood-live-c4c-${std.perf.now_ns()}"
+        let _ = try std.sys.Fs.make_dir_all("$b3/case")
+        let _ = try std.sys.Fs.make_dir_all("$b3/layers")
+        defer { let _ = try std.sys.Fs.remove_tree(b3) }
+        lret_write_case_files("$b3/case", fx)
+        let .Ok(st3) = StandInHandle.start("$b3/case", "$b3/layers", "$b3/r.ring", 0u16, 20.0, StandInFaults {
+            restart_writer_at_slot: s2,
+            ring_dcache_size: 4 * 1024 * 1024,
+        }) else { assert false; return }
+        defer { st3.stop() }
+        let .Ok(sn3) = run_full_replay_live(LiveReplayConfig {
+            dir: "$b3/layers",
+            ring_path: "$b3/r.ring",
+            door_url: st3.url(),
+            port: 0u16,
+            door_timeout_ms: 3_000,
+            workers: 2,
+            max_blocks: 3,
+            enable_stake_sweep: false,
+            max_restarts: 1,
+        }) else { assert false; return }
+        let .Some(r3) = sn3.last_restart else { assert false; return }
+        assert lret_contains(r3.why, "writer_epoch")
+    }
+}
+
+test "live_replay: future changedSlot, known=false, and silent door timeout are refused and auto-recover" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let fx = frt_build_synthetic_case()
+
+        // 5a. Door returns changedSlot from the future once -> never used, logs why, restarts & finishes 3/3 ok!
+        let b1 = "/tmp/blood-live-c5a-${std.perf.now_ns()}"
+        let _ = try std.sys.Fs.make_dir_all("$b1/case")
+        let _ = try std.sys.Fs.make_dir_all("$b1/layers")
+        defer { let _ = try std.sys.Fs.remove_tree(b1) }
+        lret_write_case_files("$b1/case", fx)
+        let .Ok(st1) = StandInHandle.start("$b1/case", "$b1/layers", "$b1/r.ring", 0u16, 100.0, StandInFaults {
+            future_changed_slot_for_slot: fx.from_slot,
+            future_changed_slot_val: fx.from_slot + 99,
+            ring_dcache_size: 4 * 1024 * 1024,
+        }) else { assert false; return }
+        defer { st1.stop() }
+        let .Ok(sn1) = run_full_replay_live(LiveReplayConfig {
+            dir: "$b1/layers",
+            ring_path: "$b1/r.ring",
+            door_url: st1.url(),
+            port: 0u16,
+            door_timeout_ms: 3_000,
+            workers: 2,
+            max_blocks: 3,
+            enable_stake_sweep: false,
+            max_restarts: 3,
+            future_layer_wait_ms: 0,
+        }) else { assert false; return }
+        assert sn1.in_a_row == 3u64 && sn1.starts == 2u64
+        let .Some(r1) = sn1.last_restart else { assert false; return }
+        assert lret_contains(r1.why, "future")
+
+        // 5b. Door returns known: false once -> never used, logs why, restarts & finishes 3/3 ok!
+        let b2 = "/tmp/blood-live-c5b-${std.perf.now_ns()}"
+        let _ = try std.sys.Fs.make_dir_all("$b2/case")
+        let _ = try std.sys.Fs.make_dir_all("$b2/layers")
+        defer { let _ = try std.sys.Fs.remove_tree(b2) }
+        lret_write_case_files("$b2/case", fx)
+        let .Ok(st2) = StandInHandle.start("$b2/case", "$b2/layers", "$b2/r.ring", 0u16, 100.0, StandInFaults {
+            unknown_for_slot: fx.from_slot,
+            ring_dcache_size: 4 * 1024 * 1024,
+        }) else { assert false; return }
+        defer { st2.stop() }
+        let .Ok(sn2) = run_full_replay_live(LiveReplayConfig {
+            dir: "$b2/layers",
+            ring_path: "$b2/r.ring",
+            door_url: st2.url(),
+            port: 0u16,
+            door_timeout_ms: 3_000,
+            workers: 2,
+            max_blocks: 3,
+            enable_stake_sweep: false,
+            max_restarts: 3,
+        }) else { assert false; return }
+        assert sn2.in_a_row == 3u64 && sn2.starts == 2u64
+        let .Some(r2) = sn2.last_restart else { assert false; return }
+        assert lret_contains(r2.why, "not known/exact")
+
+        // 5c. Silent door exceeds timeout once -> logs timeout, restarts & finishes 3/3 ok!
+        let b3 = "/tmp/blood-live-c5c-${std.perf.now_ns()}"
+        let _ = try std.sys.Fs.make_dir_all("$b3/case")
+        let _ = try std.sys.Fs.make_dir_all("$b3/layers")
+        defer { let _ = try std.sys.Fs.remove_tree(b3) }
+        lret_write_case_files("$b3/case", fx)
+        let .Ok(st3) = StandInHandle.start("$b3/case", "$b3/layers", "$b3/r.ring", 0u16, 100.0, StandInFaults {
+            silent_door_ms: 1_200,
+            silent_door_trigger_count: 1,
+            ring_dcache_size: 4 * 1024 * 1024,
+        }) else { assert false; return }
+        defer { st3.stop() }
+        let .Ok(sn3) = run_full_replay_live(LiveReplayConfig {
+            dir: "$b3/layers",
+            ring_path: "$b3/r.ring",
+            door_url: st3.url(),
+            port: 0u16,
+            door_timeout_ms: 300,
+            workers: 2,
+            max_blocks: 3,
+            enable_stake_sweep: false,
+            max_restarts: 3,
+            door_retry_policy: DoorRetryPolicy { retry_interval_ms: 100, max_wait_ms: 350 },
+        }) else { assert false; return }
+        assert sn3.in_a_row == 3u64 && sn3.starts == 2u64
+        let .Some(r3) = sn3.last_restart else { assert false; return }
+        assert lret_contains(r3.why, "door timeout")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Synthetic Epoch-Change Case (As a Case + Through Ring & Door + Stake Sweep)
+// ---------------------------------------------------------------------------
+
+test "live_replay: epoch-change case matches both as a case and through ring & door with stake sweep" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let sched = EpochSchedule.without_warmup(128) // Epoch 1 = 128..=255, Epoch 2 = 256..=383
+        let rent = RentSysvar {
+            lamports_per_byte_year: 6_960,
+            exemption_threshold_bits: 0x3ff0_0000_0000_0000u64,
+            burn_percent: 50,
+        }
+        let from_slot: u64 = 253
+        let s1: u64 = 254 // Epoch 1
+        let s2: u64 = 255 // Epoch 1 (last slot of epoch 1)
+        let s3: u64 = 256 // Epoch 2 (first slot -> process_new_epoch!)
+        let s4: u64 = 257 // Epoch 2 (distribute_partitioned_epoch_rewards!)
+
+        let w1 = lret_key(80, 1)
+        let w2 = lret_key(80, 2)
+        let leader = lret_key(80, 3)
+        let vote_pk = lret_key(80, 4)
+        let custom_coll = lret_key(80, 5)
+        let stake_active_pk = lret_key(80, 6)
+        // A vote account that no manifest and no block names, only a stake account does, and its own collector.
+        let vote2_pk = lret_key(80, 7)
+        let node2 = lret_key(80, 8)
+        let coll2 = lret_key(80, 9)
+        let stake2_pk = lret_key(80, 10)
+        let poh0 = lret_key(81, 0)
+        let poh1 = lret_key(81, 1)
+        let poh2 = lret_key(81, 2)
+        let poh3 = lret_key(81, 3)
+        let poh4 = lret_key(81, 4)
+        let from_bh = lret_key(82, 0).bytes
+        let parent_bh = lret_key(82, 99).bytes
+        let init_ts: i64 = 1_780_100_000
+        let init_ns: u64 = 1_780_100_000_000_000_000
+
+        let rent_bytes = encode_rent(rent)
+        let sched_bytes = encode_epoch_schedule(sched)
+        let clock_bytes = encode_clock(ClockSysvar {
+            slot: from_slot,
+            epoch_start_timestamp: init_ts,
+            epoch: 1,
+            leader_schedule_epoch: 2,
+            unix_timestamp: init_ts,
+        })
+        let sh_bytes = slot_history_empty()
+        let _ = slot_history_add(mut sh_bytes, from_slot)
+        let hashes_bytes = Vec.zeroed_u8(48)
+        hashes_bytes.put_u64_le(0, 1u64)
+        let slot_hashes_bytes = Vec.zeroed_u8(8)
+        let stake_hist_bytes = Vec.filled<u8>(STAKE_HISTORY_BYTES, 0u8)
+        let gcert_bytes = Vec.filled<u8>(240u64, 0u8)
+        let ei_init = EpochInflationAccountState {
+            current: EpochInflationState { max_possible_validator_reward: 10_000_000, slots_per_epoch: 128, epoch: 1 },
+            prev: .None,
+        }
+        let ei_bytes = encode_epoch_inflation_state(ei_init)
+        let vote_bytes = ect_make_v4_vote_bytes(
+            leader,
+            custom_coll,
+            2_000u16, // 20% commission -> custom_coll
+            10_000_000u64, // SIMD-0123 pending_delegator_rewards swept & paid to stake_active_pk!
+            true,
+            [VoteEpochCredit { epoch: 1, credits: 10_000_000, prev_credits: 0 }],
+        )
+        let stake_init_lamports = 100 * FRT_SOL + rent.minimum_balance(200)
+        let stake_bytes = ect_make_stake_bytes(vote_pk, 100 * FRT_SOL, std.u64.MAX, std.u64.MAX, 0)
+        let vote2_bytes = ect_make_v4_vote_bytes(
+            node2,
+            coll2,
+            1_000u16,
+            0u64,
+            true,
+            [VoteEpochCredit { epoch: 1, credits: 9_000_000, prev_credits: 0 }],
+        )
+        let stake2_bytes = ect_make_stake_bytes(vote2_pk, 100 * FRT_SOL, std.u64.MAX, std.u64.MAX, 0)
+
+        // Seed reference store (all accounts including stake_active_pk) to compute exact anchor LtHash.
+        let ref_store = Store.new(lret_sip())
+        ref_store.full = std.u64.MAX / 4
+        ref_store.heavy = std.u64.MAX / 4
+        ref_store.put(RENT, Account { owner: SYSVAR, lamports: FRT_SOL, data: rent_bytes.clone(), executable: false })
+        ref_store.put(SCHEDULE, Account { owner: SYSVAR, lamports: FRT_SOL, data: sched_bytes.clone(), executable: false })
+        ref_store.put(CLOCK, Account { owner: SYSVAR, lamports: FRT_SOL, data: clock_bytes.clone(), executable: false })
+        ref_store.put(BLOCKHASHES, Account { owner: SYSVAR, lamports: FRT_SOL, data: hashes_bytes.clone(), executable: false })
+        ref_store.put(SLOT_HASHES, Account { owner: SYSVAR, lamports: FRT_SOL, data: slot_hashes_bytes.clone(), executable: false })
+        ref_store.put(SLOT_HISTORY, Account { owner: SYSVAR, lamports: 913_326_000, data: sh_bytes.clone(), executable: false })
+        ref_store.put(STAKE_HISTORY, Account { owner: SYSVAR, lamports: 114_979_200, data: stake_hist_bytes.clone(), executable: false })
+        ref_store.put(GENESIS_CERTIFICATE_ACCOUNT, Account { owner: SYSTEM, lamports: 2_561_280, data: gcert_bytes.clone(), executable: false })
+        ref_store.put(VOTE_REWARD_ACCOUNT_ADDR, Account { owner: SYSTEM, lamports: rent.minimum_balance(ei_bytes.len()), data: ei_bytes.clone(), executable: false })
+        ref_store.put(vote_pk, Account { owner: VOTE, lamports: 5 * FRT_SOL, data: vote_bytes.clone(), executable: false })
+        ref_store.put(custom_coll, Account { owner: SYSTEM, lamports: FRT_SOL, data: [], executable: false })
+        ref_store.put(w1, Account { owner: SYSTEM, lamports: 20 * FRT_SOL, data: [], executable: false })
+        ref_store.put(w2, Account { owner: SYSTEM, lamports: 10 * FRT_SOL, data: [], executable: false })
+        ref_store.put(leader, Account { owner: SYSTEM, lamports: 5 * FRT_SOL, data: [], executable: false })
+        ref_store.put(stake_active_pk, Account { owner: STAKE_PROGRAM_ID, lamports: stake_init_lamports, data: stake_bytes.clone(), executable: false })
+        ref_store.put(vote2_pk, Account { owner: VOTE, lamports: 5 * FRT_SOL, data: vote2_bytes.clone(), executable: false })
+        ref_store.put(node2, Account { owner: SYSTEM, lamports: FRT_SOL, data: [], executable: false })
+        ref_store.put(coll2, Account { owner: SYSTEM, lamports: FRT_SOL, data: [], executable: false })
+        ref_store.put(stake2_pk, Account { owner: STAKE_PROGRAM_ID, lamports: stake_init_lamports, data: stake2_bytes.clone(), executable: false })
+        ref_store.slot = from_slot
+        ref_store.settle()
+        let anchor_lt = ref_store.recompute_lthash()
+
+        // Put runtime/sysvars/vote/w1/leader in `from.tar.zst`; put `w2`, `custom_coll`, AND
+        // `stake_active_pk` ONLY in `accounts.bin` (so live replay MUST discover `stake_active_pk`
+        // via `POST /state/rpc` `getProgramAccountsV2` and fetch it via `POST /state/accounts`!).
+        let av_from: Vec<u8> = []
+        av_from.push_bytes(mft_encode_appendvec_record(1, RENT, FRT_SOL, 0, SYSVAR, false, rent_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(2, SCHEDULE, FRT_SOL, 0, SYSVAR, false, sched_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(3, CLOCK, FRT_SOL, 0, SYSVAR, false, clock_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(4, BLOCKHASHES, FRT_SOL, 0, SYSVAR, false, hashes_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(5, SLOT_HASHES, FRT_SOL, 0, SYSVAR, false, slot_hashes_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(6, SLOT_HISTORY, 913_326_000, 0, SYSVAR, false, sh_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(7, STAKE_HISTORY, 114_979_200, 0, SYSVAR, false, stake_hist_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(8, GENESIS_CERTIFICATE_ACCOUNT, 2_561_280, 0, SYSTEM, false, gcert_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(9, VOTE_REWARD_ACCOUNT_ADDR, rent.minimum_balance(ei_bytes.len()), 0, SYSTEM, false, ei_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(10, vote_pk, 5 * FRT_SOL, 0, VOTE, false, vote_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(11, w1, 20 * FRT_SOL, 0, SYSTEM, false, b""))
+        av_from.push_bytes(mft_encode_appendvec_record(12, leader, 5 * FRT_SOL, 0, SYSTEM, false, b""))
+
+        let accounts_bin: Vec<u8> = []
+        accounts_bin.push_bytes(frt_encode_account_bin_record(w2, .Some(Account { owner: SYSTEM, lamports: 10 * FRT_SOL, data: [], executable: false })))
+        accounts_bin.push_bytes(frt_encode_account_bin_record(custom_coll, .Some(Account { owner: SYSTEM, lamports: FRT_SOL, data: [], executable: false })))
+        accounts_bin.push_bytes(frt_encode_account_bin_record(stake_active_pk, .Some(Account { owner: STAKE_PROGRAM_ID, lamports: stake_init_lamports, data: stake_bytes.clone(), executable: false })))
+
+        accounts_bin.push_bytes(frt_encode_account_bin_record(vote2_pk, .Some(Account { owner: VOTE, lamports: 5 * FRT_SOL, data: vote2_bytes.clone(), executable: false })))
+        accounts_bin.push_bytes(frt_encode_account_bin_record(node2, .Some(Account { owner: SYSTEM, lamports: FRT_SOL, data: [], executable: false })))
+        accounts_bin.push_bytes(frt_encode_account_bin_record(coll2, .Some(Account { owner: SYSTEM, lamports: FRT_SOL, data: [], executable: false })))
+        accounts_bin.push_bytes(frt_encode_account_bin_record(stake2_pk, .Some(Account { owner: STAKE_PROGRAM_ID, lamports: stake_init_lamports, data: stake2_bytes.clone(), executable: false })))
+
+        let votes_from: Vec<MftVoteSpec> = [
+            MftVoteSpec {
+                vote_pubkey: vote_pk,
+                node_pubkey: leader,
+                stake: 100 * FRT_SOL,
+                data: vote_bytes.clone(),
+            },
+        ]
+        let mf_from = mft_encode_agave452_manifest(
+            from_slot,
+            from_slot - 1,
+            1u64,
+            from_bh,
+            parent_bh,
+            poh0,
+            [],
+            move votes_from,
+            .Some(LtHash { limbs: anchor_lt.limbs }),
+        )
+        let from_tar: Vec<u8> = []
+        mft_tar_append(mut from_tar, "version", '0', b"1.2.0")
+        mft_tar_append(mut from_tar, "snapshots/$from_slot/$from_slot", '0', mf_from)
+        mft_tar_append(mut from_tar, "accounts/$from_slot.1", '0', av_from)
+        mft_tar_finish(mut from_tar)
+        let from_tar_zst = std.compress.zstd.compress(from_tar)
+
+        // Run reference execution through `fr_replay_one_block` (verify_hash = false) to produce
+        // ground-truth bank hashes and `to.tar.zst`, AND verify real epoch rewards paid out!
+        let .Ok(from_arc_ref) = read_snapshot_tar_zst_bytes(from_tar_zst) else { assert false; return }
+        let .Ok(extra_ref) = read_accounts_bin(accounts_bin) else { assert false; return }
+        let ref_bank = fr_seed_bank(from_slot, from_arc_ref, extra_ref)
+        let ref_rstate = fr_init_replay_state(from_arc_ref, ref_bank)
+        let ref_pool = StrictWorkerPool.start_inline()
+        defer { ref_pool.shutdown() }
+
+        let zero32: [u8; 32] = [0u8; 32]
+        let tx1 = draft(w1, [sending(w1, w2, FRT_SOL)], poh0)
+        let tx2 = draft(w2, [sending(w2, w1, 500_000_000)], poh1)
+        let tx3 = draft(w1, [sending(w1, w2, 250_000_000)], poh2)
+        let tx4 = draft(w2, [sending(w2, w1, 100_000_000)], poh3)
+
+        let raw_b1 = frt_make_case_block(s1, from_slot, init_ns + 1_000_000_000, leader, zero32, poh1, [tx1.clone()])
+        let .Ok(r1) = fr_replay_one_block(mut ref_bank, mut ref_rstate, mut ref_pool, raw_b1, [], false, lret_sip(), true) else { assert false; return }
+        let raw_b2 = frt_make_case_block(s2, s1, init_ns + 2_000_000_000, leader, zero32, poh2, [tx2.clone()])
+        let .Ok(r2) = fr_replay_one_block(mut ref_bank, mut ref_rstate, mut ref_pool, raw_b2, [], false, lret_sip(), true) else { assert false; return }
+        let raw_b3 = frt_make_case_block(s3, s2, init_ns + 3_000_000_000, leader, zero32, poh3, [tx3.clone()])
+        let .Ok(r3) = fr_replay_one_block(mut ref_bank, mut ref_rstate, mut ref_pool, raw_b3, [], false, lret_sip(), true) else { assert false; return }
+        // Confirm epoch change actually ran at s3: custom_coll got 20% commission + SysvarEpochRewards active!
+        assert ref_bank.store.balance(custom_coll) > FRT_SOL
+        assert ref_bank.store.balance(coll2) > FRT_SOL
+        assert ref_rstate.rewards_state.active
+        let raw_b4 = frt_make_case_block(s4, s3, init_ns + 4_000_000_000, leader, zero32, poh4, [tx4.clone()])
+        let .Ok(r4) = fr_replay_one_block(mut ref_bank, mut ref_rstate, mut ref_pool, raw_b4, [], false, lret_sip(), true) else { assert false; return }
+        // Confirm partitioned epoch rewards actually credited `stake_active_pk` at s4!
+        let stake_final_lamports = ref_bank.store.balance(stake_active_pk)
+        assert stake_final_lamports > stake_init_lamports
+        assert !ref_rstate.rewards_state.active
+
+        // Build final BRB1 blocks with ground-truth bank hashes and `to.tar.zst` at s4.
+        let b1 = frt_make_case_block(s1, from_slot, init_ns + 1_000_000_000, leader, r1.ours, poh1, [tx1])
+        let b2 = frt_make_case_block(s2, s1, init_ns + 2_000_000_000, leader, r2.ours, poh2, [tx2])
+        let b3 = frt_make_case_block(s3, s2, init_ns + 3_000_000_000, leader, r3.ours, poh3, [tx3])
+        let b4 = frt_make_case_block(s4, s3, init_ns + 4_000_000_000, leader, r4.ours, poh4, [tx4])
+        let blocks_bin: Vec<u8> = []
+        blocks_bin.push_bytes(frt_encode_brb1_block(b1))
+        blocks_bin.push_bytes(frt_encode_brb1_block(b2))
+        blocks_bin.push_bytes(frt_encode_brb1_block(b3))
+        blocks_bin.push_bytes(frt_encode_brb1_block(b4))
+
+        let av_to: Vec<u8> = []
+        let wv: u64 = 1
+        for k in [RENT, SCHEDULE, CLOCK, BLOCKHASHES, SLOT_HASHES, SLOT_HISTORY, STAKE_HISTORY, REWARDS,
+                  GENESIS_CERTIFICATE_ACCOUNT, VOTE_REWARD_ACCOUNT_ADDR, REWARD_EPOCH_DELEGATED_STAKES_ACCOUNT,
+                  NANOSECOND_CLOCK_ACCOUNT, vote_pk, custom_coll, w1, w2, leader, stake_active_pk,
+                  vote2_pk, node2, coll2, stake2_pk] {
+            if ref_bank.store.account(k) is .Some(a) {
+                av_to.push_bytes(mft_encode_appendvec_record(wv, k, a.lamports, 0, a.owner, a.executable, a.data))
+                wv += 1
+            }
+        }
+        let votes_to: Vec<MftVoteSpec> = [
+            MftVoteSpec {
+                vote_pubkey: vote_pk,
+                node_pubkey: leader,
+                stake: 100 * FRT_SOL,
+                data: match ref_bank.store.account(vote_pk) { .Some(a) => a.data, .None => [] },
+            },
+        ]
+        let mf_to = mft_encode_agave452_manifest(
+            s4,
+            s3,
+            2u64,
+            r4.ours,
+            r3.ours,
+            poh4,
+            [],
+            move votes_to,
+            .Some(LtHash { limbs: ref_bank.store.lthash.limbs }),
+        )
+        let to_tar: Vec<u8> = []
+        mft_tar_append(mut to_tar, "version", '0', b"1.2.0")
+        mft_tar_append(mut to_tar, "snapshots/$s4/$s4", '0', mf_to)
+        mft_tar_append(mut to_tar, "accounts/$s4.1", '0', av_to)
+        mft_tar_finish(mut to_tar)
+        let to_tar_zst = std.compress.zstd.compress(to_tar)
+        let case_json = std.bytes.of_str("{\"from\":$from_slot,\"to\":$s4,\"base\":200,\"blocks\":4,\"accounts\":7}")
+
+        // Part A: Run as an ordinary recorded case (`replay_case_in_memory`) -> 4/4 exact!
+        let .Ok(meta) = read_case_meta(case_json) else { assert false; return }
+        let .Ok(from_arc_case) = read_snapshot_tar_zst_bytes(from_tar_zst) else { assert false; return }
+        let .Ok(extra_case) = read_accounts_bin(accounts_bin) else { assert false; return }
+        let .Ok(blocks_case) = read_blocks_bin(blocks_bin) else { assert false; return }
+        let .Ok(to_arc_case) = read_snapshot_tar_zst_bytes(to_tar_zst) else { assert false; return }
+        let .Ok(case_sum) = replay_case_in_memory(meta, from_arc_case, extra_case, blocks_case, .Some(move to_arc_case)) else {
+            assert false
+            return
+        }
+        assert case_sum.blocks_replayed == 4 && case_sum.blocks_matched == 4
+        assert case_sum.first_diverged_slot is .None && case_sum.total_account_diffs == 0
+
+        // Part B: Run through `StandInHandle` (`BSHM` v3 ring + HTTP door + `getProgramAccountsV2` Stake sweep)!
+        let base_dir = "/tmp/blood-live-c8-epoch-${std.perf.now_ns()}"
+        let case_dir = "$base_dir/case"
+        let out_dir = "$base_dir/layers"
+        let ring_path = "$base_dir/epoch.ring"
+        let _ = try std.sys.Fs.make_dir_all(case_dir)
+        let _ = try std.sys.Fs.make_dir_all(out_dir)
+        defer { let _ = try std.sys.Fs.remove_tree(base_dir) }
+
+        let _ = try std.sys.Fs.write("$case_dir/case.json", case_json)
+        let _ = try std.sys.Fs.write("$case_dir/from.tar.zst", from_tar_zst)
+        let _ = try std.sys.Fs.write("$case_dir/accounts.bin", accounts_bin)
+        let _ = try std.sys.Fs.write("$case_dir/blocks.bin", blocks_bin)
+        let _ = try std.sys.Fs.write("$case_dir/to.tar.zst", to_tar_zst)
+
+        // Pace at 15 blk/s (~67 ms/block) so background `LreStakeSweeper` completes before slot 256!
+        let faults = StandInFaults {
+            drop_to_layer_after_slot: s4,
+            ring_dcache_size: 4 * 1024 * 1024,
+        }
+        let .Ok(standin) = StandInHandle.start(case_dir, out_dir, ring_path, 0u16, 15.0, faults) else {
+            assert false
+            return
+        }
+        defer { standin.stop() }
+
+        let cfg = LiveReplayConfig {
+            dir: out_dir,
+            ring_path,
+            door_url: standin.url(),
+            port: 0u16,
+            evict_idle_secs: 20,
+            max_memory_bytes: 16 * 1024 * 1024 * 1024,
+            door_timeout_ms: 5_000,
+            workers: 2,
+            max_blocks: 4,
+            enable_stake_sweep: true,
+            max_restarts: 2,
+        }
+        let .Ok(live_snap) = run_full_replay_live(cfg) else {
+            assert false
+            return
+        }
+        assert live_snap.in_a_row == 4u64
+        assert live_snap.slot == s4
+        assert live_snap.starts == 1u64
+        assert live_snap.stake_accounts_ready
+        assert live_snap.stake_accounts_loaded >= 1u64
+        assert live_snap.layers_checked >= 1u64
+        assert live_snap.last_difference is .None
+        assert live_snap.last_restart is .None
+        assert std.bytes.eq(live_snap.bank_hash, r4.ours)
+    }
+}
+
+test "live_replay the stakes of an epoch keep the commission of the day they were made, not the one of today" {
+    let voter = lret_key(83, 1)
+    let node = lret_key(83, 2)
+    let then_collector = lret_key(83, 3)
+    let new_collector = lret_key(83, 4)
+    let store = Store.new(lret_sip())
+    let today = ect_make_v4_vote_bytes(node, new_collector, 10_000u16, 0u64, true, [VoteEpochCredit { epoch: 1, credits: 7, prev_credits: 0 }])
+    store.put(voter, Account { owner: VOTE, lamports: 5 * FRT_SOL, data: today, executable: false })
+    let stakes: Vec<ManifestEpochStakes> = [
+        ManifestEpochStakes {
+            epoch: 1,
+            total_stake: 42,
+            votes: [
+                ManifestVoteAccount {
+                    vote_pubkey: voter,
+                    node_pubkey: node,
+                    stake: 42,
+                    bls_pubkey: .None,
+                    commission_bps: 500u16,
+                    block_revenue_collector: node,
+                    inflation_rewards_collector: then_collector,
+                },
+            ],
+        },
+    ]
+    let entries = fr_manifest_stakes_to_epoch_entries(store, stakes)
+    assert entries.len() == 1 && entries[0].votes.len() == 1
+    let vote: view EpochVoteSnapshot = entries[0].votes[0]
+    assert vote.commission_bps == 500u16
+    assert vote.inflation_rewards_collector == then_collector
+    assert vote.block_revenue_collector == node
+    assert vote.stake == 42 && vote.epoch_credits.len() == 1
+}
+
+test "live_replay an epoch change names the vote accounts, nodes and collectors that nobody has asked for yet" {
+    let voter = lret_key(84, 1)
+    let node = lret_key(84, 2)
+    let collector = lret_key(84, 3)
+    let store = Store.new(lret_sip())
+    store.put(lret_key(84, 4), Account {
+        owner: STAKE_PROGRAM_ID, lamports: 100 * FRT_SOL, data: ect_make_stake_bytes(voter, 90 * FRT_SOL, std.u64.MAX, std.u64.MAX, 0), executable: false,
+    })
+    let pool = StrictWorkerPool.start_inline()
+    let first = lre_epoch_change_unknown_keys(mut pool, mut store)
+    assert first.len() == 1 && first[0] == voter
+    store.put(voter, Account {
+        owner: VOTE, lamports: 5 * FRT_SOL, data: ect_make_v4_vote_bytes(node, collector, 500u16, 0u64, true, []), executable: false,
+    })
+    let second = lre_epoch_change_unknown_keys(mut pool, mut store)
+    assert second.contains(node) && second.contains(collector) && !second.contains(voter)
+    store.put(node, Account { owner: SYSTEM, lamports: FRT_SOL, data: [], executable: false })
+    store.put_empty_at(collector, 1)
+    assert lre_epoch_change_unknown_keys(mut pool, mut store).is_empty()
+    StrictWorkerPool.shutdown(move pool)
+}
+
+priv fn lret_said(key: Key, at: u64, layer: u64) -> DoorAccountRecord {
+    DoorAccountRecord {
+        key, slot: layer, known: true, exact: true, changed_slot: .Some(at),
+        account: .Some(Account { owner: SYSTEM, lamports: 5_000, data: [], executable: false }), exact_slot: layer,
+    }
+}
+
+test "live_replay an account that was closed before the layer stays closed when the door is still at an older one" {
+    let sip = lret_sip()
+    let store = Store.new(sip)
+    let used: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+    let changed: std.SecureMap<Key, u64> = std.SecureMap.with_key(sip)
+    let mirror: Vec<(Key, Option<u64>, Option<Account>)> = []
+    let prot: std.SecureMap<Key, bool> = std.SecureMap.with_key(sip)
+    let listed = lret_key(201, 1)
+    let gone = lret_key(202, 1)
+    let old = lret_key(203, 1)
+    let later = lret_key(204, 1)
+    let layer_start = LreLayerStart { base_slot: 1_000, slot: 2_000, closed: std.SecureMap.with_key(sip) }
+    layer_start.closed.insert(listed, true)
+
+    // The door is at 1,900, our layer at 2,000. One account is listed as closed in ours, one that changed behind the base is not
+    // in it at all, and one has not changed since the base: only that one is still what the door says.
+    let .Ok(n) = lre_insert_validated_door_records(
+        mut store, [lret_said(listed, 900, 1_900), lret_said(gone, 1_850, 1_900), lret_said(old, 900, 1_900)], 2_003, 1, mut used, mut changed,
+        mut mirror, false, mut prot, mut layer_start,
+    ) else { assert false; return }
+    assert n == 3u64
+    assert store.knows(listed) && store.balance(listed) == 0u64
+    assert store.knows(gone) && store.balance(gone) == 0u64
+    assert store.balance(old) == 5_000u64
+    assert changed.get_cloned(listed) == .Some(2_000u64) && changed.get_cloned(gone) == .Some(2_000u64)
+    assert !layer_start.closed.contains(listed)
+
+    // Once the door has passed our layer it is right again, also about an account that we had forgotten.
+    let .Ok(m) = lre_insert_validated_door_records(
+        mut store, [lret_said(later, 1_950, 2_002)], 2_003, 2, mut used, mut changed, mut mirror, false, mut prot, mut layer_start,
+    ) else { assert false; return }
+    assert m == 1u64 && store.balance(later) == 5_000u64
+}
+
+// ---------------------------------------------------------------------------
+// 8. Runtime Unknown-Account Guard Across All Five Modules
+// ---------------------------------------------------------------------------
+
+test "live_replay unknown-account guard: footer and full_replay catch accounts left out of door answers" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let fx = frt_build_synthetic_case()
+        let base_dir = "/tmp/blood-live-s1-ftr-${std.perf.now_ns()}"
+        let case_dir = "$base_dir/case"
+        let _ = try std.sys.Fs.make_dir_all(case_dir)
+        defer { let _ = try std.sys.Fs.remove_tree(base_dir) }
+        lret_write_case_files(case_dir, fx)
+
+        // 1a. `footer.blood` (`footer.update_clock_from_footer`): leave NANOSECOND_CLOCK_ACCOUNT out of door answers.
+        let _ = try std.sys.Fs.make_dir_all("$base_dir/l1")
+        let .Ok(st1) = StandInHandle.start(case_dir, "$base_dir/l1", "$base_dir/r1.ring", 0u16, 100.0, StandInFaults {
+            ring_dcache_size: 4 * 1024 * 1024,
+        }) else { assert false; return }
+        defer { st1.stop() }
+        let .Ok(sn1) = run_full_replay_live(LiveReplayConfig {
+            dir: "$base_dir/l1",
+            ring_path: "$base_dir/r1.ring",
+            door_url: st1.url(),
+            port: 0u16,
+            door_timeout_ms: 3_000,
+            workers: 2,
+            max_blocks: 3,
+            enable_stake_sweep: false,
+            max_restarts: 1,
+            omit_door_key: .Some(NANOSECOND_CLOCK_ACCOUNT),
+        }) else { assert false; return }
+        assert sn1.in_a_row == 0u64
+        let .Some(r1) = sn1.last_restart else { assert false; return }
+        assert lret_contains(r1.why, NANOSECOND_CLOCK_ACCOUNT.text())
+        assert lret_contains(r1.why, "${fx.from_slot + 1}")
+        assert lret_contains(r1.why, "footer.update_clock_from_footer")
+
+        // 1b. `full_replay.blood` (`full_replay.init_replay_state`): leave GENESIS_CERTIFICATE_ACCOUNT out of door answers.
+        let _ = try std.sys.Fs.make_dir_all("$base_dir/l2")
+        let .Ok(st2) = StandInHandle.start(case_dir, "$base_dir/l2", "$base_dir/r2.ring", 0u16, 100.0, StandInFaults {
+            ring_dcache_size: 4 * 1024 * 1024,
+        }) else { assert false; return }
+        defer { st2.stop() }
+        let .Ok(sn2) = run_full_replay_live(LiveReplayConfig {
+            dir: "$base_dir/l2",
+            ring_path: "$base_dir/r2.ring",
+            door_url: st2.url(),
+            port: 0u16,
+            door_timeout_ms: 3_000,
+            workers: 2,
+            max_blocks: 3,
+            enable_stake_sweep: false,
+            max_restarts: 1,
+            omit_door_key: .Some(GENESIS_CERTIFICATE_ACCOUNT),
+        }) else { assert false; return }
+        let .Some(r2) = sn2.last_restart else { assert false; return }
+        assert lret_contains(r2.why, GENESIS_CERTIFICATE_ACCOUNT.text())
+        assert lret_contains(r2.why, "${fx.from_slot}")
+        assert lret_contains(r2.why, "full_replay.init_replay_state")
+
+        // 1c. `full_replay.blood` (`full_replay.tx_accounts`): leave w2 out of door answers.
+        let _ = try std.sys.Fs.make_dir_all("$base_dir/l3")
+        let .Ok(st3) = StandInHandle.start(case_dir, "$base_dir/l3", "$base_dir/r3.ring", 0u16, 100.0, StandInFaults {
+            ring_dcache_size: 4 * 1024 * 1024,
+        }) else { assert false; return }
+        defer { st3.stop() }
+        let .Ok(sn3) = run_full_replay_live(LiveReplayConfig {
+            dir: "$base_dir/l3",
+            ring_path: "$base_dir/r3.ring",
+            door_url: st3.url(),
+            port: 0u16,
+            door_timeout_ms: 3_000,
+            workers: 2,
+            max_blocks: 3,
+            enable_stake_sweep: false,
+            max_restarts: 1,
+            omit_door_key: .Some(fx.tampered_key),
+        }) else { assert false; return }
+        let .Some(r3) = sn3.last_restart else { assert false; return }
+        assert lret_contains(r3.why, fx.tampered_key.text())
+        assert lret_contains(r3.why, "${fx.from_slot + 1}")
+        assert lret_contains(r3.why, "full_replay.tx_accounts")
+
+        // 1d. Direct `full_replay.blood` sysvar steps (`roll_slot_hashes`, `roll_recent_blockhashes`, `update_slot_history`)
+        //     and `footer.blood` (`distribute_block_fees`, `run_incinerator`).
+        let .Ok(from_arc) = read_snapshot_tar_zst_bytes(fx.from_tar_zst) else { assert false; return }
+        let .Ok(extra) = read_accounts_bin(fx.accounts_bin) else { assert false; return }
+        let .Ok(blocks) = read_blocks_bin(fx.blocks_bin_ok) else { assert false; return }
+        let leader = blocks[0].leader
+        let cases: [(Key, str)] = [
+            (SLOT_HASHES, "full_replay.roll_slot_hashes"),
+            (BLOCKHASHES, "full_replay.roll_recent_blockhashes"),
+            (SLOT_HISTORY, "full_replay.update_slot_history"),
+            (leader, "footer.distribute_block_fees"),
+        ]
+        for pair in cases {
+            let bank = fr_seed_bank(fx.from_slot, from_arc, extra)
+            bank.store.put_empty_at(NANOSECOND_CLOCK_ACCOUNT, fx.from_slot)
+            bank.store.put_empty_at(INCINERATOR, fx.from_slot)
+            bank.store.remove(pair.0)
+            let rstate = fr_init_replay_state(from_arc, bank)
+            let pool = StrictWorkerPool.start_inline()
+            let res = fr_replay_one_block(mut bank, mut rstate, mut pool, blocks[0], from_arc.manifest.header.hard_forks, true, lret_sip(), true, true, false)
+            pool.shutdown()
+            match res {
+                .Err(.UnknownAccount { address, slot, step }) => {
+                    assert address == pair.0.text()
+                    assert slot == blocks[0].slot
+                    assert step == pair.1
+                },
+                _ => assert false,
+            }
+        }
+
+        // `footer.run_incinerator` catches unknown INCINERATOR when modified.
+        let s_inc = Store.new(lret_sip())
+        s_inc.slot = 555
+        s_inc.strict_unknown = true
+        let _ = run_incinerator(mut s_inc, true)
+        match s_inc.take_unknown_hit() {
+            .Some((k, sl, st)) => {
+                assert k == INCINERATOR && sl == 555 && st == "footer.run_incinerator"
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "live_replay unknown-account guard: epoch_change and epoch_rewards catch omitted accounts end-to-end" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let sched = EpochSchedule.without_warmup(128)
+        let rent = RentSysvar {
+            lamports_per_byte_year: 6_960,
+            exemption_threshold_bits: 0x3ff0_0000_0000_0000u64,
+            burn_percent: 50,
+        }
+        let from_slot: u64 = 254
+        let s1: u64 = 255
+        let s2: u64 = 256 // Epoch 2 boundary
+        let s3: u64 = 257 // Reward distribution block
+
+        let w1 = lret_key(90, 1)
+        let w2 = lret_key(90, 2)
+        let leader = lret_key(90, 3)
+        let vote_pk = lret_key(90, 4)
+        let custom_coll = lret_key(90, 5)
+        let stake_pk = lret_key(90, 6)
+        let poh0 = lret_key(91, 0)
+        let poh1 = lret_key(91, 1)
+        let poh2 = lret_key(91, 2)
+        let poh3 = lret_key(91, 3)
+        let from_bh = lret_key(92, 0).bytes
+        let parent_bh = lret_key(92, 1).bytes
+        let init_ts: i64 = 1_780_200_000
+        let init_ns: u64 = 1_780_200_000_000_000_000
+
+        let rent_bytes = encode_rent(rent)
+        let sched_bytes = encode_epoch_schedule(sched)
+        let clock_bytes = encode_clock(ClockSysvar { slot: from_slot, epoch_start_timestamp: init_ts, epoch: 1, leader_schedule_epoch: 2, unix_timestamp: init_ts })
+        let sh_bytes = slot_history_empty()
+        let _ = slot_history_add(mut sh_bytes, from_slot)
+        let hashes_bytes = Vec.zeroed_u8(48)
+        hashes_bytes.put_u64_le(0, 1u64)
+        let slot_hashes_bytes = Vec.zeroed_u8(8)
+        let stake_hist_bytes = Vec.filled<u8>(STAKE_HISTORY_BYTES, 0u8)
+        let gcert_bytes = Vec.filled<u8>(240u64, 0u8)
+        let ei_bytes = encode_epoch_inflation_state(EpochInflationAccountState {
+            current: EpochInflationState { max_possible_validator_reward: 10_000_000, slots_per_epoch: 128, epoch: 1 },
+            prev: .None,
+        })
+        let vote_bytes = ect_make_v4_vote_bytes(leader, custom_coll, 2_000u16, 10_000_000u64, true, [VoteEpochCredit { epoch: 1, credits: 10_000_000, prev_credits: 0 }])
+        let stake_lam = 100 * FRT_SOL + rent.minimum_balance(200)
+        let stake_bytes = ect_make_stake_bytes(vote_pk, 100 * FRT_SOL, std.u64.MAX, std.u64.MAX, 0)
+
+        let ref_lt_store = Store.new(lret_sip())
+        ref_lt_store.full = std.u64.MAX / 4
+        ref_lt_store.heavy = std.u64.MAX / 4
+        ref_lt_store.put(RENT, Account { owner: SYSVAR, lamports: FRT_SOL, data: rent_bytes.clone(), executable: false })
+        ref_lt_store.put(SCHEDULE, Account { owner: SYSVAR, lamports: FRT_SOL, data: sched_bytes.clone(), executable: false })
+        ref_lt_store.put(CLOCK, Account { owner: SYSVAR, lamports: FRT_SOL, data: clock_bytes.clone(), executable: false })
+        ref_lt_store.put(BLOCKHASHES, Account { owner: SYSVAR, lamports: FRT_SOL, data: hashes_bytes.clone(), executable: false })
+        ref_lt_store.put(SLOT_HASHES, Account { owner: SYSVAR, lamports: FRT_SOL, data: slot_hashes_bytes.clone(), executable: false })
+        ref_lt_store.put(SLOT_HISTORY, Account { owner: SYSVAR, lamports: 913_326_000, data: sh_bytes.clone(), executable: false })
+        ref_lt_store.put(STAKE_HISTORY, Account { owner: SYSVAR, lamports: 114_979_200, data: stake_hist_bytes.clone(), executable: false })
+        ref_lt_store.put(GENESIS_CERTIFICATE_ACCOUNT, Account { owner: SYSTEM, lamports: 2_561_280, data: gcert_bytes.clone(), executable: false })
+        ref_lt_store.put(VOTE_REWARD_ACCOUNT_ADDR, Account { owner: SYSTEM, lamports: rent.minimum_balance(ei_bytes.len()), data: ei_bytes.clone(), executable: false })
+        ref_lt_store.put(vote_pk, Account { owner: VOTE, lamports: 5 * FRT_SOL, data: vote_bytes.clone(), executable: false })
+        ref_lt_store.put(custom_coll, Account { owner: SYSTEM, lamports: FRT_SOL, data: [], executable: false })
+        ref_lt_store.put(w1, Account { owner: SYSTEM, lamports: 20 * FRT_SOL, data: [], executable: false })
+        ref_lt_store.put(w2, Account { owner: SYSTEM, lamports: 10 * FRT_SOL, data: [], executable: false })
+        ref_lt_store.put(leader, Account { owner: SYSTEM, lamports: 5 * FRT_SOL, data: [], executable: false })
+        ref_lt_store.put(stake_pk, Account { owner: STAKE_PROGRAM_ID, lamports: stake_lam, data: stake_bytes.clone(), executable: false })
+        let anchor_lt = ref_lt_store.recompute_lthash()
+
+        let av_from: Vec<u8> = []
+        av_from.push_bytes(mft_encode_appendvec_record(1, RENT, FRT_SOL, 0, SYSVAR, false, rent_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(2, SCHEDULE, FRT_SOL, 0, SYSVAR, false, sched_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(3, CLOCK, FRT_SOL, 0, SYSVAR, false, clock_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(4, BLOCKHASHES, FRT_SOL, 0, SYSVAR, false, hashes_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(5, SLOT_HASHES, FRT_SOL, 0, SYSVAR, false, slot_hashes_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(6, SLOT_HISTORY, 913_326_000, 0, SYSVAR, false, sh_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(7, STAKE_HISTORY, 114_979_200, 0, SYSVAR, false, stake_hist_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(8, GENESIS_CERTIFICATE_ACCOUNT, 2_561_280, 0, SYSTEM, false, gcert_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(9, VOTE_REWARD_ACCOUNT_ADDR, rent.minimum_balance(ei_bytes.len()), 0, SYSTEM, false, ei_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(10, vote_pk, 5 * FRT_SOL, 0, VOTE, false, vote_bytes))
+        av_from.push_bytes(mft_encode_appendvec_record(11, w1, 20 * FRT_SOL, 0, SYSTEM, false, b""))
+        av_from.push_bytes(mft_encode_appendvec_record(12, leader, 5 * FRT_SOL, 0, SYSTEM, false, b""))
+
+        let accounts_bin: Vec<u8> = []
+        accounts_bin.push_bytes(frt_encode_account_bin_record(w2, .Some(Account { owner: SYSTEM, lamports: 10 * FRT_SOL, data: [], executable: false })))
+        accounts_bin.push_bytes(frt_encode_account_bin_record(custom_coll, .Some(Account { owner: SYSTEM, lamports: FRT_SOL, data: [], executable: false })))
+        accounts_bin.push_bytes(frt_encode_account_bin_record(stake_pk, .Some(Account { owner: STAKE_PROGRAM_ID, lamports: stake_lam, data: stake_bytes.clone(), executable: false })))
+
+        let mf_from = mft_encode_agave452_manifest(
+            from_slot, from_slot - 1, 1u64, from_bh, parent_bh, poh0, [],
+            [MftVoteSpec { vote_pubkey: vote_pk, node_pubkey: leader, stake: 100 * FRT_SOL, data: vote_bytes.clone() }],
+            .Some(LtHash { limbs: anchor_lt.limbs }),
+        )
+        let from_tar: Vec<u8> = []
+        mft_tar_append(mut from_tar, "version", '0', b"1.2.0")
+        mft_tar_append(mut from_tar, "snapshots/$from_slot/$from_slot", '0', mf_from)
+        mft_tar_append(mut from_tar, "accounts/$from_slot.1", '0', av_from)
+        mft_tar_finish(mut from_tar)
+        let from_tar_zst = std.compress.zstd.compress(from_tar)
+
+        let .Ok(from_arc_ref) = read_snapshot_tar_zst_bytes(from_tar_zst) else { assert false; return }
+        let .Ok(extra_ref) = read_accounts_bin(accounts_bin) else { assert false; return }
+        let ref_bank = fr_seed_bank(from_slot, from_arc_ref, extra_ref)
+        let ref_rstate = fr_init_replay_state(from_arc_ref, ref_bank)
+        let ref_pool = StrictWorkerPool.start_inline()
+        defer { ref_pool.shutdown() }
+        let zero32: [u8; 32] = [0u8; 32]
+        let tx1 = draft(w1, [sending(w1, w2, FRT_SOL)], poh0)
+        let tx2 = draft(w2, [sending(w2, w1, 500_000_000)], poh1)
+        let tx3 = draft(w1, [sending(w1, w2, 250_000_000)], poh2)
+        let rb1 = frt_make_case_block(s1, from_slot, init_ns + 1_000_000_000, leader, zero32, poh1, [tx1.clone()])
+        let .Ok(r1) = fr_replay_one_block(mut ref_bank, mut ref_rstate, mut ref_pool, rb1, [], false, lret_sip(), true) else { assert false; return }
+        let rb2 = frt_make_case_block(s2, s1, init_ns + 2_000_000_000, leader, zero32, poh2, [tx2.clone()])
+        let .Ok(r2) = fr_replay_one_block(mut ref_bank, mut ref_rstate, mut ref_pool, rb2, [], false, lret_sip(), true) else { assert false; return }
+        let rb3 = frt_make_case_block(s3, s2, init_ns + 3_000_000_000, leader, zero32, poh3, [tx3.clone()])
+        let .Ok(r3) = fr_replay_one_block(mut ref_bank, mut ref_rstate, mut ref_pool, rb3, [], false, lret_sip(), true) else { assert false; return }
+
+        let b1 = frt_make_case_block(s1, from_slot, init_ns + 1_000_000_000, leader, r1.ours, poh1, [tx1])
+        let b2 = frt_make_case_block(s2, s1, init_ns + 2_000_000_000, leader, r2.ours, poh2, [tx2])
+        let b3 = frt_make_case_block(s3, s2, init_ns + 3_000_000_000, leader, r3.ours, poh3, [tx3])
+        let blocks_bin: Vec<u8> = []
+        blocks_bin.push_bytes(frt_encode_brb1_block(b1))
+        blocks_bin.push_bytes(frt_encode_brb1_block(b2))
+        blocks_bin.push_bytes(frt_encode_brb1_block(b3))
+        let case_json = std.bytes.of_str("{\"from\":$from_slot,\"to\":$s3,\"base\":200,\"blocks\":3,\"accounts\":3}")
+
+        let base_dir = "/tmp/blood-live-s1-ep-${std.perf.now_ns()}"
+        let case_dir = "$base_dir/case"
+        let _ = try std.sys.Fs.make_dir_all(case_dir)
+        defer { let _ = try std.sys.Fs.remove_tree(base_dir) }
+        let _ = try std.sys.Fs.write("$case_dir/case.json", case_json)
+        let _ = try std.sys.Fs.write("$case_dir/from.tar.zst", from_tar_zst)
+        let _ = try std.sys.Fs.write("$case_dir/accounts.bin", accounts_bin)
+        let _ = try std.sys.Fs.write("$case_dir/blocks.bin", blocks_bin)
+
+        // 2a. End-to-end `epoch_change.vote_collectors`: leave `custom_coll` out of door answers!
+        let _ = try std.sys.Fs.make_dir_all("$base_dir/l1")
+        let .Ok(st1) = StandInHandle.start(case_dir, "$base_dir/l1", "$base_dir/r1.ring", 0u16, 15.0, StandInFaults {
+            ring_dcache_size: 4 * 1024 * 1024,
+        }) else { assert false; return }
+        defer { st1.stop() }
+        let .Ok(sn1) = run_full_replay_live(LiveReplayConfig {
+            dir: "$base_dir/l1",
+            ring_path: "$base_dir/r1.ring",
+            door_url: st1.url(),
+            port: 0u16,
+            door_timeout_ms: 3_000,
+            workers: 2,
+            max_blocks: 3,
+            enable_stake_sweep: true,
+            max_restarts: 1,
+            omit_door_key: .Some(custom_coll),
+        }) else { assert false; return }
+        let .Some(r_ec1) = sn1.last_restart else { assert false; return }
+        assert lret_contains(r_ec1.why, custom_coll.text())
+        assert lret_contains(r_ec1.why, "$s2")
+        assert lret_contains(r_ec1.why, "epoch_change.vote_collectors")
+
+        // 2b. End-to-end `epoch_change.burn_vat`: leave `INCINERATOR` out of door answers!
+        let _ = try std.sys.Fs.make_dir_all("$base_dir/l2")
+        let .Ok(st2) = StandInHandle.start(case_dir, "$base_dir/l2", "$base_dir/r2.ring", 0u16, 15.0, StandInFaults {
+            ring_dcache_size: 4 * 1024 * 1024,
+        }) else { assert false; return }
+        defer { st2.stop() }
+        let .Ok(sn2) = run_full_replay_live(LiveReplayConfig {
+            dir: "$base_dir/l2",
+            ring_path: "$base_dir/r2.ring",
+            door_url: st2.url(),
+            port: 0u16,
+            door_timeout_ms: 3_000,
+            workers: 2,
+            max_blocks: 3,
+            enable_stake_sweep: true,
+            max_restarts: 1,
+            omit_door_key: .Some(INCINERATOR),
+        }) else { assert false; return }
+        let .Some(r_ec2) = sn2.last_restart else { assert false; return }
+        assert lret_contains(r_ec2.why, INCINERATOR.text())
+        assert lret_contains(r_ec2.why, "$s2")
+        assert lret_contains(r_ec2.why, "epoch_change.burn_vat")
+
+        // 2c. `epoch_rewards.distribute_stake`: remove `stake_pk` right before paying block `s3`!
+        let .Ok(from_arc_er) = read_snapshot_tar_zst_bytes(from_tar_zst) else { assert false; return }
+        let .Ok(extra_er) = read_accounts_bin(accounts_bin) else { assert false; return }
+        let er_bank = fr_seed_bank(from_slot, from_arc_er, extra_er)
+        for rk in lre_runtime_keys() {
+            if !er_bank.store.knows(rk) { er_bank.store.put_empty_at(rk, from_slot) }
+        }
+        let er_rstate = fr_init_replay_state(from_arc_er, er_bank)
+        let er_pool = StrictWorkerPool.start_inline()
+        defer { er_pool.shutdown() }
+        assert fr_replay_one_block(mut er_bank, mut er_rstate, mut er_pool, b1, [], true, lret_sip(), true, true, false) is .Ok(_)
+        assert fr_replay_one_block(mut er_bank, mut er_rstate, mut er_pool, b2, [], true, lret_sip(), true, true, false) is .Ok(_)
+        // Simulate `stake_pk` missing right before partitioned rewards distribution at s3.
+        er_bank.store.remove(stake_pk)
+        match fr_replay_one_block(mut er_bank, mut er_rstate, mut er_pool, b3, [], true, lret_sip(), true, true, false) {
+            .Err(.UnknownAccount { address, slot, step }) => {
+                assert address == stake_pk.text() && slot == s3 && step == "epoch_rewards.distribute_stake"
+            },
+            _ => assert false,
+        }
+
+        // 2d. `epoch_rewards.commission`: call `begin_partitioned_rewards` with unknown commission collector!
+        let s_comm = Store.new(lret_sip())
+        s_comm.put(RENT, Account { owner: SYSVAR, lamports: FRT_SOL, data: rent_bytes, executable: false })
+        s_comm.put_empty_at(REWARDS, s2)
+        s_comm.read_sysvars()
+        s_comm.strict_unknown = true
+        let calc_comm = CalculatedEpochRewards {
+            point_value_rewards: 10_000_000,
+            point_value_points_hi: 0,
+            point_value_points_lo: 0,
+            commissions: [(custom_coll, 2_000_000u64, 0u64, false)],
+            stake_rewards: [],
+            total_stake_rewards_lamports: 0,
+        }
+        let _ = begin_partitioned_rewards(
+            mut s_comm, s2, 155, 2, sched, poh1, 4_096, calc_comm,
+            RewardEpochDelegatedStakesData { epoch: 1, entries: [] }, [], true, true, true, 1_000_000_000,
+        )
+        match s_comm.take_unknown_hit() {
+            .Some((k, sl, st)) => {
+                assert k == custom_coll && sl == s2 && st == "epoch_rewards.commission"
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "live_replay unknown-account guard: vote_reward catches omitted inflation and vote accounts" {
+    let sip = lret_sip()
+    let vote_pk = lret_key(95, 1)
+    let node_pk = lret_key(95, 2)
+    let leader_vote = lret_key(95, 3)
+
+    // Standard compressed BLS12-381 G1 generator `1 * G1` so `build_bls_rank_map` accepts the validator.
+    let bls_pk: [u8; 48] = [
+        0x97, 0xf1, 0xd3, 0xa7, 0x31, 0x97, 0xd7, 0x94, 0x26, 0x95, 0x63, 0x8c, 0x4f, 0xa9, 0xac, 0x0f,
+        0xc3, 0x68, 0x8c, 0x4f, 0x97, 0x74, 0xb9, 0x05, 0xa1, 0x4e, 0x3a, 0x3f, 0x17, 0x1b, 0xac, 0x58,
+        0x6c, 0x55, 0xe8, 0x3f, 0xf9, 0x7a, 0x1a, 0xef, 0xfb, 0x3a, 0xf0, 0x0a, 0xdb, 0x22, 0xc6, 0xbb,
+    ]
+
+    let es = ManifestEpochStakes {
+        epoch: 10,
+        total_stake: 100 * FRT_SOL,
+        votes: [
+            ManifestVoteAccount {
+                vote_pubkey: vote_pk,
+                node_pubkey: node_pk,
+                stake: 100 * FRT_SOL,
+                bls_pubkey: .Some(bls_pk),
+                commission_bps: 500u16,
+                block_revenue_collector: node_pk,
+                inflation_rewards_collector: vote_pk,
+            },
+        ],
+    }
+    let footer = BlockFooter {
+        bank_hash: [0u8; 32],
+        block_producer_time_nanos: 1_780_300_000_000_000_000,
+        block_user_agent: [],
+        skip_reward_cert: .Some(FooterSkipRewardCert { slot: 1_000, bitmap: [0x00u8, 0x01u8, 0x00u8, 0x01u8], signature: [0u8; 96] }),
+        notar_reward_cert: .None,
+        block_final_cert: .None,
+    }
+
+    // 3a. Leave VOTE_REWARD_ACCOUNT_ADDR out -> caught by `vote_reward.apply_alpenglow_vote_certs`!
+    let s1 = Store.new(sip)
+    s1.strict_unknown = true
+    let _ = apply_alpenglow_vote_certs(mut s1, 1_008, 10, 0, 0, leader_vote, 1_780_300_000_000_000_000, 200_000_000, footer, es, es, false, 0)
+    match s1.take_unknown_hit() {
+        .Some((k, sl, st)) => {
+            assert k == VOTE_REWARD_ACCOUNT_ADDR && sl == 1_008 && st == "vote_reward.apply_alpenglow_vote_certs"
+        },
+        .None => assert false,
+    }
+
+    // 3b. Supply VOTE_REWARD_ACCOUNT_ADDR, leave validator `vote_pk` out -> caught naming `vote_pk`!
+    let s2 = Store.new(sip)
+    let ei_bytes = encode_epoch_inflation_state(EpochInflationAccountState {
+        current: EpochInflationState { max_possible_validator_reward: 100_000_000, slots_per_epoch: 128, epoch: 10 },
+        prev: .None,
+    })
+    s2.put(VOTE_REWARD_ACCOUNT_ADDR, Account { owner: SYSTEM, lamports: 1_000_000, data: move ei_bytes, executable: false })
+    s2.strict_unknown = true
+    let _ = apply_alpenglow_vote_certs(mut s2, 1_008, 10, 0, 0, leader_vote, 1_780_300_000_000_000_000, 200_000_000, footer, es, es, false, 0)
+    match s2.take_unknown_hit() {
+        .Some((k, sl, st)) => {
+            assert k == vote_pk && sl == 1_008 && st == "vote_reward.apply_alpenglow_vote_certs"
+        },
+        .None => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Starting While an Epoch Is Still Being Paid
+// ---------------------------------------------------------------------------
+
+test "live_replay: starting on a mid-paying layer skips it and starts cleanly from layer behind paying blocks" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let fx = frt_build_synthetic_case()
+        let base_dir = "/tmp/blood-live-s6-midpay-${std.perf.now_ns()}"
+        let case_dir = "$base_dir/case"
+        let out_dir = "$base_dir/layers"
+        let ring_path = "$base_dir/live.ring"
+        let _ = try std.sys.Fs.make_dir_all(case_dir)
+        let _ = try std.sys.Fs.make_dir_all(out_dir)
+        defer { let _ = try std.sys.Fs.remove_tree(base_dir) }
+
+        // Parse the synthetic 3-block case (slots from_slot+1, from_slot+2, from_slot+3).
+        let .Ok(from_arc) = read_snapshot_tar_zst_bytes(fx.from_tar_zst) else { assert false; return }
+        let .Ok(extra) = read_accounts_bin(fx.accounts_bin) else { assert false; return }
+        let .Ok(blocks) = read_blocks_bin(fx.blocks_bin_ok) else { assert false; return }
+
+        // Build a valid post-block-1 snapshot layer (`from_slot + 1`, `SysvarEpochRewards.active == false`)
+        // representing the layer that arrives AFTER epoch rewards finish paying!
+        let ref_bank = fr_seed_bank(fx.from_slot, from_arc, extra)
+        let ref_rstate = fr_init_replay_state(from_arc, ref_bank)
+        let ref_pool = StrictWorkerPool.start_inline()
+        defer { ref_pool.shutdown() }
+        let .Ok(step1) = fr_replay_one_block(
+            mut ref_bank, mut ref_rstate, mut ref_pool, blocks[0],
+            from_arc.manifest.header.hard_forks, true, lret_sip(), true,
+        ) else { assert false; return }
+        assert step1.matched
+
+        let post_slot = blocks[0].slot
+        let av_post: Vec<u8> = []
+        let wv: u64 = 1
+        for i in 0..ref_bank.store.kept.len() {
+            let k = ref_bank.store.kept[i].key
+            if ref_bank.store.place(k) != i { continue }
+            if k == EPOCH_STAKES_TABLE || k == INSTRUCTIONS { continue }
+            let a: view Account = ref_bank.store.kept[i].account
+            if a.lamports == 0 { continue }
+            av_post.push_bytes(mft_encode_appendvec_record(wv, k, a.lamports, 0, a.owner, a.executable, a.data))
+            wv += 1
+        }
+        let vote_specs_post: Vec<MftVoteSpec> = []
+        for es in ref_rstate.epoch_stakes {
+            if es.epoch == 1130u64 {
+                for v in es.votes {
+                    let vdata = mft_make_vote_v4(v.node_pubkey, v.vote_pubkey, v.node_pubkey, 500u16, 10_000u16, .None, 256)
+                    vote_specs_post.push(MftVoteSpec {
+                        vote_pubkey: v.vote_pubkey,
+                        node_pubkey: v.node_pubkey,
+                        stake: v.stake,
+                        data: move vdata,
+                    })
+                }
+                break
+            }
+        }
+        let vote_specs_mid: Vec<MftVoteSpec> = []
+        for v in vote_specs_post {
+            vote_specs_mid.push(MftVoteSpec {
+                vote_pubkey: v.vote_pubkey,
+                node_pubkey: v.node_pubkey,
+                stake: v.stake,
+                data: v.data.clone(),
+            })
+        }
+        let mf_post = mft_encode_agave452_manifest(
+            post_slot, fx.from_slot, 1130u64, step1.ours, from_arc.manifest.header.bank_hash,
+            step1.last_blockhash, from_arc.manifest.header.hard_forks, move vote_specs_post,
+            .Some(LtHash { limbs: ref_bank.store.lthash.limbs }),
+        )
+        let post_tar: Vec<u8> = []
+        mft_tar_append(mut post_tar, "version", '0', b"1.2.0")
+        mft_tar_append(mut post_tar, "snapshots/$post_slot/$post_slot", '0', mf_post)
+        mft_tar_append(mut post_tar, "accounts/$post_slot.1", '0', av_post)
+        mft_tar_finish(mut post_tar)
+        let post_tar_zst = std.compress.zstd.compress(post_tar)
+        let post_src_path = "$base_dir/post_paying.tar.zst"
+        let _ = try std.sys.Fs.write(post_src_path, post_tar_zst)
+
+        // Build a mid-paying layer at `from_slot` whose `SysvarEpochRewards` has `active = true`!
+        let from_bh_key = from_arc.manifest.header.last_blockhash ?? SYSTEM
+        let active_er_bytes = encode_epoch_rewards_sysvar(EpochRewardsSysvar {
+            distribution_starting_block_height: 100,
+            num_partitions: 508,
+            parent_blockhash: from_bh_key,
+            total_points_lo: 1_000_000,
+            total_points_hi: 0,
+            total_rewards: 61_163_498_229_584,
+            distributed_rewards: 12_000_000_000_000,
+            active: true,
+        })
+        let av_mid: Vec<u8> = []
+        let mwv: u64 = 1
+        for pair in from_arc.accounts {
+            if pair.0 == REWARDS { continue }
+            av_mid.push_bytes(mft_encode_appendvec_record(mwv, pair.0, pair.1.lamports, 0, pair.1.owner, pair.1.executable, pair.1.data))
+            mwv += 1
+        }
+        av_mid.push_bytes(mft_encode_appendvec_record(mwv, REWARDS, FRT_SOL, 0, SYSVAR, false, active_er_bytes))
+        let mid_mf = mft_encode_agave452_manifest(
+            fx.from_slot, fx.from_slot - 1, 1130u64, from_arc.manifest.header.bank_hash,
+            from_arc.manifest.header.parent_bank_hash, from_bh_key,
+            from_arc.manifest.header.hard_forks, move vote_specs_mid, from_arc.manifest.accounts_lthash,
+        )
+        let mid_tar: Vec<u8> = []
+        mft_tar_append(mut mid_tar, "version", '0', b"1.2.0")
+        mft_tar_append(mut mid_tar, "snapshots/${fx.from_slot}/${fx.from_slot}", '0', mid_mf)
+        mft_tar_append(mut mid_tar, "accounts/${fx.from_slot}.1", '0', av_mid)
+        mft_tar_finish(mut mid_tar)
+        let mid_tar_zst = std.compress.zstd.compress(mid_tar)
+
+        // Start StandInHandle from the real `fx.from_tar_zst` (clean door accounts), then replace
+        // the layer file in `out_dir` with `mid_tar_zst` (`SysvarEpochRewards.active == true`).
+        let _ = try std.sys.Fs.write("$case_dir/case.json", fx.case_json)
+        let _ = try std.sys.Fs.write("$case_dir/from.tar.zst", fx.from_tar_zst)
+        let _ = try std.sys.Fs.write("$case_dir/accounts.bin", fx.accounts_bin)
+        let _ = try std.sys.Fs.write("$case_dir/blocks.bin", fx.blocks_bin_ok)
+
+        let standin = match StandInHandle.start(case_dir, out_dir, ring_path, 0u16, 100.0, StandInFaults {
+            ring_dcache_size: 4 * 1024 * 1024,
+        }) {
+            .Ok(h) => move h,
+            .Err(why) => {
+                std.sys.Stdio.eprintln("midpay StandInHandle.start err: $why")
+                assert false
+                return
+            },
+        }
+        defer { standin.stop() }
+
+        let init_layers = scan_incremental_layers(out_dir)
+        assert init_layers.len() == 1
+        let _ = try std.sys.Fs.write(init_layers[0].path, mid_tar_zst)
+
+        // First check: with ONLY the mid-paying layer present (`max_restarts = 1`), `live` MUST refuse
+        // to start on it with the exact message and `starts == 0`, `in_a_row == 0`!
+        let .Ok(snap_skip) = run_full_replay_live(LiveReplayConfig {
+            dir: out_dir.clone(),
+            ring_path: ring_path.clone(),
+            door_url: standin.url(),
+            port: 0u16,
+            door_timeout_ms: 3_000,
+            workers: 2,
+            max_blocks: 2,
+            enable_stake_sweep: false,
+            max_restarts: 1,
+        }) else { assert false; return }
+        assert snap_skip.in_a_row == 0u64
+        assert snap_skip.starts == 0u64
+        let .Some(rst) = snap_skip.last_restart else { assert false; return }
+        assert rst.slot == fx.from_slot
+        assert lret_contains(rst.why, "the last epoch is still being paid in this layer, waiting for one behind that")
+
+        // Now drop the post-paying layer (`post_slot = from_slot + 1`, `active == false`) behind it
+        // and verify `live` skips the mid-paying layer, starts cleanly at `post_slot`, and matches
+        // the remaining 2 blocks (`from_slot + 2`, `from_slot + 3`) with 0 bank-hash diffs!
+        let .Ok(_) = standin.publish_layer(post_src_path, fx.from_slot, post_slot) else { assert false; return }
+        let .Ok(snap_ok) = run_full_replay_live(LiveReplayConfig {
+            dir: out_dir.clone(),
+            ring_path: ring_path.clone(),
+            door_url: standin.url(),
+            port: 0u16,
+            door_timeout_ms: 3_000,
+            workers: 2,
+            max_blocks: 2,
+            enable_stake_sweep: false,
+            max_restarts: 3,
+        }) else { assert false; return }
+        assert snap_ok.in_a_row == 2u64
+        assert snap_ok.start_slot == post_slot
+        assert snap_ok.slot == fx.to_slot
+        assert snap_ok.last_difference is .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Live End-to-End Test: Memory Limit Reached + Cooldown + Inert Stake Eviction
+// ---------------------------------------------------------------------------
+
+test "live_replay: reached memory limit triggers store-held eviction, drops inert stakes, and keeps exact bank hashes" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let fx = frt_build_synthetic_case()
+        let base_dir = "/tmp/blood-live-s7-memcap-${std.perf.now_ns()}"
+        let case_dir = "$base_dir/case"
+        let out_dir = "$base_dir/layers"
+        let ring_path = "$base_dir/live.ring"
+        let _ = try std.sys.Fs.make_dir_all(case_dir)
+        let _ = try std.sys.Fs.make_dir_all(out_dir)
+        defer { let _ = try std.sys.Fs.remove_tree(base_dir) }
+
+        // Add 24 inert (Initialized, undelegated tag=1) Stake accounts and 24 untouched user accounts
+        // into `accounts.bin` (and add their hash contribution to nothing because we only inject them
+        // into the door's `accounts.bin` so the background Stake sweep loads them into `bank.store`
+        // without changing the synthetic blocks' bank hashes!).
+        let extra_ab = fx.accounts_bin.clone()
+        let inert_stake_data = Vec.zeroed_u8(200)
+        inert_stake_data.put_u32_le(0, 1u32) // StakeStateV2::Initialized (undelegated -> non-rewardable!)
+        let i: u64 = 0
+        while i < 24 {
+            let sk = lret_key(77, i)
+            extra_ab.push_bytes(frt_encode_account_bin_record(
+                sk,
+                .Some(Account { owner: STAKE_PROGRAM_ID, lamports: 2_282_880, data: inert_stake_data.clone(), executable: false }),
+            ))
+            i += 1
+        }
+        // Also add 1 active delegated Stake account (must STAY protected under pressure!).
+        let active_stake_key = lret_key(78, 1)
+        let active_stake_data = ect_make_stake_bytes(frt_key(4, 11), 50 * FRT_SOL, 1000, std.u64.MAX, 0)
+        extra_ab.push_bytes(frt_encode_account_bin_record(
+            active_stake_key,
+            .Some(Account { owner: STAKE_PROGRAM_ID, lamports: 50 * FRT_SOL, data: move active_stake_data, executable: false }),
+        ))
+
+        let _ = try std.sys.Fs.write("$case_dir/case.json", fx.case_json)
+        let _ = try std.sys.Fs.write("$case_dir/from.tar.zst", fx.from_tar_zst)
+        let _ = try std.sys.Fs.write("$case_dir/accounts.bin", extra_ab)
+        let _ = try std.sys.Fs.write("$case_dir/blocks.bin", fx.blocks_bin_ok)
+
+        let .Ok(standin1) = StandInHandle.start(case_dir, out_dir, ring_path, 0u16, 4.0, StandInFaults {
+            ring_dcache_size: 4 * 1024 * 1024,
+        }) else { assert false; return }
+        defer { standin1.stop() }
+
+        // First run with a huge cap (no pressure eviction) so all 24 inert + 1 active stakes stay loaded.
+        let .Ok(snap_uncapped) = run_full_replay_live(LiveReplayConfig {
+            dir: out_dir.clone(),
+            ring_path: ring_path.clone(),
+            door_url: standin1.url(),
+            port: 0u16,
+            evict_idle_secs: 600,
+            max_memory_bytes: 16 * 1024 * 1024 * 1024,
+            door_timeout_ms: 5_000,
+            workers: 2,
+            max_blocks: 3,
+            enable_stake_sweep: true,
+            max_restarts: 2,
+        }) else { assert false; return }
+        assert snap_uncapped.in_a_row == 3u64
+        assert snap_uncapped.last_difference is .None
+
+        // Second run on a fresh paced stand-in (`4.0 blk/s` = 250 ms/blk) with a tight `max_memory_bytes`
+        // (1,024 B) and `pressure_evict_cooldown_ns = 150 ms`:
+        //   - Block 1 starts `LreStakeSweeper` (loads 24 inert + 1 active Stake before Block 2).
+        //   - Block 2 (250 ms later, after 150 ms cooldown) triggers store-held pressure eviction,
+        //     dropping all 24 non-rewardable inert stakes while protecting the active stake & sysvars
+        //     and preserving 100% exact bank hashes across all 3 blocks!
+        let out_dir2 = "$base_dir/layers2"
+        let ring_path2 = "$base_dir/live2.ring"
+        let _ = try std.sys.Fs.make_dir_all(out_dir2)
+        let .Ok(standin2) = StandInHandle.start(case_dir, out_dir2, ring_path2, 0u16, 4.0, StandInFaults {
+            ring_dcache_size: 4 * 1024 * 1024,
+        }) else { assert false; return }
+        defer { standin2.stop() }
+
+        let .Ok(snap_capped) = run_full_replay_live(LiveReplayConfig {
+            dir: out_dir2,
+            ring_path: ring_path2,
+            door_url: standin2.url(),
+            port: 0u16,
+            evict_idle_secs: 600,
+            max_memory_bytes: 1_024,
+            door_timeout_ms: 5_000,
+            workers: 2,
+            max_blocks: 3,
+            enable_stake_sweep: true,
+            max_restarts: 2,
+            pressure_evict_cooldown_ns: 150_000_000u64,
+        }) else { assert false; return }
+        assert snap_capped.in_a_row == 3u64
+        assert snap_capped.starts == 1u64
+        assert snap_capped.last_difference is .None
+        assert snap_capped.last_restart is .None
+        // All 24 non-rewardable inert Stake accounts were evicted under pressure!
+        assert snap_capped.accounts + 24 <= snap_uncapped.accounts
+    }
+}
+

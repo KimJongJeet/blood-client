@@ -28,6 +28,7 @@ import {
   decodeFixture,
   Entrypoint,
   ErrKind,
+  TransactionVersion,
   xxh64,
   xxh64OrZero,
 } from "./proto.mjs";
@@ -53,6 +54,9 @@ const KIND_ELF_LOADER = 1;
 const KIND_VM_VALIDATE = 2;
 const KIND_VM_INTERP = 3;
 const KIND_SYSCALL = 4;
+const KIND_INSTR = 5;
+const KIND_TXN = 6;
+const KIND_BLOCK = 7;
 
 export const FaultCode = Object.freeze({
   OK: 0,
@@ -639,6 +643,1168 @@ priv fn run_vm_or_syscall(kind: u8, mut rd: std.bytes.Reader, mut out: Vec<u8>) 
     .Some(())
 }
 
+priv fn wrong_to_solana(w: Wrong) -> (i32, u32) {
+    let (ie, ce) = wrong_to_protosol_code(w)
+    (ie.to_i32(), ce)
+}
+
+priv fn refusal_to_txn_err(refusal: Refusal) -> (u32, u32, u32, u32, str) {
+    match refusal {
+        .Instruction { index, why } => {
+            let (ie, ce) = wrong_to_solana(why)
+            (9u32, ie.to_u32(), index.to_u32(), ce, why.text())
+        },
+        .TwoSettings { .. } => (31u32, 0u32, 0u32, 0u32, "DuplicateInstruction"),
+        .Rent { .. } => (32u32, 0u32, 0u32, 0u32, "InsufficientFundsForRent"),
+        .Unknown => (24u32, 0u32, 0u32, 0u32, "AddressLookupTableNotFound"),
+        .Transaction { number } => {
+            let code: u32 = match number {
+                1 => 2,
+                2 => 3,
+                3 => 4,
+                4 => 5,
+                5 => 6,
+                12 => 14,
+                13 => 15,
+                21 => 23,
+                22 => 24,
+                23 => 25,
+                24 => 26,
+                25 => 27,
+                29 => 33,
+                31 => 34,
+                _ => number.to_u32() + 1,
+            }
+            (code, 0u32, 0u32, 0u32, "TransactionError")
+        },
+    }
+}
+
+priv fn clear_default_natives(mut store: Store) {
+    store.remove(SYSTEM)
+    store.remove(COMPUTE_BUDGET)
+    store.remove(VOTE)
+    store.remove(FIRST_LOADER)
+    store.remove(SECOND_LOADER)
+    store.remove(THIRD_LOADER)
+    store.remove(ED25519)
+    store.remove(SECP256K1)
+    store.remove(SECP256R1)
+}
+
+priv fn run_precompile_single(program_id: Key, data: [u8]) -> Option<Wrong> {
+    if data.len() > 3950 { return .Some(PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE) }
+    // Encode a minimal SIMD-0385 v1 (0x81) single-instruction wire tx for \`verify_transaction_precompiles\`.
+    let raw: Vec<u8> = Vec.with_capacity_u8(128 + data.len())
+    raw.push(0x81u8)
+    raw.push(1u8)
+    raw.push(0u8)
+    raw.push(1u8)
+    raw.push_u32_le(0u32)
+    raw.push_bytes(SYSTEM.bytes)
+    raw.push(1u8)
+    raw.push(2u8)
+    raw.push_bytes(SYSTEM.bytes)
+    raw.push_bytes(program_id.bytes)
+    raw.push(1u8)
+    raw.push(0u8)
+    raw.push_u16_le(data.len().to_u16())
+    raw.push_bytes(data)
+    let .Some(t) = read_transaction(raw) else { return .Some(INVALID_INSTRUCTION) }
+    match verify_transaction_precompiles(t, raw) {
+        .None => .None,
+        .Some(.Instruction { index: _, why }) => .Some(why),
+        .Some(_) => .Some(INVALID_INSTRUCTION),
+    }
+}
+
+priv fn write_acct_blob(mut out: Vec<u8>, key: Key, owner: Key, lamports: u64, executable: bool, data: [u8]) {
+    out.push_bytes(key.bytes)
+    out.push_bytes(owner.bytes)
+    out.push_u64_le(lamports)
+    out.push(if executable { 1u8 } else { 0u8 })
+    write_blob(mut out, data)
+}
+
+priv fn run_instr(mut rd: std.bytes.Reader, mut out: Vec<u8>) -> Option<()> {
+    let program_id = key_at(rd.take(32)?, 0)
+    let instr_data = read_blob(mut rd)?
+    let cu_avail = rd.u64_le()?
+
+    let store = Store.new(std.crypto.SipKey.from_bytes([11; 16]))
+    store.track_lthash = false
+    store.full = 1_000_000
+    store.heavy = 1024 * 1024 * 1024
+    clear_default_natives(mut store)
+
+    let acc_count = rd.u32_le()?.to_u64()
+    let acc_keys: Vec<Key> = Vec.with_capacity<Key>(acc_count)
+    let acc_owners: Vec<Key> = Vec.with_capacity<Key>(acc_count)
+    let acc_lamps: Vec<u64> = Vec.with_capacity<u64>(acc_count)
+    let acc_execs: Vec<bool> = Vec.with_capacity<bool>(acc_count)
+    let acc_datas: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(acc_count)
+    for _ in 0..acc_count {
+        let addr = key_at(rd.take(32)?, 0)
+        let owner = key_at(rd.take(32)?, 0)
+        let lamports = rd.u64_le()?
+        let executable = rd.u8()? == 1
+        let data = read_blob(mut rd)?
+        store.put(addr, Account { owner, lamports, data: data.clone(), executable })
+        acc_keys.push(addr)
+        acc_owners.push(owner)
+        acc_lamps.push(lamports)
+        acc_execs.push(executable)
+        acc_datas.push(move data)
+    }
+    store.read_sysvars()
+    if store.clock_sysvar() is .Some(clk) { store.slot = clk.slot }
+
+    let ia_count = rd.u32_le()?.to_u64()
+    let ia_indices: Vec<u64> = Vec.with_capacity<u64>(ia_count)
+    let ia_writables: Vec<bool> = Vec.with_capacity<bool>(ia_count)
+    let ia_signers: Vec<bool> = Vec.with_capacity<bool>(ia_count)
+    for _ in 0..ia_count {
+        ia_indices.push(rd.u32_le()?.to_u64())
+        ia_writables.push(rd.u8()? == 1)
+        ia_signers.push(rd.u8()? == 1)
+    }
+
+    let feat_count = rd.u32_le()?.to_u64()
+    let features: Vec<u64> = Vec.with_capacity<u64>(feat_count)
+    for _ in 0..feat_count { features.push(rd.u64_le()?) }
+
+    // Durable nonce value from RecentBlockhashes sysvar (last entry, matching Agave conformance/setup.rs).
+    let nonce_val = SYSTEM
+    if store.sysvar(BLOCKHASHES) is .Some(rbh) {
+        if rbh.len() >= 8 {
+            let cnt = std.bytes.load_u64_le(rbh, 0)
+            if cnt > 0 && 8 + cnt * 40 <= rbh.len() {
+                nonce_val = durable(key_at(rbh, 8 + (cnt - 1) * 40))
+            }
+        }
+    }
+
+    // Build 1-to-1 Held table from deduplicated InstrContext.accounts, merging writable/signer privileges
+    // and demoting reserved accounts to read-only (matching Agave mock_compile_message).
+    let acct_w: Vec<bool> = Vec.filled<bool>(acc_count, false)
+    let acct_s: Vec<bool> = Vec.filled<bool>(acc_count, false)
+    let bad_ia_index = false
+    for j in 0..ia_count {
+        let idx = ia_indices[j]
+        if idx >= acc_count {
+            bad_ia_index = true
+        } else {
+            if ia_writables[j] { acct_w[idx] = true }
+            if ia_signers[j] { acct_s[idx] = true }
+        }
+    }
+
+    let tf_instr = tx_features_from_list(features)
+    let held: Vec<Held> = Vec.with_capacity<Held>(acc_count + 1)
+    for i in 0..acc_count {
+        let k = acc_keys[i]
+        let owner = acc_owners[i]
+        let lamports = acc_lamps[i]
+        let executable = acc_execs[i]
+        let place = store.place(k)
+        let code: Code = if owner.loads() && (executable || tf_instr.remove_accounts_executable_flag_checks) && place != NO_PLACE {
+            if owner == THIRD_LOADER && acc_datas[i].len() >= 36 && std.bytes.load_u32_le(acc_datas[i], 0) == 2u32 {
+                let pd_k = key_at(acc_datas[i], 4)
+                let pd_p = store.place(pd_k)
+                if pd_p == NO_PLACE
+                    || store.kept[pd_p].account.owner != THIRD_LOADER
+                    || store.kept[pd_p].account.data.len() <= 45
+                    || std.bytes.load_u32_le(store.kept[pd_p].account.data, 0) != 3u32
+                    || (store.slot > 0 && loader_is_delayed(store.kept[pd_p].account.data, store.slot))
+                {
+                    .Broken
+                } else if store.kept[pd_p].account.lamports == 0 {
+                    // Match Agave \`FillFromAccountsCallback\`: allow loading 0-lamport ProgramData in \`instr\` fixtures.
+                    let pd_size = store.kept[pd_p].account.data.len() + ACCOUNT_SIZE
+                    let loaded_c = store.load(pd_p, 45, pd_k, pd_size)
+                    store.kept[place].code = loaded_c
+                    loaded_c
+                } else {
+                    store.code(place)
+                }
+            } else {
+                store.code(place)
+            }
+        } else {
+            .Unread
+        }
+        let d = acc_datas[i].clone()
+        let dlen = d.len()
+        held.push(Held {
+            key: k, place, writable: acct_w[i], owner, lamports, data: move d, executable, code,
+            guess: false, was_owner: owner, was_lamports: lamports, was_length: dlen, was: .None, version: 0,
+        })
+    }
+
+    let program_idx: u64 = NO_PLACE
+    for i in 0..acc_count {
+        if held[i].key == program_id { program_idx = i; break }
+    }
+    let missing_prog = program_idx == NO_PLACE
+    if missing_prog {
+        program_idx = held.len()
+        held.push(Held {
+            key: program_id, place: NO_PLACE, writable: false, owner: SYSTEM, lamports: 0,
+            data: [], executable: false, code: .Unread, guess: false, was_owner: SYSTEM,
+            was_lamports: 0, was_length: 0, was: .None, version: 0,
+        })
+    }
+
+    let r = Run {
+        held: move held,
+        left: cu_avail,
+        heap: 32768,
+        stack: [],
+        trace: [],
+        surplus: (0, 0),
+        growth: 0,
+        answer: [],
+        answerer: SYSTEM,
+        watched: [],
+        events: [],
+        nonce: nonce_val,
+        doubt: false,
+        generous: false,
+        lack: .Nothing,
+        logging: true,
+        log: [],
+        log_most: std.u64.MAX,
+        logged: 0,
+        full: false,
+        strict_features: .Some(features.clone()),
+        strict_nonce_env: .None,
+    }
+
+    let res_code: i32 = 0
+    let custom_err: u32 = 0
+    let err_msg: str = ""
+
+    if bad_ia_index {
+        let (rc, ce) = wrong_to_solana(MISSING_ACCOUNT)
+        res_code = rc
+        custom_err = ce
+        err_msg = MISSING_ACCOUNT.text()
+    } else if program_id == ED25519 || program_id == SECP256K1 || (program_id == SECP256R1 && tf_instr.enable_secp256r1_precompile) {
+        let pc_err: Option<Wrong> = try {
+            verify_precompile_strict(program_id, instr_data, [instr_data.clone()], tf_instr)?
+            .None
+        } catch {
+            w => .Some(w),
+        }
+        if pc_err is .Some(w) {
+            // \`sol_compat_instr_execute_v1\` maps all PrecompileError variants to Custom(0).
+            res_code = 26i32
+            custom_err = 0u32
+            err_msg = w.text()
+        }
+    } else if missing_prog {
+        let (rc, ce) = wrong_to_solana(UNSUPPORTED_PROGRAM)
+        res_code = rc
+        custom_err = ce
+        err_msg = UNSUPPORTED_PROGRAM.text()
+    } else {
+        let roles: Vec<Role> = Vec.with_capacity<Role>(ia_count)
+        for i in 0..ia_count {
+            let idx = ia_indices[i]
+            let first = i
+            for k in 0..roles.len() { if roles[k].index == idx { first = k; break } }
+            roles.push(Role { index: idx, signer: acct_s[idx], writable: acct_w[idx], first })
+        }
+        if r.step(store, program_idx, move roles, instr_data.clone(), NO_PLACE) is .Some(w) {
+            let (rc, ce) = wrong_to_solana(w)
+            res_code = rc
+            custom_err = ce
+            err_msg = w.text()
+        }
+    }
+
+    out.push(5)
+    out.push_u32_le(res_code.cast_unsigned())
+    out.push_u32_le(custom_err)
+    out.push_u64_le(r.left)
+    write_blob(mut out, r.answer)
+    out.push_u32_le(acc_count.to_u32())
+    for i in 0..acc_count {
+        let h: view Held = r.held[i]
+        write_acct_blob(mut out, h.key, h.owner, h.lamports, h.executable, h.data)
+    }
+    let mb: [u8] = err_msg
+    write_blob(mut out, mb)
+    write_blob(mut out, r.log)
+    .Some(())
+}
+
+priv fn resolve_tx_accounts(store: Store, raw: [u8]) -> Option<(Vec<Key>, Vec<bool>, u64, u64, Option<Key>)> {
+    let t = read_transaction(raw)?
+    let writable: Vec<Key> = []
+    let readable: Vec<Key> = []
+    for one in t.lendings {
+        let stands = store.place(one.table)
+        if stands == NO_PLACE { return .None }
+        let table: view Account = store.kept[stands].account
+        if table.owner != LOOKUP_TABLE || table.data.len() < 56 || (table.data.len() - 56) % 32 != 0 { return .None }
+        let total_len = (table.data.len() - 56) / 32
+        for i in 0..one.writables + one.readables {
+            let place = if i < one.writables { one.writable + i } else { one.readable + i - one.writables }
+            if place >= raw.len() { return .None }
+            let idx = raw[place].to_u64()
+            if idx >= total_len { return .None }
+            let k = key_at(table.data, 56 + idx * 32)
+            if i < one.writables { writable.push(k) } else { readable.push(k) }
+        }
+    }
+    t.lend(writable, readable)
+    if t.check(raw) is .Some(_) { return .None }
+    t.demote()
+    let terms = match t.settle_terms(raw) {
+        .Ok(tm) => tm,
+        .Err(_) => return .None,
+    }
+    // Mirror Run.load loaded_accounts_data_size accounting.
+    let size = t.lendings.len() * 8248
+    let homes: Vec<Key> = []
+    for i in 0..t.keys.len() {
+        let k = t.keys[i]
+        if k == INSTRUCTIONS { continue }
+        let place = store.place(k)
+        if place == NO_PLACE { continue }
+        let acc: view Account = store.kept[place].account
+        if acc.owner == THIRD_LOADER && acc.data.len() >= 36 && std.bytes.load_u32_le(acc.data, 0) == 2 {
+            let home = key_at(acc.data, 4)
+            let in_keys = false
+            for tk in t.keys { if tk == home { in_keys = true; break } }
+            let in_homes = false
+            for hk in homes { if hk == home { in_homes = true; break } }
+            if !in_keys && !in_homes {
+                let at = store.place(home)
+                if at != NO_PLACE && store.kept[at].account.lamports > 0 {
+                    size += 64 + store.kept[at].account.data.len()
+                }
+                homes.push(home)
+            }
+        }
+        if acc.lamports > 0 { size += 64 + acc.data.len() }
+    }
+    // Check whether instruction 0 is System::AdvanceNonceAccount to include nonce in rollback_accounts.
+    let nonce_key: Option<Key> = .None
+    if t.orders.len() > 0 {
+        let first = t.orders[0]
+        if first.program < t.keys.len() && t.keys[first.program] == SYSTEM && first.length >= 4 && first.count > 0 {
+            if first.data + 4 <= raw.len() && std.bytes.load_u32_le(raw, first.data) == 4 && first.accounts < raw.len() {
+                let nidx = raw[first.accounts].to_u64()
+                if nidx < t.keys.len() && t.writable[nidx] && nidx != 0 {
+                    nonce_key = .Some(t.keys[nidx])
+                }
+            }
+        }
+    }
+    .Some((move t.keys, move t.writable, size, terms.units, nonce_key))
+}
+
+priv fn write_store_account(mut out: Vec<u8>, store: Store, key: Key) {
+    match store.account(key) {
+        .Some(acc) => write_acct_blob(mut out, key, acc.owner, acc.lamports, acc.executable, acc.data),
+        .None => write_acct_blob(mut out, key, SYSTEM, 0, false, b""),
+    }
+}
+
+priv fn run_txn(mut rd: std.bytes.Reader, mut out: Vec<u8>) -> Option<()> {
+    let raw_tx = read_blob(mut rd)?
+
+    let store = Store.new(std.crypto.SipKey.from_bytes([13; 16]))
+    store.track_lthash = false
+    store.full = 1_000_000
+    store.heavy = 1024 * 1024 * 1024
+    clear_default_natives(mut store)
+
+    // Match Agave \`deserialize_accounts\`: drop 0-lamport input accounts (treated as nonexistent).
+    let acc_count = rd.u32_le()?.to_u64()
+    for _ in 0..acc_count {
+        let addr = key_at(rd.take(32)?, 0)
+        let owner = key_at(rd.take(32)?, 0)
+        let lamports = rd.u64_le()?
+        let executable = rd.u8()? == 1
+        let data = read_blob(mut rd)?
+        if lamports > 0 {
+            store.put(addr, Account { owner, lamports, data: move data, executable })
+        }
+    }
+    store.read_sysvars()
+    if store.clock_sysvar() is .Some(clk) { store.slot = clk.slot }
+
+    let bhq_count = rd.u32_le()?.to_u64()
+    let bhq: Vec<(Key, u64)> = Vec.with_capacity(bhq_count)
+    for _ in 0..bhq_count {
+        let bh = key_at(rd.take(32)?, 0)
+        let lps = rd.u64_le()?
+        bhq.push((bh, lps))
+    }
+    let rbh_lps = rd.u32_le()?.to_u64()
+    let _target_lps = rd.u64_le()?
+    let _burn_pct = rd.u32_le()?
+    let total_epoch_stake = rd.u64_le()?
+    let feat_count = rd.u32_le()?.to_u64()
+    let features: Vec<u64> = Vec.with_capacity(feat_count)
+    for _ in 0..feat_count { features.push(rd.u64_le()?) }
+
+    let bank = Bank.new(move store, [])
+    bank.generous = false
+    bank.logging = true
+    bank.log_most = std.u64.MAX
+    bank.patience = 0
+
+    // Agave \`TransactionProcessingEnvironment::blockhash_lamports_per_signature\`:
+    // fee-structure uses 0 if rbh_lps == 0 else 5000; durable nonce uses \`blockhash_queue.last_hash_and_lamports_per_signature()\`.
+    let sig_fee_lps = if rbh_lps == 0u64 { 0u64 } else { 5000u64 }
+    let nonce_bhq_lps = if bhq.len() > 0 { bhq[bhq.len() - 1].1 } else { rbh_lps }
+    let cfg = TxExecConfig {
+        features: tx_features_from_list(features),
+        blockhash_queue: move bhq,
+        rbh_lamports_per_signature: nonce_bhq_lps,
+        lamports_per_signature: sig_fee_lps,
+        total_epoch_stake,
+        commit_to_store: false,
+        verify_signatures: false,
+    }
+    let res = bank.execute_tx_strict(raw_tx, cfg)
+
+    // Agave \`conformance/txn/effects.rs\`:
+    // - precompile custom error codes are zeroed in \`TxnResult\`.
+    // - \`instruction_error_index\` is ONLY populated for \`TransactionError::InstructionError\` (9), 0 otherwise.
+    let out_custom = if res.precompile_error || !res.executed { 0u32 } else { res.custom_error }
+    let out_ix_idx = if res.txn_error == 9u32 { res.instruction_error_index } else { 0u32 }
+
+    out.push(6)
+    out.push(if res.executed { 1u8 } else { 0u8 })
+    out.push_u32_le(res.txn_error)
+    out.push_u32_le(res.instruction_error)
+    out.push_u32_le(out_ix_idx)
+    out.push_u32_le(out_custom)
+    out.push_u64_le(res.executed_units)
+    out.push_u64_le(res.depleted_units)
+    out.push_u64_le(res.transaction_fee)
+    out.push_u64_le(res.prioritization_fee)
+    out.push_u64_le(res.loaded_accounts_data_size)
+    write_blob(mut out, res.return_data)
+    out.push_u32_le(res.modified_accounts.len().to_u32())
+    for pair in res.modified_accounts {
+        write_acct_blob(mut out, pair.0, pair.1.owner, pair.1.lamports, pair.1.executable, pair.1.data)
+    }
+    out.push_u32_le(res.rollback_accounts.len().to_u32())
+    for pair in res.rollback_accounts {
+        write_acct_blob(mut out, pair.0, pair.1.owner, pair.1.lamports, pair.1.executable, pair.1.data)
+    }
+    write_blob(mut out, b"")
+    .Some(())
+}
+
+priv fn roll_rbh_sysvar(mut bank: Bank, hash: Key, lps: u64) {
+    let place = bank.store.place(BLOCKHASHES)
+    if place == NO_PLACE { return }
+    let old_entries: Vec<(Key, u64)> = []
+    if bank.store.sysvar(BLOCKHASHES) is .Some(raw) {
+        if raw.len() >= 8 {
+            let max_fit = (raw.len() - 8) / 40
+            let decl = std.bytes.load_u64_le(raw, 0)
+            let count = if decl < max_fit { decl } else { max_fit }
+            for i in 0..count {
+                let at = 8 + i * 40
+                old_entries.push((key_at(raw, at), std.bytes.load_u64_le(raw, at + 32)))
+            }
+        }
+    }
+    if old_entries.len() > 0 && old_entries[0].0 == hash { return }
+    let cap = if old_entries.len() + 1 < 150 { old_entries.len() + 1 } else { 150 }
+    let next: Vec<(Key, u64)> = Vec.with_capacity(cap)
+    next.push((hash, lps))
+    for i in 0..old_entries.len() {
+        if next.len() >= 150 { break }
+        next.push(old_entries[i])
+    }
+    let out = Vec.with_capacity_u8(8 + next.len() * 40)
+    out.push_u64_le(next.len())
+    for one in next {
+        out.push_bytes(one.0.bytes)
+        out.push_u64_le(one.1)
+    }
+    bank.store.set_sysvar(BLOCKHASHES, out)
+    bank.sync_tracker_lthash()
+}
+
+priv struct BlkPrevVote {
+    snap: EpochVoteSnapshot
+    raw_block_revenue_collector: Key
+    raw_block_revenue_commission_bps: u16
+}
+
+priv fn read_prev_votes(mut rd: std.bytes.Reader) -> Option<Vec<BlkPrevVote>> {
+    let n = rd.u32_le()?.to_u64()
+    let out: Vec<BlkPrevVote> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let vote_pubkey = key_at(rd.take(32)?, 0)
+        let node_pubkey = key_at(rd.take(32)?, 0)
+        let stake = rd.u64_le()?
+        let raw_comm_bps = rd.u32_le()?
+        let version = rd.u32_le()?
+        let has_irc = rd.u8()? == 1u8
+        let irc = key_at(rd.take(32)?, 0)
+        let has_brc = rd.u8()? == 1u8
+        let brc = key_at(rd.take(32)?, 0)
+        let raw_brc_bps = rd.u32_le()?
+        let _pdr = rd.u64_le()?
+        let ec_len = rd.u32_le()?.to_u64()
+        let ecs: Vec<VoteEpochCredit> = Vec.with_capacity(ec_len)
+        for _ in 0..ec_len {
+            let e = rd.u64_le()?
+            let c = rd.u64_le()?
+            let pc = rd.u64_le()?
+            ecs.push(VoteEpochCredit { epoch: e, credits: c, prev_credits: pc })
+        }
+        let is_v4 = version == 2u32
+        let comm_bps: u16 = if is_v4 {
+            (raw_comm_bps & 0xffffu32).to_u16()
+        } else {
+            (((raw_comm_bps / 100u32) & 0xffu32) * 100u32).to_u16()
+        }
+        let eff_irc = if is_v4 && has_irc { irc } else { vote_pubkey }
+        let eff_brc = if is_v4 && has_brc { brc } else { node_pubkey }
+        let eff_brc_bps: u16 = if is_v4 { (raw_brc_bps & 0xffffu32).to_u16() } else { 10_000u16 }
+        let snap = EpochVoteSnapshot {
+            vote_pubkey,
+            node_pubkey,
+            stake,
+            lamports: 1u64,
+            commission_bps: comm_bps,
+            inflation_rewards_collector: eff_irc,
+            block_revenue_collector: eff_brc,
+            block_revenue_commission_bps: eff_brc_bps,
+            pending_delegator_rewards: 0u64,
+            has_bls_pubkey: false,
+            is_v4,
+            epoch_credits: move ecs,
+        }
+        out.push(BlkPrevVote {
+            snap: move snap,
+            raw_block_revenue_collector: if has_brc { brc } else { SYSTEM },
+            raw_block_revenue_commission_bps: (raw_brc_bps & 0xffffu32).to_u16(),
+        })
+    }
+    .Some(move out)
+}
+
+priv fn blk_clone_vote_snaps(list: [BlkPrevVote]) -> Vec<EpochVoteSnapshot> {
+    let out: Vec<EpochVoteSnapshot> = Vec.with_capacity(list.len())
+    for item in list {
+        out.push(item.snap.clone_snap())
+    }
+    out
+}
+
+priv fn blk_derive_lps(base_lps: u64, target_lps: u64, target_sigs: u64, parent_sigs: u64) -> u64 {
+    if target_sigs == 0 {
+        return target_lps
+    }
+    let min_lps = std.num.max(1u64, target_lps / 2)
+    let max_lps = target_lps.saturating_mul(10)
+    let capped_sigs = std.num.min(parent_sigs, 0xffff_ffffu64)
+    let raw_desired = target_lps.saturating_mul(capped_sigs) / target_sigs
+    let desired = std.num.min(max_lps, std.num.max(min_lps, raw_desired))
+    if desired == base_lps { return desired }
+    let step = std.num.max(1u64, target_lps / 20)
+    let next = if desired > base_lps { base_lps.saturating_add(step) } else { base_lps.saturating_sub(step) }
+    std.num.min(max_lps, std.num.max(min_lps, next))
+}
+
+priv const BLK_STAKE_PROG: Key = key("Stake11111111111111111111111111111111111111")
+priv const BLK_EPOCH_REWARDS: Key = key("SysvarEpochRewards1111111111111111111111111")
+priv const BLK_FEAT_RAISE_100M: u64 = 0xb59b06bf02faa205u64
+priv const BLK_FEAT_SLOT_350MS: u64 = 0xde035bfb30988c0au64
+priv const BLK_FEAT_SLOT_300MS: u64 = 0x916a998836988c0au64
+priv const BLK_FEAT_SLOT_250MS: u64 = 0x50a11a2037988c0au64
+priv const BLK_FEAT_SLOT_200MS: u64 = 0x2bc8c7833f988c0au64
+
+@overflow(wrap)
+priv fn blk_cap_add(cap: u64, delta: u64) -> u64 { cap + delta }
+
+@overflow(wrap)
+priv fn blk_cap_sub(cap: u64, delta: u64) -> u64 { cap - delta }
+
+/// Exact Agave \`Bank::update_sysvar_account\` + \`sysvar_account::create_account\` +
+/// \`adjust_sysvar_balance_for_rent\` + \`store_account_and_update_capitalization\`:
+/// zero-pads \`data\` to \`max(canonical_len, data.len())\`, tops up lamports to \`max(old, max(1, rent))\`,
+/// updates wrapping capitalization, writes to \`bank.store\` (updating LtHash), and syncs \`bank.store.sysvars\`.
+priv fn blk_update_sysvar_account(
+    mut bank: Bank,
+    slot: u64,
+    cap: u64,
+    key: Key,
+    canonical_len: u64,
+    data: [u8],
+) -> u64 {
+    let target_len = if data.len() > canonical_len { data.len() } else { canonical_len }
+    let padded = Vec.filled<u8>(target_len, 0u8)
+    if data.len() > 0 {
+        padded.copy_from_slice(0, data, 0, data.len())
+    }
+    let place = bank.store.place(key)
+    let old_lamports = if place != NO_PLACE { bank.store.kept[place].account.lamports } else { 0u64 }
+    let inherited = if place != NO_PLACE { old_lamports } else { 1u64 }
+    let min_rent = std.num.max(1u64, store_rent_raw(bank.store, target_len))
+    let new_lamports = std.num.max(inherited, min_rent)
+    let next_cap = if new_lamports > old_lamports {
+        blk_cap_add(cap, new_lamports - old_lamports)
+    } else if new_lamports < old_lamports {
+        blk_cap_sub(cap, old_lamports - new_lamports)
+    } else {
+        cap
+    }
+    bank.store.put_at(
+        key,
+        Account { owner: SYSVAR, lamports: new_lamports, data: padded.clone(), executable: false },
+        slot,
+    )
+    let updated = false
+    for i in 0..bank.store.sysvars.len() {
+        if bank.store.sysvars[i].0 == key {
+            bank.store.sysvars[i].1 = padded.clone()
+            updated = true
+            break
+        }
+    }
+    if !updated {
+        bank.store.sysvars.push((key, move padded))
+    }
+    bank.sync_tracker_lthash()
+    next_cap
+}
+
+@derive(Copy)
+priv struct BlkTxCostMeta {
+    tx_sigs: u64
+    ed_sigs: u64
+    k1_sigs: u64
+    r1_sigs: u64
+    num_write_locks: u64
+    ix_data_bytes: u64
+    allocated_bytes: u64
+}
+
+@derive(Copy)
+priv struct BlkStakeDel {
+    stake_account: Key
+    vote_account: Key
+    stake: u64
+    activation_epoch: u64
+    deactivation_epoch: u64
+    credits_observed: u64
+    lamports: u64
+    data_len: u64
+}
+
+priv fn blk_cmp_key(a: Key, b: Key) -> std.Ordering {
+    for i in 0..32 {
+        if a.bytes[i] < b.bytes[i] { return .Less }
+        if a.bytes[i] > b.bytes[i] { return .Greater }
+    }
+    .Equal
+}
+
+priv fn blk_collect_stake_delegations(store: Store, evicted_map: view std.SecureMap<Key, bool>) -> Vec<BlkStakeDel> {
+    let out: Vec<BlkStakeDel> = []
+    for i in 0..store.kept.len() {
+        let k = store.kept[i].key
+        if store.place(k) != i { continue }
+        if evicted_map.contains(k) { continue }
+        let acc: view Account = store.kept[i].account
+        if acc.lamports == 0 || acc.owner != BLK_STAKE_PROG || acc.data.len() < STAKE_STATE_MIN_BYTES { continue }
+        if std.bytes.load_u32_le(acc.data, 0) != 2u32 { continue }
+        out.push(BlkStakeDel {
+            stake_account: k,
+            vote_account: key_at(acc.data, 124),
+            stake: std.bytes.load_u64_le(acc.data, 156),
+            activation_epoch: std.bytes.load_u64_le(acc.data, 164),
+            deactivation_epoch: std.bytes.load_u64_le(acc.data, 172),
+            credits_observed: std.bytes.load_u64_le(acc.data, 188),
+            lamports: acc.lamports,
+            data_len: acc.data.len(),
+        })
+    }
+    out.sort_by({ a, b => blk_cmp_key(a.stake_account, b.stake_account) })
+    out
+}
+
+priv fn run_block(mut rd: std.bytes.Reader, mut out: Vec<u8>) -> Option<()> {
+    let slot = rd.u64_le()?
+    let parent_slot = rd.u64_le()?
+    let capitalization = rd.u64_le()?
+    let block_height = rd.u64_le()?
+    let ns_raw = rd.take(16)?
+    let ns_per_slot = std.bytes.load_u64_le(ns_raw, 0)
+    let poh = key_at(rd.take(32)?, 0)
+    let pbh_slice = rd.take(32)?
+    let parent_bank_hash: [u8; 32] = [0u8; 32]
+    for i in 0..32 { parent_bank_hash[i] = pbh_slice[i] }
+    let plt_slice = rd.take(2048)?
+    let limbs: [u16; 1024] = [0u16; 1024]
+    for i in 0..1024 { limbs[i] = std.bytes.load_u16_le(plt_slice, 2 * i) }
+    let parent_lt = LtHash { limbs }
+    let parent_sig_count = rd.u64_le()?
+    let rbh_lps = rd.u32_le()?.to_u64()
+    let target_lps = rd.u64_le()?
+    let target_sigs_per_slot = rd.u64_le()?
+    let burn_pct = rd.u32_le()?.to_u8()
+    let infl_initial = std.f64.from_bits(rd.u64_le()?)
+    let infl_terminal = std.f64.from_bits(rd.u64_le()?)
+    let infl_taper = std.f64.from_bits(rd.u64_le()?)
+    let infl_foundation = std.f64.from_bits(rd.u64_le()?)
+    let infl_foundation_term = std.f64.from_bits(rd.u64_le()?)
+    let inflation = InflationParams {
+        initial: infl_initial,
+        terminal: infl_terminal,
+        taper: infl_taper,
+        foundation: infl_foundation,
+        foundation_term: infl_foundation_term,
+    }
+
+    let bhq_count = rd.u32_le()?.to_u64()
+    let bhq: Vec<(Key, u64)> = Vec.with_capacity(bhq_count)
+    for _ in 0..bhq_count {
+        let bh = key_at(rd.take(32)?, 0)
+        let lps = rd.u64_le()?
+        bhq.push((bh, lps))
+    }
+
+    let feat_count = rd.u32_le()?.to_u64()
+    let features: Vec<u64> = Vec.with_capacity(feat_count)
+    for _ in 0..feat_count { features.push(rd.u64_le()?) }
+
+    let votes_t1 = read_prev_votes(mut rd)?
+    let votes_t2 = read_prev_votes(mut rd)?
+
+    let store = Store.new(std.crypto.SipKey.from_bytes([17; 16]))
+    store.track_lthash = false
+    store.full = 1_000_000
+    store.heavy = 1024 * 1024 * 1024
+    clear_default_natives(mut store)
+
+    let acc_count = rd.u32_le()?.to_u64()
+    for _ in 0..acc_count {
+        let addr = key_at(rd.take(32)?, 0)
+        let owner = key_at(rd.take(32)?, 0)
+        let lamports = rd.u64_le()?
+        let executable = rd.u8()? == 1
+        let data = read_blob(mut rd)?
+        if lamports > 0 {
+            store.put(addr, Account { owner, lamports, data: move data, executable })
+        }
+    }
+    store.read_sysvars()
+
+    let tx_count = rd.u32_le()?.to_u64()
+    let txns: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(tx_count)
+    let tx_metas: Vec<BlkTxCostMeta> = Vec.with_capacity<BlkTxCostMeta>(tx_count)
+    for _ in 0..tx_count {
+        txns.push(read_blob(mut rd)?)
+        let m_tx_sigs = rd.u64_le()?
+        let m_ed_sigs = rd.u64_le()?
+        let m_k1_sigs = rd.u64_le()?
+        let m_r1_sigs = rd.u64_le()?
+        let m_wlocks = rd.u64_le()?
+        let m_ix_bytes = rd.u64_le()?
+        let m_alloc = rd.u64_le()?
+        tx_metas.push(BlkTxCostMeta {
+            tx_sigs: m_tx_sigs,
+            ed_sigs: m_ed_sigs,
+            k1_sigs: m_k1_sigs,
+            r1_sigs: m_r1_sigs,
+            num_write_locks: m_wlocks,
+            ix_data_bytes: m_ix_bytes,
+            allocated_bytes: m_alloc,
+        })
+    }
+
+    let schedule = store.epoch_schedule()
+    let current_epoch = schedule.get_epoch(slot)
+    let parent_epoch = schedule.get_epoch(parent_slot)
+    let parent_lse = schedule.get_leader_schedule_epoch(parent_slot)
+    // Exact Agave conformance/src/block.rs routing:
+    // epoch_stakes[parent_lse] = stakes_t_1, epoch_stakes[parent_lse - 1] = stakes_t_2.
+    let use_t1 = current_epoch == parent_lse
+    let cur_votes: view Vec<BlkPrevVote> = if use_t1 { votes_t1 } else { votes_t2 }
+
+    let ls_input: Vec<(Key, Key, u64)> = Vec.with_capacity(cur_votes.len())
+    let clock_stakes: Vec<(Key, u64)> = Vec.with_capacity(cur_votes.len())
+    let total_epoch_stake: u64 = 0
+    for v in cur_votes {
+        if v.snap.stake > 0 {
+            ls_input.push((v.snap.vote_pubkey, v.snap.node_pubkey, v.snap.stake))
+            clock_stakes.push((v.snap.vote_pubkey, v.snap.stake))
+            total_epoch_stake = total_epoch_stake.saturating_add(v.snap.stake)
+        }
+    }
+    let lsched = compute_leader_schedule(current_epoch, schedule, ls_input)
+    let slot0 = schedule.get_first_slot_in_epoch(current_epoch)
+    let slot_offset = if slot >= slot0 { slot - slot0 } else { 0u64 }
+    let (leader_node, leader_vote) = lsched.leader_at(slot_offset) ?? (SYSTEM, SYSTEM)
+    let collector_id = leader_node
+    let commission_bps: u16 = 10_000u16
+    for v in cur_votes {
+        if v.snap.vote_pubkey == leader_vote {
+            if v.raw_block_revenue_collector != SYSTEM { collector_id = v.raw_block_revenue_collector }
+            commission_bps = v.raw_block_revenue_commission_bps
+            break
+        }
+    }
+
+    let bank = Bank.new(move store, [])
+    bank.generous = false
+    bank.logging = false
+    bank.patience = 0
+    bank.anchor_bank_hash(parent_slot, parent_bank_hash, parent_lt)
+    bank.store.slot = slot
+    bank.tracker.slot = slot
+    bank.tracker.parent_slot = parent_slot
+    bank.tracker.sig_count = 0
+    bank.tracker.slot_base_fees = 0
+    bank.tracker.slot_priority_fees = 0
+
+    let cap = capitalization
+    let incinerator_modified = false
+
+    // Check Alpenglow genesis certificate (matching Agave \`Bank::new_for_block_tests\`).
+    let is_alpenglow = match bank.store.account(GENESIS_CERTIFICATE_ACCOUNT) {
+        .Some(acc) => acc.lamports > 0 && acc.data.len() > 0,
+        .None => false,
+    }
+
+    // Build initial active feature activations (all pre-existing proto features active at slot 0).
+    let active_features: Vec<FeatureActivation> = Vec.with_capacity(features.len())
+    for fid in features {
+        active_features.push(FeatureActivation { id: fid, slot: 0u64 })
+    }
+
+    // Build epoch_stakes map matching Agave \`conformance/src/block.rs:146-162\`.
+    let epoch_stakes: Vec<EpochStakesEntry> = []
+    if parent_lse > 0 {
+        epoch_stakes.push(EpochStakesEntry { epoch: parent_lse - 1, votes: blk_clone_vote_snaps(votes_t2) })
+    }
+    epoch_stakes.push(EpochStakesEntry { epoch: parent_lse, votes: blk_clone_vote_snaps(votes_t1) })
+
+    // Mirror \`Bank::new_for_block_tests:7074-7079\`: initial SIMD-0599 inert stake eviction.
+    let pre_evicted_inert: Vec<Key> = []
+    if feature_is_active(active_features, FEAT_REMOVE_INACTIVE_STAKES) {
+        let er_is_active = match bank.store.account(BLK_EPOCH_REWARDS) {
+            .Some(a) => match decode_epoch_rewards_sysvar(a.data) {
+                .Some(er) => a.lamports > 0 && er.active,
+                .None => false,
+            },
+            .None => false,
+        }
+        let init_sh = match bank.store.sysvar(STAKE_HISTORY) {
+            .Some(raw) => decode_stake_history(raw),
+            .None => StakeHistoryData.empty(),
+        }
+        let init_new_rate = feature_new_warmup_cooldown_rate_epoch(active_features, schedule)
+        let (_live_init, ev_init) = load_live_stake_delegations(
+            bank.store,
+            parent_epoch,
+            init_sh,
+            init_new_rate,
+            true,
+            er_is_active,
+        )
+        pre_evicted_inert = move ev_init
+    }
+
+    let evicted_inert_map: std.SecureMap<Key, bool> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([19; 16]))
+    for ek in pre_evicted_inert { evicted_inert_map.insert(ek, true) }
+
+    // Mirror \`Bank::prepare_for_block_execution\`:
+    // A. Epoch crossing (\`parent_epoch < current_epoch\`) -> \`process_new_epoch\` + \`update_stake_history\`.
+    // B. Same-epoch (\`parent_epoch == current_epoch\`) -> \`recalculate_partitioned_rewards_if_active\` + \`distribute_partitioned_epoch_rewards\`.
+    let updated_stake_history: Option<StakeHistoryData> = .None
+    let cur_slot_params = build_slot_params_archive(active_features, schedule, SlotParams.baseline(ns_per_slot)).params_at_slot(slot)
+
+    if parent_epoch < current_epoch {
+        let parent_bh = if bhq.len() > 0 { bhq[bhq.len() - 1].0 } else { SYSTEM }
+        let ep_ctx = EpochChangeContext {
+            slot,
+            parent_slot,
+            block_height,
+            parent_capitalization: cap,
+            parent_blockhash: parent_bh,
+            ns_per_slot,
+            schedule,
+            active_features: move active_features,
+            inflation,
+            burn_percent: burn_pct,
+            epoch_stakes: move epoch_stakes,
+            pre_evicted_inert_stakes: move pre_evicted_inert,
+        }
+        let ep_out = process_new_epoch(mut bank.store, ep_ctx)
+        cap = ep_out.capitalization
+        if ep_out.incinerator_touched { incinerator_modified = true }
+        cur_slot_params = ep_out.slot_params
+        for fa in ep_out.active_features {
+            if !has_feature(features, fa.id) {
+                features.push(fa.id)
+            }
+        }
+        for ek in ep_out.evicted_inert_stakes {
+            evicted_inert_map.insert(ek, true)
+        }
+        updated_stake_history = .Some(move ep_out.stake_history)
+        bank.sync_tracker_lthash()
+    } else {
+        let dist_ctx = EpochRewardsDistributionContext {
+            slot,
+            block_height,
+            capitalization: cap,
+            schedule,
+            active_features: move active_features,
+            epoch_stakes: move epoch_stakes,
+            pre_evicted_inert_stakes: move pre_evicted_inert,
+        }
+        let dist_out = prepare_and_distribute_epoch_rewards(mut bank.store, dist_ctx)
+        cap = dist_out.capitalization
+        if dist_out.did_run {
+            bank.sync_tracker_lthash()
+        }
+    }
+
+    // 1. \`update_slot_hashes()\`: ALWAYS adds \`(parent_slot, parent_bank_hash)\` and zero-pads to 20,488B.
+    if bank.store.place(SLOT_HASHES) != NO_PLACE {
+        let existing_sh: [u8] = bank.store.sysvar(SLOT_HASHES) ?? b""
+        let next_sh = slot_hashes_add(existing_sh, parent_slot, Key { bytes: parent_bank_hash })
+        cap = blk_update_sysvar_account(mut bank, slot, cap, SLOT_HASHES, SLOT_HASHES_MAX_BYTES, next_sh)
+    }
+
+    // 2. \`update_stake_history()\`: on epoch crossing, write updated \`SysvarStakeHistory\` (16,392B).
+    if updated_stake_history is .Some(new_sh) {
+        cap = update_stake_history_sysvar(mut bank.store, slot, cap, new_sh)
+        bank.sync_tracker_lthash()
+    }
+
+    // 3. Clock update: \`update_clock_slot_for_alpenglow\` when Alpenglow is active, else TowerBFT \`update_clock_tower\`.
+    if bank.store.place(CLOCK) != NO_PLACE {
+        if is_alpenglow {
+            let prev_clk = bank.store.clock_sysvar() ?? ClockSysvar {
+                slot: 0,
+                epoch_start_timestamp: 0,
+                epoch: 0,
+                leader_schedule_epoch: 0,
+                unix_timestamp: 0,
+            }
+            let clk_ts = if slot == 0 { 0i64 } else { prev_clk.unix_timestamp }
+            let clk_ep_start = if slot == 0 {
+                0i64
+            } else if parent_epoch != current_epoch {
+                prev_clk.unix_timestamp
+            } else {
+                prev_clk.epoch_start_timestamp
+            }
+            let next_clk = ClockSysvar {
+                slot,
+                epoch_start_timestamp: clk_ep_start,
+                epoch: current_epoch,
+                leader_schedule_epoch: schedule.get_leader_schedule_epoch(slot),
+                unix_timestamp: clk_ts,
+            }
+            cap = blk_update_sysvar_account(mut bank, slot, cap, CLOCK, CLOCK_BYTES, encode_clock(next_clk))
+        } else {
+            let old_clk_lam = bank.store.balance(CLOCK)
+            let eff_ns = if cur_slot_params.ns_per_slot > 0 { cur_slot_params.ns_per_slot } else { 400_000_000u64 }
+            update_clock_tower(mut bank.store, slot, parent_epoch, clock_stakes, eff_ns, 0i64)
+            let new_clk_lam = bank.store.balance(CLOCK)
+            if new_clk_lam > old_clk_lam { cap = blk_cap_add(cap, new_clk_lam - old_clk_lam) }
+            else if new_clk_lam < old_clk_lam { cap = blk_cap_sub(cap, old_clk_lam - new_clk_lam) }
+            bank.sync_tracker_lthash()
+        }
+    }
+
+    // 4. \`update_last_restart_slot()\`: hard_forks is empty in block conformance, so target is 0.
+    if bank.store.place(RESTART) != NO_PLACE {
+        let cur_lrs_is_zero = match bank.store.account(RESTART) {
+            .Some(acc) => acc.data.len() >= 8 && std.bytes.load_u64_le(acc.data, 0) == 0u64,
+            .None => false,
+        }
+        if !cur_lrs_is_zero {
+            let z8: [u8; 8] = [0u8; 8]
+            cap = blk_update_sysvar_account(mut bank, slot, cap, RESTART, 8u64, z8)
+        }
+    }
+
+    let derived_lps = blk_derive_lps(rbh_lps, target_lps, target_sigs_per_slot, parent_sig_count)
+    let blk_sig_fee_lps = if derived_lps == 0u64 { 0u64 } else { 5000u64 }
+    let nonce_bhq_lps = if bhq.len() > 0 { bhq[bhq.len() - 1].1 } else { derived_lps }
+    let tx_feats = tx_features_from_list(features)
+    let vote_feats = vote_features_from_list(features)
+
+    let tx_cfg = TxExecConfig {
+        features: tx_feats.clone(),
+        blockhash_queue: bhq.clone(),
+        rbh_lamports_per_signature: nonce_bhq_lps,
+        lamports_per_signature: blk_sig_fee_lps,
+        total_epoch_stake,
+        commit_to_store: true,
+        verify_signatures: false,
+    }
+
+    // Exact Agave 4.5.2 \`SlotParams::cost_limits\` (\`runtime/src/slot_params.rs\`).
+    let (acct_lim, blk_lim, alloc_lim) = cur_slot_params.cost_limits(has_feature(features, BLK_FEAT_RAISE_100M))
+
+    let ct = BlockCostTracker.new(blk_lim, acct_lim, alloc_lim)
+    let has_error = false
+    for i in 0..txns.len() {
+        let res = bank.execute_tx_strict(txns[i], tx_cfg)
+        if !res.executed {
+            has_error = true
+            continue
+        }
+        if res.txn_error == 0u32 {
+            for mp in res.modified_accounts {
+                if mp.0 == INCINERATOR {
+                    incinerator_modified = true
+                }
+                if evicted_inert_map.contains(mp.0) {
+                    let _ = evicted_inert_map.remove(mp.0)
+                }
+            }
+        }
+        let wkeys: Vec<Key> = if res.write_keys.len() > 0 {
+            res.write_keys.clone()
+        } else {
+            let resolved: Vec<Key> = []
+            if resolve_tx_accounts(bank.store, txns[i]) is .Some((ak, aw, _, _, _)) {
+                for j in 0..ak.len() {
+                    if aw[j] { resolved.push(ak[j]) }
+                }
+            }
+            move resolved
+        }
+        let meta = tx_metas[i]
+        if !ct.try_add_tx_exact(
+            meta.tx_sigs,
+            meta.ed_sigs,
+            meta.k1_sigs,
+            meta.r1_sigs,
+            meta.num_write_locks,
+            wkeys,
+            meta.ix_data_bytes,
+            res.executed_units,
+            res.loaded_accounts_data_size,
+            meta.allocated_bytes,
+        ) {
+            has_error = true
+        }
+    }
+
+    // Register poh blockhash into blockhash_queue (HashMap dedup semantics) & rebuild RecentBlockhashes (6,008B zero-padded).
+    bhq.push((poh, derived_lps))
+    if bank.store.place(BLOCKHASHES) != NO_PLACE {
+        let uniq_rbh: Vec<(Key, u64)> = Vec.with_capacity(150u64)
+        let idx_q = bhq.len()
+        while idx_q > 0 && uniq_rbh.len() < 150u64 {
+            idx_q -= 1
+            let cand_k = bhq[idx_q].0
+            let seen_k = false
+            for prev in uniq_rbh {
+                if prev.0 == cand_k { seen_k = true; break }
+            }
+            if !seen_k {
+                uniq_rbh.push((cand_k, bhq[idx_q].1))
+            }
+        }
+        let rbh_out = Vec.with_capacity_u8(8 + uniq_rbh.len() * 40)
+        rbh_out.push_u64_le(uniq_rbh.len())
+        for one in uniq_rbh {
+            rbh_out.push_bytes(one.0.bytes)
+            rbh_out.push_u64_le(one.1)
+        }
+        cap = blk_update_sysvar_account(mut bank, slot, cap, BLOCKHASHES, 6_008u64, rbh_out)
+    }
+
+    // Agave \`Bank::freeze()\`:
+    // 1. \`distribute_transaction_fee_details()\` (always statically \`DEFAULT_BURN_PERCENT = 50\`, wrapping cap sub).
+    let burned_total: u64 = 0
+    if leader_node != SYSTEM {
+        let fee_out = distribute_block_fees_agave(
+            mut bank.store,
+            slot,
+            bank.tracker.slot_base_fees,
+            bank.tracker.slot_priority_fees,
+            leader_node,
+            leader_vote,
+            collector_id,
+            commission_bps,
+            vote_feats.custom_commission_collector,
+            vote_feats.block_revenue_sharing,
+            tx_feats.relax_post_exec_min_balance_check,
+            50u8,
+        )
+        burned_total = burned_total.saturating_add(fee_out.total_burned)
+        if fee_out.incinerator_touched { incinerator_modified = true }
+    } else {
+        burned_total = burned_total.saturating_add(bank.tracker.slot_base_fees.saturating_mul(50u64) / 100u64)
+    }
+    cap = blk_cap_sub(cap, burned_total)
+
+    // 2. \`update_slot_history()\`: exact Agave \`SlotHistory::add(slot)\` + \`update_sysvar_account\`.
+    if bank.store.place(SLOT_HISTORY) != NO_PLACE {
+        let sh_place = bank.store.place(SLOT_HISTORY)
+        let sh_data = if slot_history_validate_header(bank.store.kept[sh_place].account.data) {
+            bank.store.kept[sh_place].account.data.clone()
+        } else {
+            slot_history_init()
+        }
+        let _ = slot_history_add(mut sh_data, slot)
+        cap = blk_update_sysvar_account(mut bank, slot, cap, SLOT_HISTORY, SLOT_HISTORY_BYTES, sh_data)
+    }
+
+    // 3. \`run_incinerator()\`: wrapping cap sub.
+    let incin_burned = run_incinerator(mut bank.store, incinerator_modified)
+    cap = blk_cap_sub(cap, incin_burned)
+    bank.sync_tracker_lthash()
+
+    let out_cap: u64 = if has_error { 0u64 } else { cap }
+    let out_bh: [u8; 32] = if has_error {
+        [0u8; 32]
+    } else {
+        bank_hash_agave(parent_bank_hash, bank.tracker.sig_count, poh.bytes, bank.store.lthash, 0u64)
+    }
+    let delegations: Vec<BlkStakeDel> = if has_error { [] } else { blk_collect_stake_delegations(bank.store, evicted_inert_map) }
+
+    out.push(7)
+    out.push(if has_error { 1u8 } else { 0u8 })
+    out.push_u64_le(out_cap)
+    out.push_bytes(out_bh)
+    out.push_u64_le(ct.block_cost)
+    out.push(1u8)
+    out.push_u64_le(lsched.leaders_epoch)
+    out.push_u64_le(lsched.leaders_slot0)
+    out.push_u64_le(lsched.leaders_slot_cnt)
+    out.push_u64_le(lsched.leader_pub_cnt)
+    out.push_u64_le(lsched.leaders_sched_cnt)
+    write_blob(mut out, lsched.hash)
+    out.push_u32_le(delegations.len().to_u32())
+    for sd in delegations {
+        out.push_bytes(sd.stake_account.bytes)
+        out.push_bytes(sd.vote_account.bytes)
+        out.push_u64_le(sd.stake)
+        out.push_u64_le(sd.activation_epoch)
+        out.push_u64_le(sd.deactivation_epoch)
+        out.push_u64_le(sd.credits_observed)
+        out.push_u64_le(sd.lamports)
+        out.push_u64_le(sd.data_len)
+    }
+    .Some(())
+}
+
 pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -673,6 +1839,12 @@ pub fn main() fails { std.sys.IoError } {
                 run_vm_validate(v.to_u64(), ro, wl, mut out)
             } else if kind == 3 || kind == 4 {
                 if run_vm_or_syscall(kind, mut rd, mut out) is .None { break }
+            } else if kind == 5 {
+                if run_instr(mut rd, mut out) is .None { break }
+            } else if kind == 6 {
+                if run_txn(mut rd, mut out) is .None { break }
+            } else if kind == 7 {
+                if run_block(mut rd, mut out) is .None { break }
             }
         }
         std.sys.Fs.write_durable(args[1], out, .Ordered)?
@@ -761,7 +1933,8 @@ export function ensureBloodBinary({ rebuild = false } = {}) {
 
   const buildScript = [
     "set -euo pipefail",
-    `export PATH="$HOME/.blood/bin:$PATH" BLOOD_JOBS="\${BLOOD_JOBS:-6}"`,
+    `if [ -n "\${BLOOD_BIN:-}" ]; then BLOOD_DIR="$BLOOD_BIN"; elif [ -x "$HOME/.blood/toolchains/v0.0.28/blood" ]; then BLOOD_DIR="$HOME/.blood/toolchains/v0.0.28"; else BLOOD_DIR="$HOME/.blood/bin"; fi`,
+    `export PATH="$BLOOD_DIR:$PATH" BLOOD_JOBS="\${BLOOD_JOBS:-4}"`,
     `WORK="${workExpr}"`,
     `mkdir -p "$WORK/svm" "$WORK/bin"`,
     `rm -rf "$WORK/svm"/*`,
@@ -941,8 +2114,521 @@ function encodeVmOrSyscallRequest(w, kind, fixture, extraMeta) {
   }
 }
 
+function encodeShortVec(parts, len) {
+  let n = len >>> 0;
+  while (true) {
+    let elem = n & 0x7f;
+    n >>>= 7;
+    if (n === 0) {
+      parts.push(Buffer.from([elem]));
+      break;
+    }
+    parts.push(Buffer.from([elem | 0x80]));
+  }
+}
+
+/**
+ * Reconstructs raw Solana wire transaction bytes (Legacy, V0, or SIMD-0385 V1)
+ * from a decoded `SanitizedTransaction` message. Returns empty buffer if unencodable.
+ */
+export function serializeSanitizedTx(tx) {
+  const msg = tx?.message;
+  if (!msg) return Buffer.alloc(0);
+  // Match Agave svm/src/conformance/versioned_message.rs:19-34:
+  // truncate u32 header fields to u8 first, then clamp num_required_signatures >= 1.
+  const rawHdr = msg.header;
+  const hdr = rawHdr
+    ? {
+        num_required_signatures: Math.max(1, (rawHdr.num_required_signatures ?? 0) & 0xff),
+        num_readonly_signed_accounts: (rawHdr.num_readonly_signed_accounts ?? 0) & 0xff,
+        num_readonly_unsigned_accounts: (rawHdr.num_readonly_unsigned_accounts ?? 0) & 0xff,
+      }
+    : {
+        num_required_signatures: 1,
+        num_readonly_signed_accounts: 0,
+        num_readonly_unsigned_accounts: 0,
+      };
+
+  const version = msg.version ?? TransactionVersion.V0;
+  let sigs = tx.signatures ?? [];
+  if (sigs.length === 0 && version !== TransactionVersion.V1) {
+    // Match Agave conformance/src/txn.rs:88-91 default single zero signature.
+    sigs = [Buffer.alloc(64)];
+  }
+  const keys = msg.account_keys ?? [];
+  const ixs = msg.instructions ?? [];
+  const alts = msg.address_table_lookups ?? [];
+
+  if (
+    hdr.num_required_signatures > 0xff ||
+    hdr.num_readonly_signed_accounts > 0xff ||
+    hdr.num_readonly_unsigned_accounts > 0xff
+  ) {
+    return Buffer.alloc(0);
+  }
+
+  const fixed = (buf, len) => {
+    const out = Buffer.alloc(len);
+    if (buf && buf.length) Buffer.from(buf).copy(out, 0, 0, Math.min(len, buf.length));
+    return out;
+  };
+
+  if (version === TransactionVersion.V1) {
+    if (ixs.length > 0xff || keys.length > 0xff) return Buffer.alloc(0);
+    const parts = [];
+    const cfg = msg.v1_config ?? {};
+    let mask = 0;
+    if (cfg.priority_fee !== undefined && cfg.priority_fee !== null) mask |= 0x03;
+    if (cfg.compute_unit_limit !== undefined && cfg.compute_unit_limit !== null) mask |= 0x04;
+    if (cfg.loaded_accounts_data_size_limit !== undefined && cfg.loaded_accounts_data_size_limit !== null) mask |= 0x08;
+    if (cfg.heap_size !== undefined && cfg.heap_size !== null) mask |= 0x10;
+
+    const head = Buffer.alloc(8);
+    head[0] = 0x81;
+    head[1] = hdr.num_required_signatures & 0xff;
+    head[2] = hdr.num_readonly_signed_accounts & 0xff;
+    head[3] = hdr.num_readonly_unsigned_accounts & 0xff;
+    head.writeUInt32LE(mask >>> 0, 4);
+    parts.push(head);
+    parts.push(fixed(msg.recent_blockhash, 32));
+    parts.push(Buffer.from([ixs.length & 0xff, keys.length & 0xff]));
+    for (const k of keys) parts.push(fixed(k, 32));
+    if (mask & 0x01) {
+      const b = Buffer.alloc(8);
+      b.writeBigUInt64LE(BigInt.asUintN(64, BigInt(cfg.priority_fee)), 0);
+      parts.push(b);
+    }
+    if (mask & 0x04) {
+      const b = Buffer.alloc(4);
+      b.writeUInt32LE(Number(cfg.compute_unit_limit) >>> 0, 0);
+      parts.push(b);
+    }
+    if (mask & 0x08) {
+      const b = Buffer.alloc(4);
+      b.writeUInt32LE(Number(cfg.loaded_accounts_data_size_limit) >>> 0, 0);
+      parts.push(b);
+    }
+    if (mask & 0x10) {
+      const b = Buffer.alloc(4);
+      b.writeUInt32LE(Number(cfg.heap_size) >>> 0, 0);
+      parts.push(b);
+    }
+    const ixHeads = Buffer.alloc(ixs.length * 4);
+    const ixBodies = [];
+    for (let i = 0; i < ixs.length; i++) {
+      const ix = ixs[i];
+      const accts = ix.accounts ?? [];
+      const data = Buffer.isBuffer(ix.data) ? ix.data : Buffer.from(ix.data ?? []);
+      if (accts.length > 0xff || data.length > 0xffff) return Buffer.alloc(0);
+      ixHeads[i * 4] = ix.program_id_index & 0xff;
+      ixHeads[i * 4 + 1] = accts.length & 0xff;
+      ixHeads.writeUInt16LE(data.length, i * 4 + 2);
+      ixBodies.push(Buffer.from(accts.map((a) => a & 0xff)));
+      if (data.length) ixBodies.push(data);
+    }
+    parts.push(ixHeads, ...ixBodies);
+    for (const s of sigs) parts.push(fixed(s, 64));
+    return Buffer.concat(parts);
+  }
+
+  // Legacy (version === 1) or V0 (version === 0)
+  if (sigs.length > 0x7f) return Buffer.alloc(0);
+  const parts = [];
+  encodeShortVec(parts, sigs.length);
+  for (const s of sigs) parts.push(fixed(s, 64));
+
+  if (version === TransactionVersion.V0) {
+    parts.push(Buffer.from([0x80]));
+  } else if (version !== TransactionVersion.LEGACY) {
+    return Buffer.alloc(0);
+  }
+
+  parts.push(
+    Buffer.from([
+      hdr.num_required_signatures & 0xff,
+      hdr.num_readonly_signed_accounts & 0xff,
+      hdr.num_readonly_unsigned_accounts & 0xff,
+    ])
+  );
+  encodeShortVec(parts, keys.length);
+  for (const k of keys) parts.push(fixed(k, 32));
+  parts.push(fixed(msg.recent_blockhash, 32));
+
+  encodeShortVec(parts, ixs.length);
+  for (const ix of ixs) {
+    const accts = ix.accounts ?? [];
+    const data = Buffer.isBuffer(ix.data) ? ix.data : Buffer.from(ix.data ?? []);
+    parts.push(Buffer.from([ix.program_id_index & 0xff]));
+    encodeShortVec(parts, accts.length);
+    if (accts.length) parts.push(Buffer.from(accts.map((a) => a & 0xff)));
+    encodeShortVec(parts, data.length);
+    if (data.length) parts.push(data);
+  }
+
+  if (version === TransactionVersion.V0) {
+    encodeShortVec(parts, alts.length);
+    for (const alt of alts) {
+      const wr = alt.writable_indexes ?? [];
+      const ro = alt.readonly_indexes ?? [];
+      parts.push(fixed(alt.account_key, 32));
+      encodeShortVec(parts, wr.length);
+      if (wr.length) parts.push(Buffer.from(wr.map((idx) => idx & 0xff)));
+      encodeShortVec(parts, ro.length);
+      if (ro.length) parts.push(Buffer.from(ro.map((idx) => idx & 0xff)));
+    }
+  }
+
+  return Buffer.concat(parts);
+}
+
+function encodeAcctList(w, accounts) {
+  const list = accounts ?? [];
+  w.u32(list.length);
+  for (const a of list) {
+    w.fixedBytes(a.address, 32);
+    w.fixedBytes(a.owner, 32);
+    w.u64(a.lamports ?? 0n);
+    w.u8(a.executable ? 1 : 0);
+    w.blob(a.data);
+  }
+}
+
+function encodeInstrRequest(w, fixture) {
+  const instr = fixture.input;
+  const rawAccounts = instr.accounts ?? [];
+  const dedupAccounts = [];
+  const seenAddr = new Map();
+  const remap = new Array(rawAccounts.length);
+  for (let i = 0; i < rawAccounts.length; i++) {
+    const keyHex = Buffer.from(rawAccounts[i].address ?? []).toString("hex");
+    if (seenAddr.has(keyHex)) {
+      remap[i] = seenAddr.get(keyHex);
+    } else {
+      const idx = dedupAccounts.length;
+      seenAddr.set(keyHex, idx);
+      dedupAccounts.push(rawAccounts[i]);
+      remap[i] = idx;
+    }
+  }
+  const remappedInstr = {
+    ...instr,
+    accounts: dedupAccounts,
+    instr_accounts: (instr.instr_accounts ?? []).map((ia) => ({
+      ...ia,
+      index: (ia.index ?? 0) < remap.length ? remap[ia.index ?? 0] : (ia.index ?? 0),
+    })),
+  };
+  const ias = transactionRights(remappedInstr);
+
+  w.u8(KIND_INSTR);
+  w.fixedBytes(instr.program_id, 32);
+  w.blob(instr.data);
+  w.u64(instr.cu_avail ?? 0n);
+  encodeAcctList(w, dedupAccounts);
+  w.u32(ias.length);
+  for (const ia of ias) {
+    w.u32(ia.index ?? 0);
+    w.u8(ia.is_writable ? 1 : 0);
+    w.u8(ia.is_signer ? 1 : 0);
+  }
+  const features = instr.features?.features ?? [];
+  w.u32(features.length);
+  for (const f of features) w.u64(f);
+}
+
+function encodeTxnRequest(w, fixture) {
+  const ctx = fixture.input;
+  const bank = ctx.bank ?? {};
+  w.u8(KIND_TXN);
+  w.blob(serializeSanitizedTx(ctx.tx));
+  encodeAcctList(w, ctx.account_shared_data);
+  const bhq = bank.blockhash_queue ?? [];
+  w.u32(bhq.length);
+  for (const e of bhq) {
+    w.fixedBytes(e.blockhash, 32);
+    w.u64(e.lamports_per_signature ?? 0n);
+  }
+  w.u32(bank.rbh_lamports_per_signature ?? 0);
+  w.u64(bank.fee_rate_governor?.target_lamports_per_signature ?? 0n);
+  w.u32(bank.fee_rate_governor?.burn_percent ?? 50);
+  w.u64(bank.total_epoch_stake ?? 0n);
+  const features = bank.features?.features ?? [];
+  w.u32(features.length);
+  for (const f of features) w.u64(f);
+}
+
+function f64ToU64Bits(v) {
+  const b = Buffer.allocUnsafe(8);
+  b.writeDoubleLE(Number(v ?? 0), 0);
+  return b.readBigUInt64LE(0);
+}
+
+function encodePrevVoteList(w, votes) {
+  const list = votes ?? [];
+  w.u32(list.length);
+  for (const v of list) {
+    w.fixedBytes(v.address, 32);
+    w.fixedBytes(v.node_pubkey, 32);
+    w.u64(v.stake ?? 0n);
+    w.u32(v.commission_bps ?? 0);
+    w.u32(v.version ?? 0);
+    const hasIrc = !!(v.inflation_rewards_collector && v.inflation_rewards_collector.length === 32);
+    w.u8(hasIrc ? 1 : 0);
+    w.fixedBytes(hasIrc ? v.inflation_rewards_collector : v.address, 32);
+    const hasBrc = !!(v.block_revenue_collector && v.block_revenue_collector.length === 32);
+    w.u8(hasBrc ? 1 : 0);
+    w.fixedBytes(hasBrc ? v.block_revenue_collector : v.node_pubkey, 32);
+    w.u32(v.block_revenue_commission_bps ?? 10000);
+    w.u64(v.pending_delegator_rewards ?? 0n);
+    const ecs = v.epoch_credits ?? [];
+    w.u32(ecs.length);
+    for (const ec of ecs) {
+      w.u64(ec.epoch ?? 0n);
+      w.u64(ec.credits ?? 0n);
+      w.u64(ec.prev_credits ?? 0n);
+    }
+  }
+}
+
+const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+function base58ToHex32(s) {
+  let n = 0n;
+  for (const c of s) n = n * 58n + BigInt(B58_ALPHABET.indexOf(c));
+  const out = Buffer.alloc(32);
+  for (let i = 31; i >= 0; i--) {
+    out[i] = Number(n & 0xffn);
+    n >>= 8n;
+  }
+  return out.toString("hex");
+}
+
+const VIRTUAL_ADDRESS_SPACE_ADJUSTMENTS_FEATURE_ID = 0xce2f9f1c3aeba901n;
+const BLS_PUBKEY_VOTE_FEATURE_ID = 0xe24990064fed4a91n;
+const CREATE_ACCOUNT_ALLOW_PREFUND_FEATURE_ID = 0x632b9b7c9e9a3257n;
+
+const PROG_HEX_SYSTEM = base58ToHex32("11111111111111111111111111111111");
+const PROG_HEX_COMPUTE_BUDGET = base58ToHex32("ComputeBudget111111111111111111111111111111");
+const PROG_HEX_LOADER_V1 = base58ToHex32("BPFLoader1111111111111111111111111111111111");
+const PROG_HEX_LOADER_V2 = base58ToHex32("BPFLoader2111111111111111111111111111111111");
+const PROG_HEX_LOADER_V3 = base58ToHex32("BPFLoaderUpgradeab1e11111111111111111111111");
+const PROG_HEX_LOADER_V4 = base58ToHex32("LoaderV411111111111111111111111111111111111");
+const PROG_HEX_ED25519 = base58ToHex32("Ed25519SigVerify111111111111111111111111111");
+const PROG_HEX_SECP256K1 = base58ToHex32("KeccakSecp256k11111111111111111111111111111");
+const PROG_HEX_SECP256R1 = base58ToHex32("Secp256r1SigVerify1111111111111111111111111");
+const PROG_HEX_VOTE = base58ToHex32("Vote111111111111111111111111111111111111111");
+
+function computeTxnCuLimit(tx, featuresList) {
+  const msg = tx?.message;
+  if (!msg) return 0n;
+  const MAX_CU = 1_400_000n;
+  const version = msg.version ?? TransactionVersion.V0;
+  if (version === TransactionVersion.V1) {
+    const raw = msg.v1_config?.compute_unit_limit;
+    if (raw !== undefined && raw !== null) {
+      const v = BigInt(raw >>> 0);
+      return v > MAX_CU ? MAX_CU : v;
+    }
+    return 0n;
+  }
+  const keys = msg.account_keys ?? [];
+  const ixs = msg.instructions ?? [];
+  for (const ix of ixs) {
+    const prog = keys[ix.program_id_index & 0xff];
+    if (!prog || prog.length !== 32) continue;
+    if (Buffer.from(prog).toString("hex") === PROG_HEX_COMPUTE_BUDGET) {
+      const d = Buffer.isBuffer(ix.data) ? ix.data : Buffer.from(ix.data ?? []);
+      if (d.length >= 5 && d[0] === 2) {
+        const v = BigInt(d.readUInt32LE(1));
+        return v > MAX_CU ? MAX_CU : v;
+      }
+    }
+  }
+  const blsVote = (featuresList ?? []).includes(BLS_PUBKEY_VOTE_FEATURE_ID);
+  let sum = 0n;
+  for (const ix of ixs) {
+    const prog = keys[ix.program_id_index & 0xff];
+    const hex = prog && prog.length === 32 ? Buffer.from(prog).toString("hex") : "";
+    const isBuiltin =
+      hex === PROG_HEX_SYSTEM ||
+      hex === PROG_HEX_COMPUTE_BUDGET ||
+      hex === PROG_HEX_LOADER_V1 ||
+      hex === PROG_HEX_LOADER_V2 ||
+      hex === PROG_HEX_LOADER_V3 ||
+      hex === PROG_HEX_LOADER_V4 ||
+      hex === PROG_HEX_SECP256K1 ||
+      hex === PROG_HEX_ED25519 ||
+      (!blsVote && hex === PROG_HEX_VOTE);
+    sum += isBuiltin ? 3_000n : 200_000n;
+  }
+  return sum > MAX_CU ? MAX_CU : sum;
+}
+
+function computeBlockTxCostMeta(tx, featuresList) {
+  const msg = tx?.message;
+  if (!msg) {
+    return { tx_sigs: 0n, ed_sigs: 0n, k1_sigs: 0n, r1_sigs: 0n, num_write_locks: 0n, ix_data_bytes: 0n, allocated_bytes: 0n };
+  }
+  const rawHdr = msg.header;
+  const reqSigs = rawHdr ? Math.max(1, (rawHdr.num_required_signatures ?? 0) & 0xff) : 1;
+  const roSigned = rawHdr ? (rawHdr.num_readonly_signed_accounts ?? 0) & 0xff : 0;
+  const roUnsigned = rawHdr ? (rawHdr.num_readonly_unsigned_accounts ?? 0) & 0xff : 0;
+  const keys = msg.account_keys ?? [];
+  const version = msg.version ?? TransactionVersion.V0;
+  const alts = version === TransactionVersion.V0 ? (msg.address_table_lookups ?? []) : [];
+
+  const staticWrSigned = Math.max(0, reqSigs - roSigned);
+  const staticUnsigned = Math.max(0, keys.length - reqSigs);
+  const staticWrUnsigned = Math.max(0, staticUnsigned - roUnsigned);
+  let altWr = 0;
+  for (const a of alts) altWr += (a.writable_indexes ?? []).length;
+  const num_write_locks = BigInt(staticWrSigned + staticWrUnsigned + altWr);
+
+  let ed_sigs = 0n;
+  let k1_sigs = 0n;
+  let r1_sigs = 0n;
+  let ix_data_bytes = 0;
+  let allocSum = 0n;
+  let allocFailed = false;
+  const allowPrefund = (featuresList ?? []).includes(CREATE_ACCOUNT_ALLOW_PREFUND_FEATURE_ID);
+  const MAX_PERMITTED_DATA_LEN = 10_485_760n;
+  const MAX_TX_ALLOC = 20_971_520n;
+
+  for (const ix of msg.instructions ?? []) {
+    const d = Buffer.isBuffer(ix.data) ? ix.data : Buffer.from(ix.data ?? []);
+    ix_data_bytes = (ix_data_bytes + d.length) & 0xffff;
+    const prog = keys[ix.program_id_index & 0xff];
+    const phex = prog && prog.length === 32 ? Buffer.from(prog).toString("hex") : "";
+    if (d.length > 0) {
+      if (phex === PROG_HEX_ED25519) ed_sigs += BigInt(d[0]);
+      else if (phex === PROG_HEX_SECP256K1) k1_sigs += BigInt(d[0]);
+      else if (phex === PROG_HEX_SECP256R1) r1_sigs += BigInt(d[0]);
+    }
+    if (!allocFailed && phex === PROG_HEX_SYSTEM) {
+      if (d.length < 4) {
+        allocFailed = true;
+      } else {
+        const tag = d.readUInt32LE(0);
+        let space = null;
+        if (tag === 0) {
+          if (d.length < 52) allocFailed = true;
+          else space = d.readBigUInt64LE(12);
+        } else if (tag === 1 || tag === 6 || tag === 7) {
+          if (d.length < 36) allocFailed = true;
+        } else if (tag === 2 || tag === 5) {
+          if (d.length < 12) allocFailed = true;
+        } else if (tag === 3) {
+          if (d.length < 44) allocFailed = true;
+          else {
+            const slen = d.readBigUInt64LE(36);
+            if (slen > BigInt(d.length) || 44n + slen + 48n > BigInt(d.length)) allocFailed = true;
+            else space = d.readBigUInt64LE(44 + Number(slen) + 8);
+          }
+        } else if (tag === 4 || tag === 12) {
+          // ok, no allocation
+        } else if (tag === 8) {
+          if (d.length < 12) allocFailed = true;
+          else space = d.readBigUInt64LE(4);
+        } else if (tag === 9) {
+          if (d.length < 44) allocFailed = true;
+          else {
+            const slen = d.readBigUInt64LE(36);
+            if (slen > BigInt(d.length) || 44n + slen + 40n > BigInt(d.length)) allocFailed = true;
+            else space = d.readBigUInt64LE(44 + Number(slen));
+          }
+        } else if (tag === 10) {
+          if (d.length < 44) allocFailed = true;
+          else {
+            const slen = d.readBigUInt64LE(36);
+            if (slen > BigInt(d.length) || 44n + slen + 32n > BigInt(d.length)) allocFailed = true;
+          }
+        } else if (tag === 11) {
+          if (d.length < 20) allocFailed = true;
+          else {
+            const slen = d.readBigUInt64LE(12);
+            if (slen > BigInt(d.length) || 20n + slen + 32n > BigInt(d.length)) allocFailed = true;
+          }
+        } else if (tag === 13) {
+          if (!allowPrefund || d.length < 52) allocFailed = true;
+          else space = d.readBigUInt64LE(12);
+        } else {
+          allocFailed = true;
+        }
+        if (!allocFailed && space !== null) {
+          if (space > MAX_PERMITTED_DATA_LEN) allocFailed = true;
+          else allocSum += space;
+        }
+      }
+    }
+  }
+  const allocated_bytes = allocFailed ? 0n : (allocSum > MAX_TX_ALLOC ? MAX_TX_ALLOC : allocSum);
+  return {
+    tx_sigs: BigInt(reqSigs),
+    ed_sigs,
+    k1_sigs,
+    r1_sigs,
+    num_write_locks,
+    ix_data_bytes: BigInt(ix_data_bytes),
+    allocated_bytes,
+  };
+}
+
+function encodeBlockRequest(w, fixture) {
+  const ctx = fixture.input;
+  const bank = ctx.bank ?? {};
+  w.u8(KIND_BLOCK);
+  w.u64(bank.slot ?? 0n);
+  w.u64(bank.parent_slot ?? 0n);
+  w.u64(bank.capitalization ?? 0n);
+  w.u64(bank.block_height ?? 0n);
+  w.fixedBytes(bank.ns_per_slot, 16);
+  w.fixedBytes(bank.poh, 32);
+  w.fixedBytes(bank.parent_bank_hash, 32);
+  w.fixedBytes(bank.parent_lt_hash, 2048);
+  w.u64(bank.parent_signature_count ?? 0n);
+  w.u32(bank.rbh_lamports_per_signature ?? 0);
+  w.u64(bank.fee_rate_governor?.target_lamports_per_signature ?? 0n);
+  w.u64(bank.fee_rate_governor?.target_signatures_per_slot ?? 0n);
+  w.u32(bank.fee_rate_governor?.burn_percent ?? 50);
+  const infl = bank.inflation ?? {};
+  w.u64(f64ToU64Bits(infl.initial ?? 0));
+  w.u64(f64ToU64Bits(infl.terminal ?? 0));
+  w.u64(f64ToU64Bits(infl.taper ?? 0));
+  w.u64(f64ToU64Bits(infl.foundation ?? 0));
+  w.u64(f64ToU64Bits(infl.foundation_term ?? 0));
+  const bhq = bank.blockhash_queue ?? [];
+  w.u32(bhq.length);
+  for (const e of bhq) {
+    w.fixedBytes(e.blockhash, 32);
+    w.u64(e.lamports_per_signature ?? 0n);
+  }
+  const features = bank.features?.features ?? [];
+  w.u32(features.length);
+  for (const f of features) w.u64(f);
+  encodePrevVoteList(w, bank.vote_accounts_t_1);
+  encodePrevVoteList(w, bank.vote_accounts_t_2);
+  encodeAcctList(w, ctx.acct_states);
+  const txns = ctx.txns ?? [];
+  w.u32(txns.length);
+  for (const tx of txns) {
+    w.blob(serializeSanitizedTx(tx));
+    const meta = computeBlockTxCostMeta(tx, features);
+    w.u64(meta.tx_sigs);
+    w.u64(meta.ed_sigs);
+    w.u64(meta.k1_sigs);
+    w.u64(meta.r1_sigs);
+    w.u64(meta.num_write_locks);
+    w.u64(meta.ix_data_bytes);
+    w.u64(meta.allocated_bytes);
+  }
+}
+
 /** So many cases go to the native Blood SVM in one call: what comes back has to fit into one buffer of Node. */
 const BATCH_CASES = 1000;
+const BATCH_CASES_BY_SCHEMA = Object.freeze({
+  block: 20,
+  txn: 100,
+  instr: 250,
+});
 
 /**
  * Executes an array of decoded conformance cases on the native Blood SVM.
@@ -950,16 +2636,50 @@ const BATCH_CASES = 1000;
 export function executeCasesBatch(decodedCases, { rebuild = false } = {}) {
   ensureBloodBinary({ rebuild });
   const results = [];
-  for (let from = 0; from < decodedCases.length; from += BATCH_CASES) {
-    const cases = decodedCases.slice(from, from + BATCH_CASES);
+  let from = 0;
+  while (from < decodedCases.length) {
+    let limit = BATCH_CASES;
+    for (let i = from; i < Math.min(decodedCases.length, from + limit); i++) {
+      const cap = BATCH_CASES_BY_SCHEMA[decodedCases[i].schema];
+      if (cap && cap < limit) limit = cap;
+    }
+    const cases = decodedCases.slice(from, from + limit);
     const batch = executeBatch(cases);
     // Of the memory of a vector from outside only the hashes are compared.
     batch.forEach((result, i) => {
       if (!cases[i].meta?.golden && result.heap) result.heap = result.stack = result.rodata = null;
     });
     results.push(...batch);
+    from += cases.length;
   }
   return results;
+}
+
+function readAcctList(rd) {
+  const n = rd.u32();
+  const list = [];
+  for (let i = 0; i < n; i++) {
+    const address = rd.bytes(32);
+    const owner = rd.bytes(32);
+    const lamports = rd.u64();
+    const executable = rd.u8() === 1;
+    const data = rd.blob();
+    list.push({ address, owner, lamports, executable, data, data_hash: xxh64OrZero(data) });
+  }
+  return list;
+}
+
+function extractLastReturnData(log) {
+  let ret = null;
+  for (const line of log) {
+    if (/^Program \w+ invoke \[1\]$/.test(line)) {
+      ret = null;
+    } else {
+      const m = /^Program return: \w+ ([A-Za-z0-9+/=]+)$/.exec(line);
+      if (m) ret = Buffer.from(m[1], "base64");
+    }
+  }
+  return ret;
 }
 
 function executeBatch(decodedCases) {
@@ -982,6 +2702,12 @@ function executeBatch(decodedCases) {
       encodeVmOrSyscallRequest(w, KIND_VM_INTERP, item.fixture, item.meta);
     } else if (item.schema === "syscall") {
       encodeVmOrSyscallRequest(w, KIND_SYSCALL, item.fixture, item.meta);
+    } else if (item.schema === "instr") {
+      encodeInstrRequest(w, item.fixture);
+    } else if (item.schema === "txn") {
+      encodeTxnRequest(w, item.fixture);
+    } else if (item.schema === "block") {
+      encodeBlockRequest(w, item.fixture);
     } else {
       throw new Error(`Unsupported conformance schema for Blood execution: ${item.schema}`);
     }
@@ -1049,6 +2775,111 @@ function executeBatch(decodedCases) {
         result: err_code,
         success: err_code === 0,
         err_at,
+      });
+    } else if (kind === KIND_INSTR) {
+      const result = rd.u32() | 0;
+      const custom_err = rd.u32();
+      const cu_avail = rd.u64();
+      const return_data = rd.blob();
+      const modified_accounts = readAcctList(rd);
+      const err_msg = rd.blob().toString("utf8");
+      const log = rd.blob().toString("latin1").split("\n");
+      results.push({
+        kind: "instr",
+        result,
+        custom_err,
+        cu_avail,
+        depleted_units: result === 0 ? 0n : depletedUnits(log, cu_avail),
+        return_data,
+        return_data_hash: xxh64OrZero(return_data),
+        modified_accounts,
+        err_msg,
+      });
+    } else if (kind === KIND_TXN) {
+      const executed = rd.u8() === 1;
+      const txn_error = rd.u32();
+      const instruction_error = rd.u32();
+      const instruction_error_index = rd.u32();
+      const custom_error = rd.u32();
+      const executed_units = rd.u64();
+      const depleted_units = rd.u64();
+      const transaction_fee = rd.u64();
+      const prioritization_fee = rd.u64();
+      const loaded_accounts_data_size = rd.u64();
+      const return_data = rd.blob();
+      const modified_accounts = readAcctList(rd);
+      const rollback_accounts = readAcctList(rd);
+      const err_msg = rd.blob().toString("utf8");
+      // Agave \`conformance/src/txn.rs::direct_mapping_handle_cu_exhaustion\`:
+      // When \`virtual_address_space_adjustments\` is active, execution failed, and CU meter is exhausted
+      // (\`cu_avail == 0\`), zero \`data_hash\` on every account in \`modified_accounts\`.
+      const itemFeats = decodedCases[i]?.fixture?.input?.bank?.features?.features ?? [];
+      if (
+        executed &&
+        txn_error !== 0 &&
+        modified_accounts.length > 0 &&
+        itemFeats.includes(VIRTUAL_ADDRESS_SPACE_ADJUSTMENTS_FEATURE_ID)
+      ) {
+        const cuLimit = computeTxnCuLimit(decodedCases[i].fixture.input.tx, itemFeats);
+        if (cuLimit <= executed_units) {
+          for (const acct of modified_accounts) acct.data_hash = 0n;
+        }
+      }
+      results.push({
+        kind: "txn",
+        executed,
+        txn_error,
+        instruction_error,
+        instruction_error_index,
+        custom_error,
+        return_data_hash: xxh64OrZero(return_data),
+        executed_units,
+        depleted_units,
+        fee_details: { transaction_fee, prioritization_fee },
+        loaded_accounts_data_size,
+        modified_accounts,
+        rollback_accounts,
+        err_msg,
+      });
+    } else if (kind === KIND_BLOCK) {
+      const has_error = rd.u8() === 1;
+      const slot_capitalization = rd.u64();
+      const bank_hash = rd.bytes(32);
+      const block_cost = rd.u64();
+      const has_ls = rd.u8() === 1;
+      let leader_schedule = null;
+      if (has_ls) {
+        leader_schedule = {
+          leaders_epoch: rd.u64(),
+          leaders_slot0: rd.u64(),
+          leaders_slot_cnt: rd.u64(),
+          leader_pub_cnt: rd.u64(),
+          leaders_sched_cnt: rd.u64(),
+          leader_schedule_hash: rd.blob(),
+        };
+      }
+      const sdCount = rd.u32();
+      const stake_delegations = [];
+      for (let s = 0; s < sdCount; s++) {
+        stake_delegations.push({
+          stake_account: rd.bytes(32),
+          vote_account: rd.bytes(32),
+          stake: rd.u64(),
+          activation_epoch: rd.u64(),
+          deactivation_epoch: rd.u64(),
+          credits_observed: rd.u64(),
+          lamports: rd.u64(),
+          data_len: rd.u64(),
+        });
+      }
+      results.push({
+        kind: "block",
+        has_error,
+        slot_capitalization,
+        bank_hash,
+        cost_tracker: { block_cost },
+        leader_schedule,
+        stake_delegations,
       });
     } else {
       const error_kind = rd.u32();
@@ -1195,9 +3026,14 @@ function depletedUnits(log, left) {
   for (const line of log) {
     const consumed = /^Program \w+ consumed (\d+) of (\d+) compute units$/.exec(line);
     if (/^Program \w+ invoke \[\d+\]$/.test(line)) open.push(left);
-    else if (consumed) open[open.length - 1] = BigInt(consumed[2]) - BigInt(consumed[1]);
-    else if (/^Program \w+ success$/.test(line)) open.pop();
-    else if (/^Program \w+ failed: /.test(line)) return open.pop() - left;
+    else if (consumed) {
+      if (open.length > 0) open[open.length - 1] = BigInt(consumed[2]) - BigInt(consumed[1]);
+    } else if (/^Program \w+ success$/.test(line)) open.pop();
+    else if (/^Program \w+ failed: /.test(line)) {
+      if (open.length === 0) return 0n;
+      const diff = open.pop() - left;
+      return diff > 0n ? diff : 0n;
+    }
   }
   return 0n;
 }
@@ -1253,10 +3089,221 @@ function compareLoader(exp, actual) {
   return diffs;
 }
 
+function acctDataHash(acct) {
+  if (acct.data_hash !== undefined && acct.data_hash !== null) return acct.data_hash;
+  return xxh64OrZero(acct.data);
+}
+
+function hexBytes(buf) {
+  return Buffer.from(buf ?? []).toString("hex");
+}
+
+function compareAcctLists(label, expList, actList, diffs) {
+  const expMap = new Map();
+  for (const a of expList ?? []) expMap.set(hexBytes(a.address), a);
+  const actMap = new Map();
+  for (const a of actList ?? []) actMap.set(hexBytes(a.address), a);
+
+  if (expMap.size !== actMap.size) {
+    diffs.push(`${label} count: expected ${expMap.size}, got ${actMap.size}`);
+  }
+  for (const [addrHex, exp] of expMap) {
+    const tag = `${label}[${addrHex.slice(0, 12)}]`;
+    const act = actMap.get(addrHex);
+    if (!act) {
+      diffs.push(`${tag}: missing`);
+      continue;
+    }
+    if (exp.lamports !== act.lamports) {
+      diffs.push(`${tag}.lamports: expected ${exp.lamports}, got ${act.lamports}`);
+    }
+    const expOwner = hexBytes(exp.owner);
+    const actOwner = hexBytes(act.owner);
+    if (expOwner !== actOwner) {
+      diffs.push(`${tag}.owner: expected ${expOwner.slice(0, 12)}, got ${actOwner.slice(0, 12)}`);
+    }
+    if (Boolean(exp.executable) !== Boolean(act.executable)) {
+      diffs.push(`${tag}.executable: expected ${Boolean(exp.executable)}, got ${Boolean(act.executable)}`);
+    }
+    const expDh = acctDataHash(exp);
+    const actDh = acctDataHash(act);
+    if (expDh !== actDh) {
+      diffs.push(`${tag}.data_hash: expected ${hex64(expDh)}, got ${hex64(actDh)}`);
+    }
+  }
+  for (const addrHex of actMap.keys()) {
+    if (!expMap.has(addrHex)) {
+      diffs.push(`${label}[${addrHex.slice(0, 12)}]: unexpected`);
+    }
+  }
+}
+
+const COMPARED_INSTR_FIELDS = new Set([1, 2, 3, 4, 6, 7]);
+
+function compareInstr(exp, actual) {
+  const diffs = [];
+  for (const field of exp._present ?? []) {
+    if (!COMPARED_INSTR_FIELDS.has(field)) diffs.push(`field ${field} is not compared`);
+  }
+  const expOk = exp.result === 0;
+  const actOk = actual.result === 0;
+  if (expOk !== actOk) {
+    const got = actual.err_msg ? `${actual.result} (${actual.err_msg})` : String(actual.result);
+    diffs.push(`result: expected ${exp.result} (${expOk ? "ok" : "err"}), got ${got}`);
+  } else if (!expOk && (exp.result === 26) !== (actual.result === 26)) {
+    const got = actual.err_msg ? `${actual.result} (${actual.err_msg})` : String(actual.result);
+    diffs.push(`result: expected ${exp.result} (${exp.result === 26 ? "custom" : "builtin"}), got ${got}`);
+  }
+  if (exp.custom_err !== actual.custom_err) {
+    diffs.push(`custom_err: expected ${exp.custom_err}, got ${actual.custom_err}`);
+  }
+  if (exp.cu_avail !== actual.cu_avail) {
+    diffs.push(`cu_avail: expected ${exp.cu_avail}, got ${actual.cu_avail}`);
+  }
+  if (exp.depleted_units !== actual.depleted_units) {
+    diffs.push(`depleted_units: expected ${exp.depleted_units}, got ${actual.depleted_units}`);
+  }
+  if (exp.return_data_hash !== actual.return_data_hash) {
+    diffs.push(`return_data_hash: expected ${hex64(exp.return_data_hash)}, got ${hex64(actual.return_data_hash)}`);
+  }
+  if (expOk && actOk) {
+    compareAcctLists("modified_accounts", exp.modified_accounts, actual.modified_accounts, diffs);
+  }
+  return diffs;
+}
+
+const COMPARED_TXN_FIELDS = new Set([1, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17]);
+const COMPARED_FEE_FIELDS = new Set([1, 2]);
+
+function compareTxn(exp, actual) {
+  const diffs = [];
+  for (const field of exp._present ?? []) {
+    if (!COMPARED_TXN_FIELDS.has(field)) diffs.push(`field ${field} is not compared`);
+  }
+  for (const field of exp.fee_details?._present ?? []) {
+    if (!COMPARED_FEE_FIELDS.has(field)) diffs.push(`fee_details field ${field} is not compared`);
+  }
+  const differs = (name, a, b, show = String) => {
+    if (a !== b) diffs.push(`${name}: expected ${show(a)}, got ${show(b)}`);
+  };
+  differs("executed", Boolean(exp.executed), Boolean(actual.executed));
+  if (exp.txn_error !== actual.txn_error) {
+    const got = actual.err_msg ? `${actual.txn_error} (${actual.err_msg})` : String(actual.txn_error);
+    diffs.push(`txn_error: expected ${exp.txn_error}, got ${got}`);
+  }
+  differs("instruction_error", exp.instruction_error, actual.instruction_error);
+  differs("instruction_error_index", exp.instruction_error_index, actual.instruction_error_index);
+  differs("custom_error", exp.custom_error, actual.custom_error);
+  differs("return_data_hash", exp.return_data_hash, actual.return_data_hash, hex64);
+  differs("executed_units", exp.executed_units, actual.executed_units);
+  differs("depleted_units", exp.depleted_units, actual.depleted_units);
+  differs(
+    "fee_details.transaction_fee",
+    exp.fee_details?.transaction_fee ?? 0n,
+    actual.fee_details?.transaction_fee ?? 0n
+  );
+  differs(
+    "fee_details.prioritization_fee",
+    exp.fee_details?.prioritization_fee ?? 0n,
+    actual.fee_details?.prioritization_fee ?? 0n
+  );
+  differs("loaded_accounts_data_size", exp.loaded_accounts_data_size, actual.loaded_accounts_data_size);
+  compareAcctLists("modified_accounts", exp.modified_accounts, actual.modified_accounts, diffs);
+  compareAcctLists("rollback_accounts", exp.rollback_accounts, actual.rollback_accounts, diffs);
+  return diffs;
+}
+
+const COMPARED_BLOCK_FIELDS = new Set([1, 2, 3, 4, 5, 6]);
+const COMPARED_COST_FIELDS = new Set([1]);
+const COMPARED_LEADER_FIELDS = new Set([1, 2, 3, 4, 5, 6]);
+const COMPARED_STAKE_FIELDS = new Set([1, 2, 3, 4, 5, 6, 7, 8]);
+
+function compareBlock(exp, actual) {
+  const diffs = [];
+  for (const field of exp._present ?? []) {
+    if (!COMPARED_BLOCK_FIELDS.has(field)) diffs.push(`field ${field} is not compared`);
+  }
+  for (const field of exp.cost_tracker?._present ?? []) {
+    if (!COMPARED_COST_FIELDS.has(field)) diffs.push(`cost_tracker field ${field} is not compared`);
+  }
+  for (const field of exp.leader_schedule?._present ?? []) {
+    if (!COMPARED_LEADER_FIELDS.has(field)) diffs.push(`leader_schedule field ${field} is not compared`);
+  }
+  for (let i = 0; i < (exp.stake_delegations?.length ?? 0); i++) {
+    for (const field of exp.stake_delegations[i]._present ?? []) {
+      if (!COMPARED_STAKE_FIELDS.has(field)) diffs.push(`stake_delegations[${i}] field ${field} is not compared`);
+    }
+  }
+  const differs = (name, a, b, show = String) => {
+    if (a !== b) diffs.push(`${name}: expected ${show(a)}, got ${show(b)}`);
+  };
+  differs("has_error", Boolean(exp.has_error), Boolean(actual.has_error));
+  differs("slot_capitalization", exp.slot_capitalization, actual.slot_capitalization);
+  const expBh = Buffer.alloc(32);
+  if (exp.bank_hash?.length) Buffer.from(exp.bank_hash).copy(expBh, 0, 0, Math.min(32, exp.bank_hash.length));
+  const actBh = Buffer.alloc(32);
+  if (actual.bank_hash?.length) Buffer.from(actual.bank_hash).copy(actBh, 0, 0, Math.min(32, actual.bank_hash.length));
+  if (!expBh.equals(actBh)) {
+    diffs.push(`bank_hash: expected ${expBh.toString("hex")}, got ${actBh.toString("hex")}`);
+  }
+  differs(
+    "cost_tracker.block_cost",
+    exp.cost_tracker?.block_cost ?? 0n,
+    actual.cost_tracker?.block_cost ?? 0n
+  );
+  if (exp.leader_schedule) {
+    const els = exp.leader_schedule;
+    const als = actual.leader_schedule;
+    if (!als) {
+      diffs.push("leader_schedule: expected present, got none");
+    } else {
+      differs("leader_schedule.leaders_epoch", els.leaders_epoch, als.leaders_epoch);
+      differs("leader_schedule.leaders_slot0", els.leaders_slot0, als.leaders_slot0);
+      differs("leader_schedule.leaders_slot_cnt", els.leaders_slot_cnt, als.leaders_slot_cnt);
+      differs("leader_schedule.leader_pub_cnt", els.leader_pub_cnt, als.leader_pub_cnt);
+      differs("leader_schedule.leaders_sched_cnt", els.leaders_sched_cnt, als.leaders_sched_cnt);
+      const eh = hexBytes(els.leader_schedule_hash);
+      const ah = hexBytes(als.leader_schedule_hash);
+      if (eh !== ah) diffs.push(`leader_schedule.leader_schedule_hash: expected ${eh}, got ${ah}`);
+    }
+  } else if (actual.leader_schedule) {
+    diffs.push("leader_schedule: expected none, got present");
+  }
+  const expSds = exp.stake_delegations ?? [];
+  const actSds = actual.stake_delegations ?? [];
+  if (expSds.length > 0 || actSds.length > 0) {
+    if (expSds.length !== actSds.length) {
+      diffs.push(`stake_delegations count: expected ${expSds.length}, got ${actSds.length}`);
+    }
+    const n = Math.min(expSds.length, actSds.length);
+    for (let i = 0; i < n; i++) {
+      const e = expSds[i];
+      const a = actSds[i];
+      const tag = `stake_delegations[${i}]`;
+      if (hexBytes(e.stake_account) !== hexBytes(a.stake_account)) {
+        diffs.push(`${tag}.stake_account: expected ${hexBytes(e.stake_account).slice(0, 12)}, got ${hexBytes(a.stake_account).slice(0, 12)}`);
+      }
+      if (hexBytes(e.vote_account) !== hexBytes(a.vote_account)) {
+        diffs.push(`${tag}.vote_account: expected ${hexBytes(e.vote_account).slice(0, 12)}, got ${hexBytes(a.vote_account).slice(0, 12)}`);
+      }
+      differs(`${tag}.stake`, e.stake, a.stake);
+      differs(`${tag}.activation_epoch`, e.activation_epoch, a.activation_epoch);
+      differs(`${tag}.deactivation_epoch`, e.deactivation_epoch, a.deactivation_epoch);
+      differs(`${tag}.credits_observed`, e.credits_observed, a.credits_observed);
+      differs(`${tag}.lamports`, e.lamports, a.lamports);
+      differs(`${tag}.data_len`, e.data_len, a.data_len);
+    }
+  }
+  return diffs;
+}
+
 /** What does not agree between what a vector expects and what came out here, in words. */
 export function compareCase(item, actual) {
   const diffs = [];
   const strict = Boolean(item.meta?.golden);
+  if (item.schema === "instr") return compareInstr(item.fixture.output, actual);
+  if (item.schema === "txn") return compareTxn(item.fixture.output, actual);
+  if (item.schema === "block") return compareBlock(item.fixture.output, actual);
   if (item.schema === "syscall" && !strict) return compareSyscall(item.fixture.output, actual);
   if (item.schema === "elf_loader") {
     diffs.push(...compareLoader(item.fixture.output, actual));
@@ -1400,7 +3447,7 @@ export function runConformance({
       continue;
     }
     if (suite && parsed.schema !== suite && parsed.entrypoint !== suite) continue;
-    if (!["elf_loader", "vm_validate", "vm_interp", "syscall"].includes(parsed.schema)) {
+    if (!["elf_loader", "vm_validate", "vm_interp", "syscall", "instr", "txn", "block"].includes(parsed.schema)) {
       skipped.push({ id: v.id, entrypoint: parsed.entrypoint, reason: `unsupported schema ${parsed.schema}` });
       continue;
     }
@@ -1424,6 +3471,9 @@ export function runConformance({
     vm_validate: { entrypoint: Entrypoint.VM_VALIDATE, total: 0, passed: 0, failed: 0 },
     vm_interp: { entrypoint: Entrypoint.VM_INTERP, total: 0, passed: 0, failed: 0 },
     syscall: { entrypoint: Entrypoint.SYSCALL, total: 0, passed: 0, failed: 0 },
+    instr: { entrypoint: Entrypoint.INSTR_EXECUTE, total: 0, passed: 0, failed: 0 },
+    txn: { entrypoint: Entrypoint.TXN_EXECUTE, total: 0, passed: 0, failed: 0 },
+    block: { entrypoint: Entrypoint.BLOCK_EXECUTE, total: 0, passed: 0, failed: 0 },
   };
   const byCategory = {};
   const caseResults = [];

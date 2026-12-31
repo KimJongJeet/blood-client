@@ -104,6 +104,10 @@ pub struct Run {
     ends: Vec<u32> = []
     /// Optional opt-in time-travel trace collector (`svm trace`). `None` on all hot replay paths.
     tracer: Option<TraceRecorder> = .None
+    /// Optional explicit Agave 4.5.2 active feature IDs for strict native dispatch (conformance & full-replay).
+    strict_features: Option<Vec<u64>> = .None
+    /// Optional `(durable_nonce, rbh_lamports_per_signature)` override for strict System Program execution.
+    strict_nonce_env: Option<(Key, u64)> = .None
 }
 
 /// Adds a line to the log. Solana cuts a log that gets too long.
@@ -216,11 +220,23 @@ pub fn Run.step(mut r: Run, store: Store, program: u64, move roles: Vec<Role>, m
     ended
 }
 
+/// Whether Loader v4 is explicitly enabled via `r.strict_features`.
+priv fn Run.strict_loader_v4_enabled(r: Run) -> bool {
+    match r.strict_features {
+        .Some(feats) => loader_features_from_list(feats).enable_loader_v4,
+        .None => false,
+    }
+}
+
 /// Whether the account that an instruction calls is no program that runs. Solana says so as well, of a wallet for example. Where only we cannot run it, or
 /// know nothing of it, the outcome is in doubt.
 priv fn Run.no_program(mut r: Run, store: Store, frame: Frame) -> bool {
     let owner = r.held[frame.program].owner
-    let ours = if owner == NATIVE_LOADER { !frame.id.native() && !(store.trusts_proofs && frame.id == ZK_PROOFS) } else { owner == FOURTH_LOADER }
+    let ours = if owner == NATIVE_LOADER {
+        !frame.id.native() && !(frame.id == ZK_PROOFS && (r.strict_features is .Some(_) || store.trusts_proofs))
+    } else {
+        owner == FOURTH_LOADER && !r.strict_loader_v4_enabled()
+    }
     if ours || r.held[frame.program].place == NO_PLACE { r.doubt = true }
     ours || owner != NATIVE_LOADER && !owner.loads()
 }
@@ -269,6 +285,39 @@ priv fn not_yet(lamports: u64, data: [u8], slot: u64) -> bool { lamports == 0 ||
 /// Why a program stopped before its end. `drain` says that Solana takes all units that are left.
 priv enum Halt { Wrong { why: Wrong }, Words { text: str }, Broke { why: Fault, drain: bool } }
 
+/// Whether `virtual_address_space_adjustments` (direct mapping) is active in `r.strict_features`.
+priv fn Run.strict_direct_mapping_enabled(r: Run) -> bool {
+    match r.strict_features {
+        .Some(feats) => {
+            for f in feats { if f == 0xce2f9f1c3aeba901u64 { return true } }
+            false
+        },
+        .None => false,
+    }
+}
+
+/// Under Agave's direct mapping (`virtual_address_space_adjustments`), writable owned account
+/// slices are mapped directly into `AccountSharedData`, so in-place byte writes made before a
+/// runtime/CPI failure remain visible in `TransactionContext` (and `TxnResult.modified_accounts`).
+priv fn Run.sync_direct_mapped_writes(mut r: Run, m: Machine, frame: Frame) {
+    if !r.strict_direct_mapping_enabled() { return }
+    for i in 0..frame.roles.len() {
+        let role = frame.roles[i]
+        if role.first != i { continue }
+        let spot = frame.spots[i]
+        if !spot.writable || spot.stretch == NO_PLACE { continue }
+        let cur_len = r.held[role.index].data.len()
+        if cur_len == 0 { continue }
+        let bytes = m.stretch(spot.stretch)
+        let n = less(bytes.len(), cur_len)
+        if n > 0 && !std.bytes.eq(bytes[0..n], r.held[role.index].data.view_of()[0..n]) {
+            let next = r.held[role.index].data.clone()
+            Vec.copy_from_slice(mut next, 0, bytes, 0, n)
+            r.set_data(role.index, move next)
+        }
+    }
+}
+
 /// Runs a program in the machine, does its system calls, and takes over what it has changed.
 priv fn Run.interpret(mut r: Run, store: Store, mut frame: Frame, data: [u8]) fails { Wrong, Words } {
     let .Ready { at } = r.held[frame.program].code else {
@@ -316,9 +365,10 @@ priv fn Run.interpret(mut r: Run, store: Store, mut frame: Frame, data: [u8]) fa
         if r.answer.len() > 0 { r.say_key("Program return: ", frame.id, " ${base64(r.answer)}") }
     }
     match move halt {
-        .Some(.Wrong { why }) => { fail why },
-        .Some(.Words { text }) => { fail Words { text: move text } },
+        .Some(.Wrong { why }) => { r.sync_direct_mapped_writes(m, frame); fail why },
+        .Some(.Words { text }) => { r.sync_direct_mapped_writes(m, frame); fail Words { text: move text } },
         .Some(.Broke { why, drain }) => {
+            r.sync_direct_mapped_writes(m, frame)
             if drain { r.left = 0 }
             if why == .OverBudget { fail NO_UNITS }
             if frame.blame(r, why) is .Some(wrong) { fail wrong }
@@ -326,7 +376,7 @@ priv fn Run.interpret(mut r: Run, store: Store, mut frame: Frame, data: [u8]) fa
         },
         .None => {},
     }
-    if status != 0 { fail wrong_from(status) }
+    if status != 0 { r.sync_direct_mapped_writes(m, frame); fail wrong_from(status) }
     r.unpack(m, store.programs[at].program, frame)?
 }
 
@@ -502,9 +552,10 @@ priv fn Run.interpret_traced(mut r: Run, store: Store, mut frame: Frame, data: [
         if r.answer.len() > 0 { r.say_key("Program return: ", frame.id, " ${base64(r.answer)}") }
     }
     match move halt {
-        .Some(.Wrong { why }) => { fail why },
-        .Some(.Words { text }) => { fail Words { text: move text } },
+        .Some(.Wrong { why }) => { r.sync_direct_mapped_writes(m, frame); fail why },
+        .Some(.Words { text }) => { r.sync_direct_mapped_writes(m, frame); fail Words { text: move text } },
         .Some(.Broke { why, drain }) => {
+            r.sync_direct_mapped_writes(m, frame)
             if drain { r.left = 0 }
             if why == .OverBudget { fail NO_UNITS }
             if frame.blame(r, why) is .Some(wrong) { fail wrong }
@@ -512,6 +563,6 @@ priv fn Run.interpret_traced(mut r: Run, store: Store, mut frame: Frame, data: [
         },
         .None => {},
     }
-    if status != 0 { fail wrong_from(status) }
+    if status != 0 { r.sync_direct_mapped_writes(m, frame); fail wrong_from(status) }
     r.unpack(m, store.programs[at].program, frame)?
 }

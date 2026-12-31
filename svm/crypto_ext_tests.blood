@@ -678,3 +678,37 @@ test "sol_get_epoch_stake defaults cleanly to 0 when unseeded and reads seeded v
     let (tot_clr, _, _, dclr, _) = run_host_syscall(store, "sol_get_epoch_stake", [], [0, 0, 0, 0, 0], 10_000)?
     assert tot_clr == 0 && dclr
 }
+
+priv fn fr_staked_vote(k: Key, stake: u64) -> ManifestVoteAccount {
+    ManifestVoteAccount {
+        vote_pubkey: k, node_pubkey: k, stake, bls_pubkey: .None, commission_bps: 0, block_revenue_collector: k, inflation_rewards_collector: k,
+    }
+}
+
+test "a full replay tells programs the stakes of the running epoch, and its hash does not move" {
+    let store = Store.new(std.crypto.SipKey.from_bytes([3; 16]))
+    let vote_a = Key { bytes: [0xaa; 32] }
+    let vote_b = Key { bytes: [0xbb; 32] }
+    // Agave keeps what counts in epoch 1130 under 1131. What stands under 1130 has counted in 1129.
+    let stakes = [
+        ManifestEpochStakes { epoch: 1130, total_stake: 70, votes: [fr_staked_vote(vote_a, 70)] },
+        ManifestEpochStakes { epoch: 1131, total_stake: 500, votes: [fr_staked_vote(vote_a, 200), fr_staked_vote(vote_b, 300)] },
+    ]
+    store.track_lthash = true
+    let before = LtHash { limbs: store.lthash.limbs }
+    fr_seed_epoch_stake_table(mut store, stakes, 1130)
+    assert store.lthash.limbs == before.limbs && store.track_lthash && store.changed(EPOCH_STAKES_TABLE) == 0
+
+    let (total, _, _, doubt, _) = run_host_syscall(store, "sol_get_epoch_stake", [], [0, 0, 0, 0, 0], 10_000)?
+    assert total == 500 && !doubt
+    let (one, _, _, _, _) = run_host_syscall(store, "sol_get_epoch_stake", vote_a.bytes, [HEAP_AT, 0, 0, 0, 0], 10_000)?
+    assert one == 200
+
+    // The next epoch puts its own stakes in the place of the old ones, and an epoch that nobody knows changes nothing.
+    fr_seed_epoch_stake_table(mut store, stakes, 1129)
+    let (older, _, _, _, _) = run_host_syscall(store, "sol_get_epoch_stake", [], [0, 0, 0, 0, 0], 10_000)?
+    assert older == 70
+    fr_seed_epoch_stake_table(mut store, stakes, 1131)
+    let (same, _, _, _, _) = run_host_syscall(store, "sol_get_epoch_stake", [], [0, 0, 0, 0, 0], 10_000)?
+    assert same == 70 && store.lthash.limbs == before.limbs
+}

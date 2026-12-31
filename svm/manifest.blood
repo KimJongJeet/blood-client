@@ -1,0 +1,1828 @@
+/// Pure-Blood Solana / Agave 4.5.2 snapshot archive (`.tar.zst`), AppendVec (`accounts/<slot>.<id>`),
+/// and `BankFields` manifest (`snapshots/<slot>/<slot>`) parser.
+///
+/// Zero external binaries or FFI: streams `.tar.zst` archives through `std.compress.zstd.Decoder`
+/// into a POSIX/USTAR/GNU/PAX tar state machine and extracts the manifest header, self-validated
+/// `VersionedEpochStakes` (with `VoteStateV4` BLS pubkeys, commissions, and collectors), trailing
+/// SIMD-0215 `AccountsLtHash`, and deduplicated accounts (highest AppendVec slot wins).
+namespace svm
+
+// ---------------------------------------------------------------------------
+// Constants (all private symbols prefixed with `MF_` / `mf_`)
+// ---------------------------------------------------------------------------
+
+/// Fixed Agave AppendVec record metadata header size (`48 + 56 + 32 = 136` bytes).
+pub const APPENDVEC_HEADER_BYTES: u64 = 136
+/// AppendVec 8-byte record alignment.
+priv const MF_APPENDVEC_ALIGN: u64 = 8
+/// Solana protocol `MAX_PERMITTED_DATA_LENGTH` (10 MiB).
+priv const MF_MAX_ACCOUNT_DATA_LEN: u64 = 10 * 1024 * 1024
+
+/// Maximum uncompressed `snapshots/<slot>/<slot>` manifest buffer (512 MiB).
+priv const MF_MAX_MANIFEST_BYTES: u64 = 512 * 1024 * 1024
+/// Maximum size of a single GNU LongName or PAX extended tar header payload (1 MiB).
+priv const MF_MAX_TAR_META_BYTES: u64 = 1024 * 1024
+/// Streaming compressed file read chunk size (64 KiB).
+priv const MF_FILE_CHUNK_BYTES: u64 = 65_536
+/// Streaming zstd decompressed output chunk cap per step (256 KiB).
+priv const MF_ZSTD_STEP_OUT_BYTES: u64 = 262_144
+/// Maximum total decompressed snapshot tar stream size (16 GiB).
+priv const MF_ZSTD_MAX_OUT: u64 = 16 * 1024 * 1024 * 1024
+/// Maximum zstd sliding window size for mainnet snapshots (128 MiB).
+priv const MF_ZSTD_MAX_WINDOW: u64 = 128 * 1024 * 1024
+
+/// Tail window scanned first for `VersionedEpochStakes` (48 MiB).
+priv const MF_TAIL_SCAN_WINDOW_BYTES: u64 = 48 * 1024 * 1024
+priv const MF_MIN_MAP_BYTES: u64 = 261
+priv const MF_MIN_VOTE_ACCOUNT_RECORD_BYTES: u64 = 97
+priv const MF_MIN_NODE_RECORD_BYTES: u64 = 80
+priv const MF_MAX_EPOCH_MAP_LEN: u64 = 16
+priv const MF_DEFAULT_MIN_EPOCH: u64 = 100
+priv const MF_MAX_EPOCH: u64 = 1_000_000
+priv const MF_MAX_VOTE_ACCOUNTS: u64 = 20_000
+priv const MF_MAX_VOTE_ACCOUNT_DATA_LEN: u64 = 1_048_576
+priv const MF_MAX_VOTE_STATE_VERSION_TAG: u32 = 4
+priv const MF_MAX_STAKE_DELEGATIONS: u64 = 5_000_000
+priv const MF_MAX_STAKE_HISTORY_ENTRIES: u64 = 4_096
+priv const MF_STAKE_HISTORY_ENTRY_BYTES: u64 = 32
+priv const MF_MAX_NODE_ACCOUNTS: u64 = 20_000
+priv const MF_MAX_VOTES_PER_NODE: u64 = 256
+priv const MF_MAX_AUTHORIZED_VOTERS: u64 = 20_000
+priv const MF_AUTHORIZED_VOTER_ENTRY_BYTES: u64 = 64
+priv const MF_FALLBACK_CANDIDATE_BATCH_CAP: u64 = 4_096
+priv const MF_STAKE_DELEGATION_STRIDES: [u64; 3] = [105, 104, 96]
+
+priv const MF_MAX_BLOCKHASH_AGES: u64 = 10_000
+priv const MF_MAX_ANCESTORS: u64 = 2_000_000
+priv const MF_MAX_HARD_FORKS: u64 = 10_000
+priv const MF_BLOCKHASH_AGE_ENTRY_BYTES: u64 = 56 // Hash(32) + FeeCalculator(8) + hash_index(8) + timestamp(8)
+
+priv const MF_TAR_BLOCK_BYTES: u64 = 512
+
+// ---------------------------------------------------------------------------
+// Public Types
+// ---------------------------------------------------------------------------
+
+/// Why reading or parsing a snapshot archive / manifest failed.
+@derive(Eq, Show)
+pub enum ManifestError {
+    Io { why: str }
+    Zstd { why: str }
+    Tar { why: str }
+    MissingManifest
+    InvalidHeader { why: str }
+    InvalidEpochStakes { why: str }
+    Truncated { why: str }
+}
+
+/// Inflation governor parameters extracted from `DeserializableVersionedBank`.
+@derive(Copy, Show)
+pub struct ManifestInflation {
+    initial: f64
+    terminal: f64
+    taper: f64
+    foundation: f64
+    foundation_term: f64
+}
+
+/// Parsed Agave 4.5.2 `DeserializableVersionedBank` header prefix from `snapshots/<slot>/<slot>`.
+pub struct ManifestHeader {
+    slot: u64
+    parent_slot: u64
+    epoch: u64
+    block_height: u64
+    bank_hash: [u8; 32]
+    parent_bank_hash: [u8; 32]
+    signature_count: u64
+    transaction_count: u64
+    capitalization: u64
+    slots_per_year: f64
+    ns_per_slot: u64
+    ticks_per_slot: u64
+    /// `(hash, lamports_per_signature)` entries sorted ascending by `hash_index`.
+    blockhash_queue: Vec<(Key, u64)>
+    last_blockhash: Option<Key>
+    hard_forks: Vec<(u64, u64)>
+    epoch_schedule: EpochSchedule
+    rent: RentSysvar
+    inflation: ManifestInflation
+    fee_burn_percent: u8
+    target_lamports_per_signature: u64
+    collector_id: Key = SYSTEM
+    collector_fees: u64 = 0
+    collected_rent: u64 = 0
+    tick_height: u64 = 0
+    max_tick_height: u64 = 0
+    hashes_per_tick: Option<u64> = .None
+    genesis_creation_time: i64 = 0
+    blockhash_max_age: u64 = 300
+}
+
+/// One active staked validator vote account decoded from `VersionedEpochStakes`.
+@derive(Copy, Eq)
+pub struct ManifestVoteAccount {
+    vote_pubkey: Key
+    node_pubkey: Key
+    stake: u64
+    bls_pubkey: Option<[u8; 48]>
+    commission_bps: u16
+    block_revenue_collector: Key
+    inflation_rewards_collector: Key
+    block_revenue_commission_bps: u16 = 10_000
+}
+
+/// Frozen per-epoch validator stake distribution extracted from `VersionedEpochStakes`.
+pub struct ManifestEpochStakes {
+    epoch: u64
+    total_stake: u64
+    votes: Vec<ManifestVoteAccount>
+}
+
+/// Complete parsed `snapshots/<slot>/<slot>` BankFields manifest.
+pub struct SnapshotManifest {
+    manifest_slot: u64
+    header: ManifestHeader
+    epoch_stakes: Vec<ManifestEpochStakes>
+    accounts_lthash: Option<LtHash>
+}
+
+/// Complete parsed snapshot tar archive: manifest + deduplicated accounts (highest slot wins).
+pub struct SnapshotArchive {
+    manifest: SnapshotManifest
+    accounts: Vec<(Key, Account)>
+}
+
+// ---------------------------------------------------------------------------
+// Small internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn mf_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0x6d, 0x66, 0x5f, 0x73, 0x76, 0x6d, 0x5f, 0x34, 0x35, 0x32, 0x5f, 0x6b, 0x65, 0x79, 0x00, 0x01])
+}
+
+priv fn mf_align_up_8(size: u64) -> u64 {
+    (size + (MF_APPENDVEC_ALIGN - 1)) & (std.u64.MAX ^ (MF_APPENDVEC_ALIGN - 1))
+}
+
+priv fn mf_f64_abs(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn mf_bytes32_at(buf: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        out[i] = buf[at + i]
+        i += 1
+    }
+    out
+}
+
+priv fn mf_bytes48_at(buf: [u8], at: u64) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    let i: u64 = 0
+    while i < 48 {
+        out[i] = buf[at + i]
+        i += 1
+    }
+    out
+}
+
+priv fn mf_all_zero(bytes: [u8]) -> bool {
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] != 0 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn mf_cmp_bytes32(a: [u8; 32], b: [u8; 32]) -> std.Ordering {
+    let i: u64 = 0
+    while i < 32 {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+        i += 1
+    }
+    .Equal
+}
+
+priv fn mf_parse_ascii_u64(bytes: [u8]) -> Option<u64> {
+    if bytes.is_empty() { return .None }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = acc * 10 + d
+        i += 1
+    }
+    .Some(acc)
+}
+
+/// Normalizes a tar path by replacing `\` with `/` and stripping leading `./` and `/`.
+priv fn mf_normalize_tar_path(path: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(path)
+    let norm: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        norm.push(if b == '\\' { '/' } else { b })
+        i += 1
+    }
+    let start: u64 = 0
+    while start < norm.len() {
+        if start + 2 <= norm.len() && norm[start] == '.' && norm[start + 1] == '/' {
+            start += 2
+        } else if norm[start] == '/' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    norm.view_of()[start..].to_vec()
+}
+
+/// Returns `Some(slot)` if a tar entry path matches `snapshots/<slot>/<slot>`
+/// (accepting optional leading `./`, `/`, or Windows `\` separators).
+pub fn parse_manifest_tar_path(path: str) -> Option<u64> {
+    let p = mf_normalize_tar_path(path)
+    let prefix = b"snapshots/"
+    if p.len() <= prefix.len() || !std.bytes.eq(p.view_of()[0..prefix.len()], prefix) {
+        return .None
+    }
+    let rest = p.view_of()[prefix.len()..]
+    let slash = std.u64.MAX
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest[i] == '/' {
+            if slash != std.u64.MAX { return .None }
+            slash = i
+        }
+        i += 1
+    }
+    if slash == std.u64.MAX || slash == 0 || slash + 1 >= rest.len() { return .None }
+    let dir_slot = rest[0..slash]
+    let file_slot = rest[slash + 1..]
+    if !std.bytes.eq(dir_slot, file_slot) { return .None }
+    mf_parse_ascii_u64(dir_slot)
+}
+
+/// Returns `Some(slot)` if a tar entry path matches `accounts/<slot>.<id>`
+/// (accepting optional leading `./`, `/`, or Windows `\` separators).
+pub fn parse_appendvec_tar_path(path: str) -> Option<u64> {
+    let p = mf_normalize_tar_path(path)
+    let prefix = b"accounts/"
+    if p.len() <= prefix.len() || !std.bytes.eq(p.view_of()[0..prefix.len()], prefix) {
+        return .None
+    }
+    let rest = p.view_of()[prefix.len()..]
+    let dot = std.u64.MAX
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest[i] == '/' { return .None }
+        if rest[i] == '.' {
+            if dot != std.u64.MAX { return .None }
+            dot = i
+        }
+        i += 1
+    }
+    if dot == std.u64.MAX || dot == 0 || dot + 1 >= rest.len() { return .None }
+    let slot = mf_parse_ascii_u64(rest[0..dot])?
+    let _id = mf_parse_ascii_u64(rest[dot + 1..])?
+    .Some(slot)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Exact Agave AppendVec Parser (`accounts/<slot>.<id>`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct MfAppendVecHeader {
+    write_version: u64
+    data_len: u64
+    pubkey: Key
+    lamports: u64
+    rent_epoch: u64
+    owner: Key
+    executable: bool
+}
+
+@derive(Copy)
+priv enum MfHeaderDecode {
+    Record { meta: MfAppendVecHeader }
+    ZeroPadding
+    Invalid
+}
+
+priv fn mf_decode_appendvec_header(buf: [u8], off: u64) -> MfHeaderDecode {
+    let write_version = std.bytes.load_u64_le(buf, off)
+    let data_len = std.bytes.load_u64_le(buf, off + 8)
+    let pubkey = key_at(buf, off + 16)
+    let lamports = std.bytes.load_u64_le(buf, off + 48)
+    let rent_epoch = std.bytes.load_u64_le(buf, off + 56)
+    let owner = key_at(buf, off + 64)
+    let exec_byte = buf[off + 96]
+
+    // Trailing unused AppendVec capacity is zero-filled.
+    // Keeps SystemProgram (lamports=1, owner=NativeLoader, executable=true, data="system_program")
+    // and real closed tombstones (non-zero pubkey, lamports=0).
+    if pubkey == SYSTEM
+        && lamports == 0
+        && owner == SYSTEM
+        && data_len == 0
+        && exec_byte == 0
+        && rent_epoch == 0
+    {
+        return .ZeroPadding
+    }
+    if data_len > MF_MAX_ACCOUNT_DATA_LEN || exec_byte > 1 {
+        return .Invalid
+    }
+    .Record {
+        meta: MfAppendVecHeader {
+            write_version,
+            data_len,
+            pubkey,
+            lamports,
+            rent_epoch: if rent_epoch == 0 { std.u64.MAX } else { rent_epoch },
+            owner,
+            executable: exec_byte == 1,
+        },
+    }
+}
+
+/// Parses all valid account records from an Agave AppendVec byte buffer (`accounts/<slot>.<id>`).
+///
+/// Uses exact 136-byte `STORE_META_OVERHEAD`, 8-byte record alignment, 10 MiB max account data size,
+/// keeps tombstones (`lamports == 0` with non-zero pubkey) and `SystemProgram`, and stops cleanly
+/// on zero-filled trailing capacity, truncated records, or corrupt headers.
+pub fn parse_appendvec(buf: [u8], _slot: u64) -> Vec<(Key, Account)> {
+    let out: Vec<(Key, Account)> = []
+    let offset: u64 = 0
+    while offset <= buf.len() && buf.len() - offset >= APPENDVEC_HEADER_BYTES {
+        let meta = match mf_decode_appendvec_header(buf, offset) {
+            .Record { meta } => meta,
+            .ZeroPadding => break,
+            .Invalid => break,
+        }
+        let data_start = offset + APPENDVEC_HEADER_BYTES
+        if meta.data_len > buf.len() - data_start { break }
+        let data_end = data_start + meta.data_len
+        out.push((
+            meta.pubkey,
+            Account {
+                owner: meta.owner,
+                lamports: meta.lamports,
+                data: buf[data_start..data_end].to_vec(),
+                executable: meta.executable,
+            },
+        ))
+        let stored_size = mf_align_up_8(APPENDVEC_HEADER_BYTES + meta.data_len)
+        if stored_size <= buf.len() - offset {
+            offset += stored_size
+        } else {
+            // Exact record fit right up to EOF without trailing 8-byte alignment padding.
+            break
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exact Agave 4.5.2 Manifest Parser (`snapshots/<slot>/<slot>`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct MfBlockhashEntry {
+    hash: Key
+    lamports_per_signature: u64
+    hash_index: u64
+}
+
+priv fn mf_read_f64_le(mut r: std.bytes.Reader) -> Option<f64> {
+    let bits = r.u64_le()?
+    .Some(std.f64.from_bits(bits))
+}
+
+/// Parses the `DeserializableVersionedBank` header prefix from raw `snapshots/<slot>/<slot>` bytes.
+pub fn parse_manifest_header(buf: [u8], expected_slot: Option<u64>) -> Result<ManifestHeader, ManifestError> {
+    let r = std.bytes.Reader.new(buf)
+
+    // 1. BlockhashQueue
+    let .Some(_last_hash_index) = r.u64_le() else {
+        return .Err(.Truncated { why: "truncated BlockhashQueue.last_hash_index" })
+    }
+    let .Some(last_hash_tag) = r.u8() else {
+        return .Err(.Truncated { why: "truncated BlockhashQueue.last_hash tag" })
+    }
+    let last_blockhash: Option<Key> = if last_hash_tag == 0 {
+        .None
+    } else if last_hash_tag == 1 {
+        let .Some(raw_h) = r.take(32) else {
+            return .Err(.Truncated { why: "truncated BlockhashQueue.last_hash" })
+        }
+        .Some(key_at(raw_h, 0))
+    } else {
+        return .Err(.InvalidHeader { why: "invalid BlockhashQueue.last_hash Option tag: $last_hash_tag" })
+    }
+
+    let .Some(ages_len) = r.u64_le() else {
+        return .Err(.Truncated { why: "truncated BlockhashQueue.ages length" })
+    }
+    if ages_len > MF_MAX_BLOCKHASH_AGES {
+        return .Err(.InvalidHeader { why: "implausible BlockhashQueue.ages length: $ages_len" })
+    }
+    if ages_len > r.remaining() / MF_BLOCKHASH_AGE_ENTRY_BYTES {
+        return .Err(.Truncated { why: "truncated BlockhashQueue.ages entries" })
+    }
+    let raw_ages: Vec<MfBlockhashEntry> = Vec.with_capacity(ages_len)
+    let ai: u64 = 0
+    while ai < ages_len {
+        let .Some(h_bytes) = r.take(32) else { return .Err(.Truncated { why: "truncated BlockhashQueue entry hash" }) }
+        let .Some(lps) = r.u64_le() else { return .Err(.Truncated { why: "truncated BlockhashQueue entry fee" }) }
+        let .Some(h_idx) = r.u64_le() else { return .Err(.Truncated { why: "truncated BlockhashQueue entry index" }) }
+        let .Some(_ts) = r.u64_le() else { return .Err(.Truncated { why: "truncated BlockhashQueue entry timestamp" }) }
+        raw_ages.push(MfBlockhashEntry { hash: key_at(h_bytes, 0), lamports_per_signature: lps, hash_index: h_idx })
+        ai += 1
+    }
+    raw_ages.sort_by({ a, b =>
+        if a.hash_index < b.hash_index { .Less }
+        else if a.hash_index > b.hash_index { .Greater }
+        else { mf_cmp_bytes32(a.hash.bytes, b.hash.bytes) }
+    })
+    let blockhash_queue: Vec<(Key, u64)> = Vec.with_capacity(raw_ages.len())
+    for entry in raw_ages {
+        blockhash_queue.push((entry.hash, entry.lamports_per_signature))
+    }
+
+    let .Some(blockhash_max_age) = r.u64_le() else {
+        return .Err(.Truncated { why: "truncated BlockhashQueue.max_age" })
+    }
+    if blockhash_max_age == 0 || blockhash_max_age > MF_MAX_BLOCKHASH_AGES {
+        return .Err(.InvalidHeader { why: "implausible BlockhashQueue.max_age: $blockhash_max_age" })
+    }
+
+    // 2. AncestorsForSerialization: HashMap<Slot, usize>
+    let .Some(ancestors_len) = r.u64_le() else {
+        return .Err(.Truncated { why: "truncated ancestors length" })
+    }
+    if ancestors_len > MF_MAX_ANCESTORS {
+        return .Err(.InvalidHeader { why: "implausible ancestors length: $ancestors_len" })
+    }
+    if ancestors_len > r.remaining() / 16 {
+        return .Err(.Truncated { why: "truncated ancestors entries" })
+    }
+    let .Some(_) = r.skip(ancestors_len * 16) else {
+        return .Err(.Truncated { why: "truncated ancestors skip" })
+    }
+
+    // 3. hash(32), parent_hash(32), parent_slot(8)
+    let .Some(bh_slice) = r.take(32) else { return .Err(.Truncated { why: "truncated bank hash" }) }
+    let bank_hash = mf_bytes32_at(bh_slice, 0)
+    let .Some(pbh_slice) = r.take(32) else { return .Err(.Truncated { why: "truncated parent_hash" }) }
+    let parent_bank_hash = mf_bytes32_at(pbh_slice, 0)
+    let .Some(parent_slot) = r.u64_le() else { return .Err(.Truncated { why: "truncated parent_slot" }) }
+
+    // 4. HardForks: Vec<(Slot, usize)>
+    let .Some(hard_forks_len) = r.u64_le() else {
+        return .Err(.Truncated { why: "truncated hard_forks length" })
+    }
+    if hard_forks_len > MF_MAX_HARD_FORKS {
+        return .Err(.InvalidHeader { why: "implausible hard_forks length: $hard_forks_len" })
+    }
+    if hard_forks_len > r.remaining() / 16 {
+        return .Err(.Truncated { why: "truncated hard_forks entries" })
+    }
+    let hard_forks: Vec<(u64, u64)> = Vec.with_capacity(hard_forks_len)
+    let hfi: u64 = 0
+    while hfi < hard_forks_len {
+        let .Some(hf_slot) = r.u64_le() else { return .Err(.Truncated { why: "truncated hard_fork slot" }) }
+        let .Some(hf_cnt) = r.u64_le() else { return .Err(.Truncated { why: "truncated hard_fork count" }) }
+        hard_forks.push((hf_slot, hf_cnt))
+        hfi += 1
+    }
+
+    // 5. transaction_count, tick_height, signature_count, capitalization, max_tick_height
+    let .Some(transaction_count) = r.u64_le() else { return .Err(.Truncated { why: "truncated transaction_count" }) }
+    let .Some(tick_height) = r.u64_le() else { return .Err(.Truncated { why: "truncated tick_height" }) }
+    let .Some(signature_count) = r.u64_le() else { return .Err(.Truncated { why: "truncated signature_count" }) }
+    let .Some(capitalization) = r.u64_le() else { return .Err(.Truncated { why: "truncated capitalization" }) }
+    if capitalization == 0 {
+        return .Err(.InvalidHeader { why: "bank header capitalization must be non-zero" })
+    }
+    let .Some(max_tick_height) = r.u64_le() else { return .Err(.Truncated { why: "truncated max_tick_height" }) }
+
+    // 6. hashes_per_tick: Option<u64>, ticks_per_slot, ns_per_slot(u128), genesis_creation_time(i64), slots_per_year(f64)
+    let .Some(hpt_tag) = r.u8() else { return .Err(.Truncated { why: "truncated hashes_per_tick tag" }) }
+    let hashes_per_tick: Option<u64> = if hpt_tag == 0 {
+        .None
+    } else if hpt_tag == 1 {
+        let .Some(v) = r.u64_le() else { return .Err(.Truncated { why: "truncated hashes_per_tick value" }) }
+        .Some(v)
+    } else {
+        return .Err(.InvalidHeader { why: "invalid hashes_per_tick Option tag: $hpt_tag" })
+    }
+    let .Some(ticks_per_slot) = r.u64_le() else { return .Err(.Truncated { why: "truncated ticks_per_slot" }) }
+    if ticks_per_slot == 0 || ticks_per_slot > 10_000 {
+        return .Err(.InvalidHeader { why: "implausible ticks_per_slot: $ticks_per_slot" })
+    }
+    let .Some(ns_lo) = r.u64_le() else { return .Err(.Truncated { why: "truncated ns_per_slot lo" }) }
+    let .Some(ns_hi) = r.u64_le() else { return .Err(.Truncated { why: "truncated ns_per_slot hi" }) }
+    if ns_lo == 0 && ns_hi == 0 {
+        return .Err(.InvalidHeader { why: "ns_per_slot must be positive" })
+    }
+    let ns_per_slot = if ns_hi == 0 { ns_lo } else { std.u64.MAX }
+    let .Some(genesis_creation_time) = r.i64_le() else { return .Err(.Truncated { why: "truncated genesis_creation_time" }) }
+    let .Some(slots_per_year) = mf_read_f64_le(mut r) else { return .Err(.Truncated { why: "truncated slots_per_year" }) }
+    if !std.f64.is_finite(slots_per_year) || slots_per_year < 1_000.0 || slots_per_year > 1_000_000_000_000.0 {
+        return .Err(.InvalidHeader { why: "implausible slots_per_year" })
+    }
+
+    let after_spy_pos = r.pos()
+
+    // 7. Probe `(adl_skip, fee_prefix_skip)` layout variants:
+    //    - `(8, 8)`: Agave 2.x/3.x/4.5.2 (`accounts_data_len(8)` + `_unused_fee_calculator(8)` + 4*u64+u8 `FeeRateGovernor`)
+    //    - `(8, 16)`: legacy Agave 1.x (`accounts_data_len(8)` + `FeeCalculator(8)` + 5*u64+u8 `FeeRateGovernor`)
+    //    - `(8, 0)`, `(0, 8)`, `(0, 16)`, `(0, 0)`: forward-compatible omitted-padding variants
+    let probes: [(u64, u64); 6] = [(8, 8), (8, 16), (8, 0), (0, 8), (0, 16), (0, 0)]
+    for pair in probes {
+        let adl_skip = pair.0
+        let fee_prefix_skip = pair.1
+        let probe = std.bytes.Reader.new(buf)
+        if probe.seek(after_spy_pos) is .None { continue }
+        if probe.skip(adl_skip) is .None { continue }
+
+        let .Some(slot) = probe.u64_le() else { continue }
+        let .Some(raw_epoch) = probe.u64_le() else { continue }
+        let .Some(block_height) = probe.u64_le() else { continue }
+
+        if expected_slot is .Some(exp) {
+            if slot != exp { continue }
+        }
+        if slot > 0 && parent_slot >= slot { continue }
+        if raw_epoch > MF_MAX_EPOCH { continue }
+
+        let .Some(col_bytes) = probe.take(32) else { continue }
+        let collector_id = key_at(col_bytes, 0)
+        let .Some(collector_fees) = probe.u64_le() else { continue }
+        if probe.skip(fee_prefix_skip) is .None { continue }
+
+        // FeeRateGovernor wire fields (lamports_per_signature is skipped in Agave 2.x/3.x/4.5.2):
+        // target_lamports_per_signature, target_signatures_per_slot, min_lps, max_lps, burn_percent
+        let .Some(target_lps) = probe.u64_le() else { continue }
+        let .Some(_target_sigs) = probe.u64_le() else { continue }
+        let .Some(_min_lps) = probe.u64_le() else { continue }
+        let .Some(_max_lps) = probe.u64_le() else { continue }
+        let .Some(fee_burn_percent) = probe.u8() else { continue }
+        if fee_burn_percent > 100 { continue }
+
+        let .Some(collected_rent) = probe.u64_le() else { continue }
+
+        // RentCollector: epoch(8) + EpochSchedule(33) + slots_per_year(8) + Rent(17)
+        let .Some(rc_epoch) = probe.u64_le() else { continue }
+        let .Some(rc_es) = probe.take(EPOCH_SCHEDULE_BYTES) else { continue }
+        let .Some(rc_spy_bits) = probe.u64_le() else { continue }
+        let rc_spy = std.f64.from_bits(rc_spy_bits)
+        let .Some(rc_lpby) = probe.u64_le() else { continue }
+        let .Some(rc_thresh_bits) = probe.u64_le() else { continue }
+        let rc_thresh = std.f64.from_bits(rc_thresh_bits)
+        let .Some(rc_burn_pct) = probe.u8() else { continue }
+        if rc_burn_pct > 100 { continue }
+
+        let rc_is_zeroed = rc_epoch == 0
+            && mf_all_zero(rc_es)
+            && rc_spy_bits == 0
+            && rc_lpby == 0
+            && rc_thresh_bits == 0
+            && rc_burn_pct == 0
+
+        // Bank.epoch_schedule (33 bytes) is always populated and self-validating.
+        let .Some(bank_es_raw) = probe.take(EPOCH_SCHEDULE_BYTES) else { continue }
+        let .Some(epoch_schedule) = decode_epoch_schedule(bank_es_raw) else { continue }
+        if epoch_schedule.slots_per_epoch < 4 { continue }
+
+        if !rc_is_zeroed {
+            if rc_epoch != raw_epoch
+                || !std.bytes.eq(bank_es_raw, rc_es)
+                || !std.f64.is_finite(rc_spy)
+                || mf_f64_abs(rc_spy - slots_per_year) > 0.000001
+                || !std.f64.is_finite(rc_thresh)
+                || rc_thresh <= 0.0
+            {
+                continue
+            }
+        }
+
+        let resolved_epoch = if raw_epoch == 0 && slot >= epoch_schedule.slots_per_epoch {
+            epoch_schedule.get_epoch(slot)
+        } else {
+            raw_epoch
+        }
+        let rent = if rc_is_zeroed {
+            RentSysvar.mainnet()
+        } else {
+            RentSysvar {
+                lamports_per_byte_year: rc_lpby,
+                exemption_threshold_bits: rc_thresh_bits,
+                burn_percent: rc_burn_pct,
+            }
+        }
+
+        // Inflation: 6 * f64 (initial, terminal, taper, foundation, foundation_term, __unused)
+        let .Some(initial) = mf_read_f64_le(mut probe) else { continue }
+        let .Some(terminal) = mf_read_f64_le(mut probe) else { continue }
+        let .Some(taper) = mf_read_f64_le(mut probe) else { continue }
+        let .Some(foundation) = mf_read_f64_le(mut probe) else { continue }
+        let .Some(foundation_term) = mf_read_f64_le(mut probe) else { continue }
+        let .Some(_unused_inf) = mf_read_f64_le(mut probe) else { continue }
+
+        let inf_ok = std.f64.is_finite(initial)
+            && std.f64.is_finite(terminal)
+            && std.f64.is_finite(taper)
+            && std.f64.is_finite(foundation)
+            && std.f64.is_finite(foundation_term)
+            && initial >= 0.0 && initial <= 10.0
+            && terminal >= 0.0 && terminal <= 10.0
+            && taper >= 0.0 && taper <= 1.0
+            && foundation >= 0.0 && foundation <= 1.0
+            && foundation_term >= 0.0 && foundation_term <= 1_000.0
+        if !inf_ok { continue }
+
+        return .Ok(ManifestHeader {
+            slot,
+            parent_slot,
+            epoch: resolved_epoch,
+            block_height,
+            bank_hash,
+            parent_bank_hash,
+            signature_count,
+            transaction_count,
+            capitalization,
+            slots_per_year,
+            ns_per_slot,
+            ticks_per_slot,
+            blockhash_queue: move blockhash_queue,
+            last_blockhash,
+            hard_forks: move hard_forks,
+            epoch_schedule,
+            rent,
+            inflation: ManifestInflation {
+                initial,
+                terminal,
+                taper,
+                foundation,
+                foundation_term,
+            },
+            fee_burn_percent,
+            target_lamports_per_signature: target_lps,
+            collector_id,
+            collector_fees,
+            collected_rent,
+            tick_height,
+            max_tick_height,
+            hashes_per_tick,
+            genesis_creation_time,
+            blockhash_max_age,
+        })
+    }
+
+    .Err(.InvalidHeader { why: "failed to self-validate Agave BankFields header" })
+}
+
+// ---------------------------------------------------------------------------
+// 3. `VersionedEpochStakes` + VoteStateV4 + Trailing `AccountsLtHash`
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct MfRawVoteInfo {
+    vote_pubkey: Key
+    stake: u64
+    data_node_pubkey: Option<Key>
+    bls_pubkey: Option<[u8; 48]>
+    commission_bps: u16
+    block_revenue_commission_bps: u16
+    block_revenue_collector: Option<Key>
+    inflation_rewards_collector: Option<Key>
+}
+
+priv struct MfParsedEpochMap {
+    epochs: Vec<ManifestEpochStakes>
+    accounts_lthash: Option<LtHash>
+    end_offset: u64
+}
+
+priv fn mf_epoch_map_contains(m: view MfParsedEpochMap, target: u64) -> bool {
+    for ep in m.epochs {
+        if ep.epoch == target { return true }
+    }
+    false
+}
+
+priv fn mf_epoch_map_better(cand: view MfParsedEpochMap, cur: view MfParsedEpochMap, expected_epoch: Option<u64>) -> bool {
+    let cand_exact = match expected_epoch { .Some(e) => mf_epoch_map_contains(cand, e), .None => false }
+    let cur_exact = match expected_epoch { .Some(e) => mf_epoch_map_contains(cur, e), .None => false }
+    if cand_exact != cur_exact { return cand_exact }
+
+    let cand_near = match expected_epoch {
+        .Some(e) => {
+            let lo = e.saturating_sub(10)
+            let hi = e.saturating_add(2)
+            for ep in cand.epochs { if ep.epoch >= lo && ep.epoch <= hi { break true } } else { false }
+        },
+        .None => false,
+    }
+    let cur_near = match expected_epoch {
+        .Some(e) => {
+            let lo = e.saturating_sub(10)
+            let hi = e.saturating_add(2)
+            for ep in cur.epochs { if ep.epoch >= lo && ep.epoch <= hi { break true } } else { false }
+        },
+        .None => false,
+    }
+    if cand_near != cur_near { return cand_near }
+
+    if cand.epochs.len() != cur.epochs.len() { return cand.epochs.len() > cur.epochs.len() }
+    let cand_max = if cand.epochs.is_empty() { 0u64 } else { cand.epochs[cand.epochs.len() - 1].epoch }
+    let cur_max = if cur.epochs.is_empty() { 0u64 } else { cur.epochs[cur.epochs.len() - 1].epoch }
+    if cand_max != cur_max { return cand_max > cur_max }
+    cand.end_offset > cur.end_offset
+}
+
+/// Extracts `VoteStateV4.bls_pubkey_compressed` (`Option<[u8; 48]>`) at exact SIMD-0185 offset `144..193`.
+pub fn extract_vote_state_v4_bls_pubkey(data: [u8]) -> Option<[u8; 48]> {
+    if data.len() < 193 { return .None }
+    if std.bytes.load_u32_le(data, 0) != 3 { return .None }
+    if data[144] != 1 { return .None }
+    let bls = mf_bytes48_at(data, 145)
+    if mf_all_zero(bls) { return .None }
+    .Some(bls)
+}
+
+/// Parses a 2,048-byte SIMD-0215 `AccountsLtHash` from the manifest tail after `VersionedEpochStakes`.
+/// Supports exact 2,048 bytes, `[1, 2048B, ...]` (`Option::Some`), and `[0, 1, 2048B, ...]`.
+pub fn parse_accounts_lthash_tail(buf: [u8]) -> Option<LtHash> {
+    let start: u64 = if buf.len() == LTHASH_BYTES {
+        0
+    } else if buf.len() >= 1 + LTHASH_BYTES && buf[0] == 1 {
+        1
+    } else if buf.len() >= 2 + LTHASH_BYTES && buf[0] == 0 && buf[1] == 1 {
+        2
+    } else {
+        return .None
+    }
+    let limbs: [u16; 1024] = [0u16; 1024]
+    let i: u64 = 0
+    while i < LTHASH_LIMBS {
+        limbs[i] = std.bytes.load_u16_le(buf, start + i * 2)
+        i += 1
+    }
+    .Some(LtHash { limbs })
+}
+
+priv fn mf_extract_vote_state_fields(data: [u8]) -> Option<(Option<Key>, Option<[u8; 48]>, u16, u16, Option<Key>, Option<Key>)> {
+    if data.len() < 36 {
+        return .Some((.None, .None, 0u16, 10_000u16, .None, .None))
+    }
+    let tag = std.bytes.load_u32_le(data, 0)
+    if tag > MF_MAX_VOTE_STATE_VERSION_TAG { return .None }
+    let npk = key_at(data, 4)
+    let node_opt: Option<Key> = if npk == SYSTEM { .None } else { .Some(npk) }
+    if tag == 3 {
+        // VoteStateV4 layout:
+        // [0..4] tag=3, [4..36] node_pubkey, [36..68] authorized_withdrawer,
+        // [68..100] inflation_rewards_collector, [100..132] block_revenue_collector,
+        // [132..134] inflation_rewards_commission_bps, [134..136] block_revenue_commission_bps,
+        // [136..144] pending_delegator_rewards, [144..193] Option<[u8; 48]> bls_pubkey_compressed
+        let inf_col: Option<Key> = if data.len() >= 100 { .Some(key_at(data, 68)) } else { .None }
+        let rev_col: Option<Key> = if data.len() >= 132 { .Some(key_at(data, 100)) } else { .None }
+        let inf_bps: u16 = if data.len() >= 134 { std.bytes.load_u16_le(data, 132) } else { 0u16 }
+        let rev_bps: u16 = if data.len() >= 136 { std.bytes.load_u16_le(data, 134) } else { 10_000u16 }
+        let bls = extract_vote_state_v4_bls_pubkey(data)
+        return .Some((node_opt, bls, inf_bps, rev_bps, rev_col, inf_col))
+    }
+    if (tag == 1 || tag == 2) && data.len() >= 69 {
+        let comm_pct = data[68].to_u16()
+        let comm_bps = if comm_pct <= 100 { comm_pct * 100 } else { 10_000u16 }
+        return .Some((node_opt, .None, comm_bps, 10_000u16, .None, .None))
+    }
+    .Some((node_opt, .None, 0u16, 10_000u16, .None, .None))
+}
+
+/// Zero-allocation O(1) header + first-vote-account sanity check at `pos`, matching `state/src/manifest.rs`.
+priv fn mf_quick_header_check(buf: [u8], pos: u64, min_epoch: u64) -> Option<u64> {
+    let map_len = buf[pos].to_u64()
+    if map_len == 0 || map_len > MF_MAX_EPOCH_MAP_LEN { return .None }
+    if !mf_all_zero(buf[pos + 1..pos + 8]) { return .None }
+    if !mf_all_zero(buf[pos + 16..pos + 20]) { return .None }
+    if !mf_all_zero(buf[pos + 22..pos + 28]) { return .None }
+
+    let first_epoch = std.bytes.load_u64_le(buf, pos + 8)
+    if first_epoch < min_epoch || first_epoch > MF_MAX_EPOCH { return .None }
+
+    let vote_accounts_len = std.bytes.load_u64_le(buf, pos + 20)
+    if vote_accounts_len == 0 || vote_accounts_len > MF_MAX_VOTE_ACCOUNTS { return .None }
+
+    let remaining = buf.len() - (pos + 28)
+    if vote_accounts_len > remaining / MF_MIN_VOTE_ACCOUNT_RECORD_BYTES { return .None }
+
+    let data_len = std.bytes.load_u64_le(buf, pos + 76)
+    if data_len > MF_MAX_VOTE_ACCOUNT_DATA_LEN { return .None }
+    let data_start = pos + 84
+    if data_len > buf.len() - data_start { return .None }
+    let after_data = data_start + data_len
+    if buf.len() - after_data < 41 { return .None }
+    let exec_offset = after_data + 32
+    if buf[exec_offset] > 1 { return .None }
+    if data_len >= 36 {
+        let tag = std.bytes.load_u32_le(buf, data_start)
+        if tag > MF_MAX_VOTE_STATE_VERSION_TAG { return .None }
+    }
+    .Some(first_epoch)
+}
+
+/// Parses the post-`stake_delegations` tail of one `VersionedEpochStakes::Current` entry
+/// and enforces both exact 0-lamport stake checksums (`sum(votes) == total_stake == sum(nodes)`).
+priv fn mf_parse_epoch_stakes_tail(
+    mut r: std.bytes.Reader,
+    epoch: u64,
+    vote_stake_sum: u64,
+    raw_votes: [MfRawVoteInfo],
+    sip: std.crypto.SipKey,
+) -> Option<ManifestEpochStakes> {
+    let _unused = r.u64_le()?
+    let stakes_epoch = r.u64_le()?
+    if stakes_epoch > MF_MAX_EPOCH { return .None }
+
+    let stake_history_len = r.u64_le()?
+    if stake_history_len > MF_MAX_STAKE_HISTORY_ENTRIES { return .None }
+    if stake_history_len > r.remaining() / MF_STAKE_HISTORY_ENTRY_BYTES { return .None }
+    r.skip(stake_history_len * MF_STAKE_HISTORY_ENTRY_BYTES)?
+
+    // STRICT CHECKSUM #1: exact 0-lamport match against sum(vote_accounts.stake).
+    let total_stake = r.u64_le()?
+    if total_stake != vote_stake_sum { return .None }
+
+    // node_id_to_vote_accounts: HashMap<Pubkey, NodeVoteAccounts>
+    let nodes_len = r.u64_le()?
+    if nodes_len == 0 || nodes_len > MF_MAX_NODE_ACCOUNTS { return .None }
+    if nodes_len > r.remaining() / MF_MIN_NODE_RECORD_BYTES { return .None }
+
+    let seen_nodes: std.SecureMap<Key, bool> = std.SecureMap.with_key_and_capacity(sip, nodes_len)
+    let vote_to_node: std.SecureMap<Key, Key> = std.SecureMap.with_key_and_capacity(sip, raw_votes.len())
+    let node_stake_sum: u64 = 0
+    let active_nodes: u64 = 0
+
+    let ni: u64 = 0
+    while ni < nodes_len {
+        let node_pubkey = key_at(r.take(32)?, 0)
+        if seen_nodes.contains(node_pubkey) { return .None }
+        seen_nodes.insert(node_pubkey, true)
+
+        let vote_vec_len = r.u64_le()?
+        if vote_vec_len == 0 || vote_vec_len > MF_MAX_VOTES_PER_NODE { return .None }
+        if vote_vec_len > r.remaining() / 32 { return .None }
+        let vi: u64 = 0
+        while vi < vote_vec_len {
+            let vpk = key_at(r.take(32)?, 0)
+            vote_to_node.insert(vpk, node_pubkey)
+            vi += 1
+        }
+        let node_total_stake = r.u64_le()?
+        if node_total_stake > std.u64.MAX - node_stake_sum { return .None }
+        node_stake_sum += node_total_stake
+        if node_total_stake > 0 {
+            if node_pubkey == SYSTEM { return .None }
+            active_nodes += 1
+        }
+        ni += 1
+    }
+
+    // STRICT CHECKSUM #2: exact 0-lamport match against sum(node_total_stake).
+    if node_stake_sum != total_stake || active_nodes == 0 { return .None }
+
+    // epoch_authorized_voters: HashMap<Pubkey, Pubkey>
+    let auth_len = r.u64_le()?
+    if auth_len > MF_MAX_AUTHORIZED_VOTERS { return .None }
+    if auth_len > r.remaining() / MF_AUTHORIZED_VOTER_ENTRY_BYTES { return .None }
+    r.skip(auth_len * MF_AUTHORIZED_VOTER_ENTRY_BYTES)?
+
+    // Assemble active staked vote accounts, sorting SIMD-0180 (`stake DESC, vote_pubkey DESC`).
+    let votes: Vec<ManifestVoteAccount> = Vec.with_capacity(raw_votes.len())
+    let active_vote_sum: u64 = 0
+    for rv in raw_votes {
+        if rv.stake == 0 { continue }
+        if rv.vote_pubkey == SYSTEM { return .None }
+        let mapped_node = vote_to_node.get_cloned(rv.vote_pubkey)
+        let node_pubkey = match mapped_node {
+            .Some(npk) => if npk != SYSTEM { npk } else { rv.data_node_pubkey? },
+            .None => rv.data_node_pubkey?,
+        }
+        if rv.stake > std.u64.MAX - active_vote_sum { return .None }
+        active_vote_sum += rv.stake
+        let blk_col = match rv.block_revenue_collector {
+            .Some(k) => if k != SYSTEM { k } else { node_pubkey },
+            .None => node_pubkey,
+        }
+        let inf_col = match rv.inflation_rewards_collector {
+            .Some(k) => if k != SYSTEM { k } else { rv.vote_pubkey },
+            .None => rv.vote_pubkey,
+        }
+        votes.push(ManifestVoteAccount {
+            vote_pubkey: rv.vote_pubkey,
+            node_pubkey,
+            stake: rv.stake,
+            bls_pubkey: rv.bls_pubkey,
+            commission_bps: rv.commission_bps,
+            block_revenue_collector: blk_col,
+            inflation_rewards_collector: inf_col,
+            block_revenue_commission_bps: rv.block_revenue_commission_bps,
+        })
+    }
+
+    if active_vote_sum != total_stake || votes.is_empty() { return .None }
+
+    votes.sort_by({ a, b =>
+        if a.stake > b.stake { .Less }
+        else if a.stake < b.stake { .Greater }
+        else { mf_cmp_bytes32(b.vote_pubkey.bytes, a.vote_pubkey.bytes) }
+    })
+
+    .Some(ManifestEpochStakes { epoch, total_stake, votes: move votes })
+}
+
+/// Strictly parses an entire `HashMap<Epoch, VersionedEpochStakes>` starting at `start`.
+priv fn mf_try_parse_epoch_stakes_map(buf: [u8], start: u64, min_epoch: u64, sip: std.crypto.SipKey) -> Option<MfParsedEpochMap> {
+    let r = std.bytes.Reader.new(buf)
+    r.seek(start)?
+
+    let map_len = r.u64_le()?
+    if map_len == 0 || map_len > MF_MAX_EPOCH_MAP_LEN { return .None }
+
+    let epochs: Vec<ManifestEpochStakes> = Vec.with_capacity(map_len)
+    let ei: u64 = 0
+    while ei < map_len {
+        let epoch = r.u64_le()?
+        if epoch < min_epoch || epoch > MF_MAX_EPOCH { return .None }
+        for prev in epochs {
+            if prev.epoch == epoch { return .None }
+        }
+
+        let variant = r.u32_le()?
+        if variant != 0 { return .None }
+
+        let vote_accounts_len = r.u64_le()?
+        if vote_accounts_len == 0 || vote_accounts_len > MF_MAX_VOTE_ACCOUNTS { return .None }
+        if vote_accounts_len > r.remaining() / MF_MIN_VOTE_ACCOUNT_RECORD_BYTES { return .None }
+
+        let raw_votes: Vec<MfRawVoteInfo> = Vec.with_capacity(vote_accounts_len)
+        let seen_votes: std.SecureMap<Key, bool> = std.SecureMap.with_key_and_capacity(sip, vote_accounts_len)
+        let vote_stake_sum: u64 = 0
+
+        let vi: u64 = 0
+        while vi < vote_accounts_len {
+            let vote_pubkey = key_at(r.take(32)?, 0)
+            if seen_votes.contains(vote_pubkey) { return .None }
+            seen_votes.insert(vote_pubkey, true)
+
+            let stake = r.u64_le()?
+            if stake > std.u64.MAX - vote_stake_sum { return .None }
+            vote_stake_sum += stake
+
+            // AccountSharedData
+            let _lamports = r.u64_le()?
+            let data_len = r.u64_le()?
+            if data_len > MF_MAX_VOTE_ACCOUNT_DATA_LEN { return .None }
+            let data = r.take(data_len)?
+            let (node_opt, bls_opt, inf_bps, rev_bps, rev_col, inf_col) = mf_extract_vote_state_fields(data)?
+            let _owner = r.take(32)?
+            let exec_byte = r.u8()?
+            if exec_byte > 1 { return .None }
+            let _rent_epoch = r.u64_le()?
+
+            raw_votes.push(MfRawVoteInfo {
+                vote_pubkey,
+                stake,
+                data_node_pubkey: node_opt,
+                bls_pubkey: bls_opt,
+                commission_bps: inf_bps,
+                block_revenue_commission_bps: rev_bps,
+                block_revenue_collector: rev_col,
+                inflation_rewards_collector: inf_col,
+            })
+            vi += 1
+        }
+
+        if vote_stake_sum == 0 { return .None }
+
+        let stake_delegations_len = r.u64_le()?
+        if stake_delegations_len > MF_MAX_STAKE_DELEGATIONS { return .None }
+
+        let parsed_ep = if stake_delegations_len == 0 {
+            mf_parse_epoch_stakes_tail(mut r, epoch, vote_stake_sum, raw_votes, sip)?
+        } else {
+            let save_pos = r.pos()
+            let matched: Option<(ManifestEpochStakes, u64)> = .None
+            for stride in MF_STAKE_DELEGATION_STRIDES {
+                if stake_delegations_len > r.remaining() / stride { continue }
+                let probe = std.bytes.Reader.new(buf)
+                if probe.seek(save_pos) is .None { continue }
+                if probe.skip(stake_delegations_len * stride) is .None { continue }
+                if mf_parse_epoch_stakes_tail(mut probe, epoch, vote_stake_sum, raw_votes, sip) is .Some(ep) {
+                    matched = .Some((move ep, probe.pos()))
+                    break
+                }
+            }
+            let .Some((ep_val, next_pos)) = move matched else { return .None }
+            r.seek(next_pos)?
+            move ep_val
+        }
+
+        epochs.push(move parsed_ep)
+        ei += 1
+    }
+
+    epochs.sort_by({ a, b =>
+        if a.epoch < b.epoch { .Less }
+        else if a.epoch > b.epoch { .Greater }
+        else { .Equal }
+    })
+
+    let end_offset = r.pos()
+    let accounts_lthash = parse_accounts_lthash_tail(buf[end_offset..])
+
+    .Some(MfParsedEpochMap { epochs: move epochs, accounts_lthash, end_offset })
+}
+
+priv fn mf_update_best(mut best: Option<MfParsedEpochMap>, move cand: MfParsedEpochMap, expected_epoch: Option<u64>) {
+    let take = match best {
+        .None => true,
+        .Some(cur) => mf_epoch_map_better(cand, cur, expected_epoch),
+    }
+    if take { best = .Some(move cand) }
+}
+
+priv fn mf_has_exact_expected(best: view Option<MfParsedEpochMap>, expected_epoch: Option<u64>) -> bool {
+    match (best, expected_epoch) {
+        (.Some(cur), .Some(target)) => mf_epoch_map_contains(cur, target),
+        _ => false,
+    }
+}
+
+/// Scans unaligned offsets `start_pos..=end_pos` for a self-validated `VersionedEpochStakes` map.
+/// Uses the exact 4-byte-stepped 9-byte zero-run stride from `state/src/manifest.rs`.
+priv fn mf_scan_range(buf: [u8], start_pos: u64, end_pos: u64, expected_epoch: Option<u64>, sip: std.crypto.SipKey) -> Option<MfParsedEpochMap> {
+    if start_pos > end_pos || end_pos + MF_MIN_MAP_BYTES > buf.len() { return .None }
+
+    let min_epoch = match expected_epoch {
+        .Some(e) => std.num.min(e.saturating_sub(10), MF_DEFAULT_MIN_EPOCH),
+        .None => MF_DEFAULT_MIN_EPOCH,
+    }
+    let w_start = (start_pos + 14) & (std.u64.MAX ^ 3u64)
+    let w_end = (end_pos + 14) & (std.u64.MAX ^ 3u64)
+
+    let best: Option<MfParsedEpochMap> = .None
+    let fallback: Vec<u64> = []
+
+    let w = w_start
+    while w <= w_end {
+        if buf[w] == 0 && buf[w + 1] == 0 && buf[w + 2] == 0 && buf[w + 3] == 0 {
+            let skip_zero_prefix = w >= 14
+                && buf[w - 14] == 0 && buf[w - 13] == 0 && buf[w - 12] == 0 && buf[w - 11] == 0
+            if !skip_zero_prefix {
+                let shift: u64 = 14
+                while shift >= 11 {
+                    if w >= shift {
+                        let pos = w - shift
+                        if pos >= start_pos && pos <= end_pos {
+                            if mf_quick_header_check(buf, pos, min_epoch) is .Some(first_epoch) {
+                                let is_priority = match expected_epoch {
+                                    .Some(e) => first_epoch >= e.saturating_sub(10) && first_epoch <= e.saturating_add(2),
+                                    .None => true,
+                                }
+                                if is_priority {
+                                    if mf_try_parse_epoch_stakes_map(buf, pos, min_epoch, sip) is .Some(parsed) {
+                                        mf_update_best(mut best, move parsed, expected_epoch)
+                                    }
+                                } else if !mf_has_exact_expected(best, expected_epoch) {
+                                    fallback.push(pos)
+                                    if fallback.len() >= MF_FALLBACK_CANDIDATE_BATCH_CAP {
+                                        for cand_pos in fallback {
+                                            if mf_try_parse_epoch_stakes_map(buf, cand_pos, min_epoch, sip) is .Some(parsed) {
+                                                mf_update_best(mut best, move parsed, expected_epoch)
+                                            }
+                                        }
+                                        fallback.clear()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if shift == 11 { break }
+                    shift -= 1
+                }
+            }
+        }
+        w += 4
+    }
+
+    if !mf_has_exact_expected(best, expected_epoch) {
+        for cand_pos in fallback {
+            if mf_try_parse_epoch_stakes_map(buf, cand_pos, min_epoch, sip) is .Some(parsed) {
+                mf_update_best(mut best, move parsed, expected_epoch)
+            }
+        }
+    }
+
+    best
+}
+
+/// Locates and parses `VersionedEpochStakes` (self-validated by dual 0-lamport stake checksums)
+/// and the trailing SIMD-0215 `AccountsLtHash` from raw `snapshots/<slot>/<slot>` bytes.
+pub fn parse_manifest_epoch_stakes(
+    buf: [u8],
+    expected_epoch: Option<u64>,
+) -> Result<(Vec<ManifestEpochStakes>, Option<LtHash>), ManifestError> {
+    if buf.len() < MF_MIN_MAP_BYTES {
+        return .Err(.InvalidEpochStakes { why: "snapshot manifest too small for VersionedEpochStakes" })
+    }
+    let sip = mf_sip_key()
+    let max_start = buf.len() - MF_MIN_MAP_BYTES
+    let tail_start = std.num.min(buf.len().saturating_sub(MF_TAIL_SCAN_WINDOW_BYTES), max_start)
+
+    let best = mf_scan_range(buf, tail_start, max_start, expected_epoch, sip)
+    let satisfied = match (best, expected_epoch) {
+        (.Some(_), .None) => true,
+        (.Some(cur), .Some(target)) => mf_epoch_map_contains(cur, target),
+        (.None, _) => false,
+    }
+    if !satisfied && tail_start > 0 {
+        let prefix_end = std.num.min(tail_start - 1, max_start)
+        if mf_scan_range(buf, 0, prefix_end, expected_epoch, sip) is .Some(prefix_best) {
+            mf_update_best(mut best, move prefix_best, expected_epoch)
+        }
+    }
+    match move best {
+        .Some(found) => .Ok((move found.epochs, found.accounts_lthash)),
+        .None => .Err(.InvalidEpochStakes { why: "failed to locate self-validated VersionedEpochStakes map" }),
+    }
+}
+
+/// Parses an Agave 4.5.2 `snapshots/<slot>/<slot>` manifest buffer into a `SnapshotManifest`
+/// (BankFields header, self-validated `VersionedEpochStakes`, and trailing `AccountsLtHash`).
+pub fn parse_manifest_bytes(buf: [u8], expected_slot: Option<u64>) -> Result<SnapshotManifest, ManifestError> {
+    let header = parse_manifest_header(buf, expected_slot)?
+    let (epoch_stakes, accounts_lthash) = parse_manifest_epoch_stakes(buf, .Some(header.epoch))?
+    let manifest_slot = match expected_slot {
+        .Some(s) => s,
+        .None => header.slot,
+    }
+    .Ok(SnapshotManifest {
+        manifest_slot,
+        header: move header,
+        epoch_stakes: move epoch_stakes,
+        accounts_lthash,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 4. Pure-Blood Streaming POSIX/USTAR/GNU/PAX Tar + Zstd Snapshot Reader
+// ---------------------------------------------------------------------------
+
+priv struct MfTrackedAccount {
+    key: Key
+    slot: u64
+    write_version: u64
+    account: Account
+}
+
+priv const MF_TAR_STATE_HEADER: u8 = 0
+priv const MF_TAR_STATE_DATA: u8 = 1
+priv const MF_TAR_STATE_PAD: u8 = 2
+priv const MF_TAR_STATE_DONE: u8 = 3
+
+priv const MF_TAR_KIND_SKIP: u8 = 0
+priv const MF_TAR_KIND_MANIFEST: u8 = 1
+priv const MF_TAR_KIND_APPENDVEC: u8 = 2
+priv const MF_TAR_KIND_GNU_NAME: u8 = 3
+priv const MF_TAR_KIND_PAX: u8 = 4
+
+/// Streaming tar state machine extracting `snapshots/<slot>/<slot>` and streaming every
+/// `accounts/<slot>.<id>` AppendVec directly into a deduplicated highest-slot account table.
+priv struct MfTarStream {
+    state: u8
+    hdr: [u8; 512]
+    hdr_len: u64
+    zero_blocks: u64
+    entry_kind: u8
+    entry_remaining: u64
+    pad_remaining: u64
+
+    gnu_name: Option<str>
+    pax_path: Option<str>
+    pax_size: Option<u64>
+    meta_buf: Vec<u8>
+
+    manifest_slot: Option<u64>
+    manifest_bytes: Vec<u8>
+    cur_manifest_slot: u64
+    cur_manifest_buf: Vec<u8>
+
+    cur_av_slot: u64
+    av_buf: Vec<u8>
+    av_pos: u64
+    av_done: bool
+
+    account_index: std.SecureMap<Key, u64>
+    accounts: Vec<MfTrackedAccount>
+}
+
+priv fn MfTarStream.new() -> MfTarStream {
+    MfTarStream {
+        state: MF_TAR_STATE_HEADER,
+        hdr: [0u8; 512],
+        hdr_len: 0,
+        zero_blocks: 0,
+        entry_kind: MF_TAR_KIND_SKIP,
+        entry_remaining: 0,
+        pad_remaining: 0,
+        gnu_name: .None,
+        pax_path: .None,
+        pax_size: .None,
+        meta_buf: [],
+        manifest_slot: .None,
+        manifest_bytes: [],
+        cur_manifest_slot: 0,
+        cur_manifest_buf: [],
+        cur_av_slot: 0,
+        av_buf: [],
+        av_pos: 0,
+        av_done: false,
+        account_index: std.SecureMap.with_key(mf_sip_key()),
+        accounts: [],
+    }
+}
+
+priv fn mf_tar_cstr(slice: [u8]) -> str {
+    let end: u64 = 0
+    while end < slice.len() && slice[end] != 0 {
+        end += 1
+    }
+    std.text.from_utf8_lossy(slice[0..end])
+}
+
+/// Parses a POSIX octal field (with optional leading/trailing spaces and NULs) or GNU base-256 size.
+priv fn mf_tar_parse_size(field: [u8]) -> Option<u64> {
+    if field.is_empty() { return .None }
+    // GNU base-256 binary encoding: high bit of byte 0 is set.
+    if (field[0] & 0x80) != 0 {
+        if field[0] == 0xff { return .None } // negative size unsupported
+        let acc: u64 = (field[0] & 0x7f).to_u64()
+        let i: u64 = 1
+        while i < field.len() {
+            if acc > (std.u64.MAX >> 8) { return .None }
+            acc = (acc << 8) | field[i].to_u64()
+            i += 1
+        }
+        return .Some(acc)
+    }
+    // Standard ASCII octal encoding.
+    let i: u64 = 0
+    while i < field.len() && (field[i] == ' ' || field[i] == 0) {
+        i += 1
+    }
+    if i == field.len() { return .Some(0) }
+    let acc: u64 = 0
+    let digits: u64 = 0
+    while i < field.len() {
+        let b = field[i]
+        if b == 0 || b == ' ' { break }
+        if b < '0' || b > '7' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 8 { return .None }
+        acc = acc * 8 + d
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return .None }
+    .Some(acc)
+}
+
+priv fn mf_tar_parse_octal(field: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < field.len() && (field[i] == ' ' || field[i] == 0) {
+        i += 1
+    }
+    let acc: u64 = 0
+    let digits: u64 = 0
+    while i < field.len() {
+        let b = field[i]
+        if b == 0 || b == ' ' { break }
+        if b < '0' || b > '7' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 8 { return .None }
+        acc = acc * 8 + d
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return .None }
+    .Some(acc)
+}
+
+/// Validates a 512-byte tar header checksum (accepting both standard unsigned and legacy signed sums).
+priv fn mf_tar_verify_checksum(hdr: [u8; 512]) -> bool {
+    let .Some(expected) = mf_tar_parse_octal(hdr[148..156]) else { return false }
+    let usum: u64 = 0
+    let ssum: i64 = 0
+    let i: u64 = 0
+    while i < MF_TAR_BLOCK_BYTES {
+        let b: u8 = if i >= 148 && i < 156 { 32u8 } else { hdr[i] }
+        usum += b.to_u64()
+        let sb: i64 = if b < 128 { b.to_i64() } else { b.to_i64() - 256 }
+        ssum += sb
+        i += 1
+    }
+    if usum == expected { return true }
+    ssum >= 0 && ssum.to_u64() == expected
+}
+
+/// Parses PAX extended header records (`<len> <key>=<value>\n`) for `path=` and `size=`.
+priv fn mf_tar_apply_pax(mut t: MfTarStream, payload: [u8]) {
+    let pos: u64 = 0
+    while pos < payload.len() {
+        let sp = pos
+        while sp < payload.len() && payload[sp] != ' ' {
+            sp += 1
+        }
+        if sp == pos || sp >= payload.len() { break }
+        let .Some(rec_len) = mf_parse_ascii_u64(payload[pos..sp]) else { break }
+        if rec_len < (sp - pos) + 2 || rec_len > payload.len() - pos { break }
+        let rec_end = pos + rec_len
+        let body_end = if payload[rec_end - 1] == '\n' { rec_end - 1 } else { rec_end }
+        let kv = payload[sp + 1..body_end]
+        let eq = std.u64.MAX
+        let k: u64 = 0
+        while k < kv.len() {
+            if kv[k] == '=' { eq = k; break }
+            k += 1
+        }
+        if eq != std.u64.MAX {
+            let key = kv[0..eq]
+            let val = kv[eq + 1..]
+            if std.bytes.eq(key, b"path") {
+                t.pax_path = .Some(std.text.from_utf8_lossy(val))
+            } else if std.bytes.eq(key, b"size") {
+                if mf_parse_ascii_u64(val) is .Some(sz) {
+                    t.pax_size = .Some(sz)
+                }
+            }
+        }
+        pos = rec_end
+    }
+}
+
+priv fn MfTarStream.record_account(mut t: MfTarStream, key: Key, slot: u64, write_version: u64, move acc: Account) {
+    match t.account_index.get_cloned(key) {
+        .Some(idx) => {
+            let prev_slot = t.accounts[idx].slot
+            let prev_ver = t.accounts[idx].write_version
+            if slot > prev_slot || (slot == prev_slot && write_version >= prev_ver) {
+                t.accounts[idx].slot = slot
+                t.accounts[idx].write_version = write_version
+                t.accounts[idx].account = move acc
+            }
+        },
+        .None => {
+            let idx = t.accounts.len()
+            t.account_index.insert(key, idx)
+            t.accounts.push(MfTrackedAccount { key, slot, write_version, account: move acc })
+        },
+    }
+}
+
+priv fn MfTarStream.drain_appendvec(mut t: MfTarStream, at_eof: bool) {
+    if t.av_done { return }
+    while true {
+        let avail = t.av_buf.len() - t.av_pos
+        if avail < APPENDVEC_HEADER_BYTES { break }
+        let meta = match mf_decode_appendvec_header(t.av_buf, t.av_pos) {
+            .Record { meta } => meta,
+            .ZeroPadding => {
+                t.av_done = true
+                t.av_buf.clear()
+                t.av_pos = 0
+                return
+            },
+            .Invalid => {
+                t.av_done = true
+                t.av_buf.clear()
+                t.av_pos = 0
+                return
+            },
+        }
+        let need_data = APPENDVEC_HEADER_BYTES + meta.data_len
+        let stored_size = mf_align_up_8(need_data)
+        if avail < stored_size {
+            if at_eof && avail >= need_data {
+                let dstart = t.av_pos + APPENDVEC_HEADER_BYTES
+                let data = t.av_buf.view_of()[dstart..dstart + meta.data_len].to_vec()
+                t.record_account(
+                    meta.pubkey,
+                    t.cur_av_slot,
+                    meta.write_version,
+                    Account { owner: meta.owner, lamports: meta.lamports, data: move data, executable: meta.executable },
+                )
+                t.av_pos = t.av_buf.len()
+            }
+            break
+        }
+        let dstart = t.av_pos + APPENDVEC_HEADER_BYTES
+        let data = t.av_buf.view_of()[dstart..dstart + meta.data_len].to_vec()
+        t.record_account(
+            meta.pubkey,
+            t.cur_av_slot,
+            meta.write_version,
+            Account { owner: meta.owner, lamports: meta.lamports, data: move data, executable: meta.executable },
+        )
+        t.av_pos += stored_size
+    }
+    if t.av_pos > 0 && (t.av_pos >= 65_536 || t.av_pos * 2 >= t.av_buf.len()) {
+        Vec.drop_front(mut t.av_buf, t.av_pos)
+        t.av_pos = 0
+    }
+}
+
+priv fn MfTarStream.finish_entry_data(mut t: MfTarStream) {
+    if t.entry_kind == MF_TAR_KIND_GNU_NAME {
+        t.gnu_name = .Some(mf_tar_cstr(t.meta_buf))
+        t.meta_buf.clear()
+    } else if t.entry_kind == MF_TAR_KIND_PAX {
+        let payload = std.mem.take(mut t.meta_buf)
+        mf_tar_apply_pax(mut t, payload)
+    } else if t.entry_kind == MF_TAR_KIND_MANIFEST {
+        let take_it = match t.manifest_slot {
+            .None => true,
+            .Some(prev) => t.cur_manifest_slot >= prev,
+        }
+        let buf = std.mem.take(mut t.cur_manifest_buf)
+        if take_it {
+            t.manifest_slot = .Some(t.cur_manifest_slot)
+            t.manifest_bytes = move buf
+        }
+    } else if t.entry_kind == MF_TAR_KIND_APPENDVEC {
+        t.drain_appendvec(true)
+        t.av_buf.clear()
+        t.av_pos = 0
+        t.av_done = false
+    }
+    t.entry_kind = MF_TAR_KIND_SKIP
+}
+
+priv fn MfTarStream.on_header(mut t: MfTarStream) -> Result<(), ManifestError> {
+    if mf_all_zero(t.hdr) {
+        t.zero_blocks += 1
+        if t.zero_blocks >= 2 {
+            t.state = MF_TAR_STATE_DONE
+        }
+        return .Ok(())
+    }
+    t.zero_blocks = 0
+    if !mf_tar_verify_checksum(t.hdr) {
+        return .Err(.Tar { why: "invalid tar header checksum" })
+    }
+    let .Some(raw_size) = mf_tar_parse_size(t.hdr[124..136]) else {
+        return .Err(.Tar { why: "invalid tar header size field" })
+    }
+    let typeflag = t.hdr[156]
+    let pad = (MF_TAR_BLOCK_BYTES - (raw_size % MF_TAR_BLOCK_BYTES)) % MF_TAR_BLOCK_BYTES
+
+    // Metadata entries apply to the following entry.
+    if typeflag == 'L' {
+        if raw_size > MF_MAX_TAR_META_BYTES {
+            return .Err(.Tar { why: "GNU LongName header too large" })
+        }
+        t.meta_buf.clear()
+        t.entry_kind = MF_TAR_KIND_GNU_NAME
+        t.entry_remaining = raw_size
+        t.pad_remaining = pad
+        if raw_size == 0 {
+            t.finish_entry_data()
+            t.state = MF_TAR_STATE_HEADER
+        } else {
+            t.state = MF_TAR_STATE_DATA
+        }
+        return .Ok(())
+    }
+    if typeflag == 'x' {
+        if raw_size > MF_MAX_TAR_META_BYTES {
+            return .Err(.Tar { why: "PAX extended header too large" })
+        }
+        t.meta_buf.clear()
+        t.entry_kind = MF_TAR_KIND_PAX
+        t.entry_remaining = raw_size
+        t.pad_remaining = pad
+        if raw_size == 0 {
+            t.finish_entry_data()
+            t.state = MF_TAR_STATE_HEADER
+        } else {
+            t.state = MF_TAR_STATE_DATA
+        }
+        return .Ok(())
+    }
+    if typeflag == 'K' || typeflag == 'g' {
+        t.entry_kind = MF_TAR_KIND_SKIP
+        t.entry_remaining = raw_size
+        t.pad_remaining = pad
+        t.state = if raw_size > 0 { MF_TAR_STATE_DATA } else { MF_TAR_STATE_HEADER }
+        return .Ok(())
+    }
+
+    // Consume pending per-entry PAX / GNU overrides.
+    let pax_p = t.pax_path.take()
+    let pax_s = t.pax_size.take()
+    let gnu_p = t.gnu_name.take()
+    let effective_size = pax_s ?? raw_size
+    let effective_pad = (MF_TAR_BLOCK_BYTES - (effective_size % MF_TAR_BLOCK_BYTES)) % MF_TAR_BLOCK_BYTES
+
+    let is_regular = typeflag == '0' || typeflag == 0
+    if !is_regular {
+        t.entry_kind = MF_TAR_KIND_SKIP
+        t.entry_remaining = effective_size
+        t.pad_remaining = effective_pad
+        t.state = if effective_size > 0 { MF_TAR_STATE_DATA } else { MF_TAR_STATE_HEADER }
+        return .Ok(())
+    }
+
+    let path = match move pax_p {
+        .Some(s) => s,
+        .None => match move gnu_p {
+            .Some(s) => s,
+            .None => {
+                let name = mf_tar_cstr(t.hdr[0..100])
+                let is_ustar = std.bytes.eq(t.hdr[257..262], b"ustar")
+                if is_ustar && t.hdr[345] != 0 {
+                    let pfx = mf_tar_cstr(t.hdr[345..500])
+                    "$pfx/$name"
+                } else {
+                    name
+                }
+            },
+        },
+    }
+
+    if parse_manifest_tar_path(path) is .Some(mslot) {
+        if effective_size == 0 {
+            return .Err(.Tar { why: "snapshot manifest entry is empty" })
+        }
+        if effective_size > MF_MAX_MANIFEST_BYTES {
+            return .Err(.Tar { why: "snapshot manifest exceeds 512 MiB limit" })
+        }
+        t.cur_manifest_slot = mslot
+        t.cur_manifest_buf = Vec.with_capacity(std.num.min(effective_size, 16 * 1024 * 1024))
+        t.entry_kind = MF_TAR_KIND_MANIFEST
+    } else if parse_appendvec_tar_path(path) is .Some(av_slot) {
+        t.cur_av_slot = av_slot
+        t.av_buf.clear()
+        t.av_pos = 0
+        t.av_done = false
+        t.entry_kind = MF_TAR_KIND_APPENDVEC
+    } else {
+        t.entry_kind = MF_TAR_KIND_SKIP
+    }
+
+    t.entry_remaining = effective_size
+    t.pad_remaining = effective_pad
+    if effective_size == 0 {
+        t.finish_entry_data()
+        t.state = MF_TAR_STATE_HEADER
+    } else {
+        t.state = MF_TAR_STATE_DATA
+    }
+    .Ok(())
+}
+
+priv fn MfTarStream.feed(mut t: MfTarStream, chunk: [u8]) -> Result<(), ManifestError> {
+    let pos: u64 = 0
+    while pos < chunk.len() {
+        if t.state == MF_TAR_STATE_DONE { return .Ok(()) }
+        if t.state == MF_TAR_STATE_HEADER {
+            let need = MF_TAR_BLOCK_BYTES - t.hdr_len
+            let take = std.num.min(need, chunk.len() - pos)
+            let i: u64 = 0
+            while i < take {
+                t.hdr[t.hdr_len + i] = chunk[pos + i]
+                i += 1
+            }
+            t.hdr_len += take
+            pos += take
+            if t.hdr_len == MF_TAR_BLOCK_BYTES {
+                t.hdr_len = 0
+                t.on_header()?
+            }
+        } else if t.state == MF_TAR_STATE_DATA {
+            let take = std.num.min(t.entry_remaining, chunk.len() - pos)
+            let slice = chunk[pos..pos + take]
+            if t.entry_kind == MF_TAR_KIND_MANIFEST {
+                t.cur_manifest_buf.push_bytes(slice)
+            } else if t.entry_kind == MF_TAR_KIND_APPENDVEC {
+                if !t.av_done {
+                    t.av_buf.push_bytes(slice)
+                    t.drain_appendvec(false)
+                }
+            } else if t.entry_kind == MF_TAR_KIND_GNU_NAME || t.entry_kind == MF_TAR_KIND_PAX {
+                t.meta_buf.push_bytes(slice)
+            }
+            t.entry_remaining -= take
+            pos += take
+            if t.entry_remaining == 0 {
+                t.finish_entry_data()
+                t.state = if t.pad_remaining > 0 { MF_TAR_STATE_PAD } else { MF_TAR_STATE_HEADER }
+            }
+        } else if t.state == MF_TAR_STATE_PAD {
+            let take = std.num.min(t.pad_remaining, chunk.len() - pos)
+            t.pad_remaining -= take
+            pos += take
+            if t.pad_remaining == 0 {
+                t.state = MF_TAR_STATE_HEADER
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn MfTarStream.finish(move t: MfTarStream) -> Result<SnapshotArchive, ManifestError> {
+    if t.state == MF_TAR_STATE_DATA && t.entry_remaining > 0 {
+        return .Err(.Truncated { why: "truncated tar entry payload" })
+    }
+    if t.state == MF_TAR_STATE_HEADER && t.hdr_len > 0 {
+        return .Err(.Truncated { why: "truncated tar header block" })
+    }
+    let .Some(mslot) = t.manifest_slot else {
+        return .Err(.MissingManifest)
+    }
+    let manifest = parse_manifest_bytes(t.manifest_bytes, .Some(mslot))?
+    let accounts: Vec<(Key, Account)> = Vec.with_capacity(t.accounts.len())
+    for item in move t.accounts {
+        accounts.push((item.key, move item.account))
+    }
+    .Ok(SnapshotArchive { manifest: move manifest, accounts: move accounts })
+}
+
+/// Parses an uncompressed POSIX/USTAR/GNU/PAX tar snapshot archive from `tar_bytes`.
+pub fn read_snapshot_tar_bytes(tar_bytes: [u8]) -> Result<SnapshotArchive, ManifestError> {
+    let stream = MfTarStream.new()
+    stream.feed(tar_bytes)?
+    stream.finish()
+}
+
+/// Streams an uncompressed `.tar` snapshot file from disk directly into `SnapshotArchive`
+/// using bounded 256 KiB chunked I/O (zero zstd overhead when an uncompressed `.tar` is present).
+pub fn read_snapshot_tar(path: str) -> Result<SnapshotArchive, ManifestError> needs { std.sys.Fs } {
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .Read)
+    let fd = match move open_res {
+        .Ok(f) => move f,
+        .Err(err) => return .Err(.Io { why: "open $path failed: ${err.kind}" }),
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    let size_res: Result<u64, std.sys.IoError> = try std.sys.Fs.size(fd)
+    let file_size = match size_res {
+        .Ok(n) => n,
+        .Err(err) => return .Err(.Io { why: "stat $path failed: ${err.kind}" }),
+    }
+
+    let in_buf = std.bytes.Bytes.with_capacity(MF_ZSTD_STEP_OUT_BYTES)
+    let tar = MfTarStream.new()
+    let file_pos: u64 = 0
+    while file_pos < file_size {
+        let want = std.num.min(MF_ZSTD_STEP_OUT_BYTES, file_size - file_pos)
+        in_buf.clear()
+        let rd_res: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, file_pos, want, mut in_buf)
+        let got = match rd_res {
+            .Ok(n) => n,
+            .Err(err) => return .Err(.Io { why: "read $path at $file_pos failed: ${err.kind}" }),
+        }
+        if got == 0 { break }
+        tar.feed(in_buf.view_of()[0..got])?
+        file_pos += got
+    }
+    tar.finish()
+}
+
+priv fn mf_zstd_options() -> std.compress.zstd.DecodeOptions {
+    std.compress.zstd.DecodeOptions {
+        max_out: MF_ZSTD_MAX_OUT,
+        max_window: MF_ZSTD_MAX_WINDOW,
+        reject_large_window: false,
+    }
+}
+
+priv fn mf_zstd_feed_chunk(
+    mut dec: std.compress.zstd.Decoder,
+    chunk: [u8],
+    mut out: Vec<u8>,
+    mut tar: MfTarStream,
+) -> Result<(), ManifestError> {
+    let pos: u64 = 0
+    while pos < chunk.len() {
+        out.clear()
+        let step_res: Result<(u64, u64), std.compress.zstd.Error> =
+            try dec.push_bounded(chunk[pos..], MF_ZSTD_STEP_OUT_BYTES, mut out)
+        let (used, produced) = match step_res {
+            .Ok(pair) => pair,
+            .Err(err) => return .Err(.Zstd { why: "zstd decode failed: $err" }),
+        }
+        if produced > 0 {
+            tar.feed(out)?
+        }
+        pos += used
+        if used == 0 && produced == 0 { break }
+    }
+    // Drain any buffered output still held by the decoder before fetching the next input chunk.
+    while true {
+        out.clear()
+        let drain_res: Result<(u64, u64), std.compress.zstd.Error> =
+            try dec.push_bounded([], MF_ZSTD_STEP_OUT_BYTES, mut out)
+        let (_, produced) = match drain_res {
+            .Ok(pair) => pair,
+            .Err(err) => return .Err(.Zstd { why: "zstd drain failed: $err" }),
+        }
+        if produced == 0 { break }
+        tar.feed(out)?
+    }
+    .Ok(())
+}
+
+/// Decompresses and streams an in-memory `.tar.zst` snapshot archive in bounded steps.
+pub fn read_snapshot_tar_zst_bytes(zst_bytes: [u8]) -> Result<SnapshotArchive, ManifestError> {
+    let dec = std.compress.zstd.Decoder.with_options(mf_zstd_options())
+    let out: Vec<u8> = Vec.with_capacity(MF_ZSTD_STEP_OUT_BYTES)
+    let tar = MfTarStream.new()
+
+    let pos: u64 = 0
+    while pos < zst_bytes.len() {
+        let take = std.num.min(MF_FILE_CHUNK_BYTES, zst_bytes.len() - pos)
+        mf_zstd_feed_chunk(mut dec, zst_bytes[pos..pos + take], mut out, mut tar)?
+        pos += take
+    }
+
+    out.clear()
+    let fin_res: Result<u64, std.compress.zstd.Error> = try dec.finish(mut out)
+    match fin_res {
+        .Ok(_) => {},
+        .Err(err) => return .Err(.Zstd { why: "zstd finish failed: $err" }),
+    }
+    if !out.is_empty() {
+        tar.feed(out)?
+    }
+    tar.finish()
+}
+
+/// Streams a `.tar.zst` snapshot file from disk through `std.compress.zstd.Decoder` into `SnapshotArchive`
+/// using bounded chunked I/O (64 KiB compressed input / 256 KiB decompressed output steps).
+pub fn read_snapshot_tar_zst(path: str) -> Result<SnapshotArchive, ManifestError> needs { std.sys.Fs } {
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .Read)
+    let fd = match move open_res {
+        .Ok(f) => move f,
+        .Err(err) => return .Err(.Io { why: "open $path failed: ${err.kind}" }),
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    let size_res: Result<u64, std.sys.IoError> = try std.sys.Fs.size(fd)
+    let file_size = match size_res {
+        .Ok(n) => n,
+        .Err(err) => return .Err(.Io { why: "stat $path failed: ${err.kind}" }),
+    }
+
+    let dec = std.compress.zstd.Decoder.with_options(mf_zstd_options())
+    let in_buf = std.bytes.Bytes.with_capacity(MF_FILE_CHUNK_BYTES)
+    let out: Vec<u8> = Vec.with_capacity(MF_ZSTD_STEP_OUT_BYTES)
+    let tar = MfTarStream.new()
+
+    let file_pos: u64 = 0
+    while file_pos < file_size {
+        let want = std.num.min(MF_FILE_CHUNK_BYTES, file_size - file_pos)
+        in_buf.clear()
+        let rd_res: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, file_pos, want, mut in_buf)
+        let got = match rd_res {
+            .Ok(n) => n,
+            .Err(err) => return .Err(.Io { why: "read $path at $file_pos failed: ${err.kind}" }),
+        }
+        if got == 0 { break }
+        mf_zstd_feed_chunk(mut dec, in_buf.view_of()[0..got], mut out, mut tar)?
+        file_pos += got
+    }
+
+    out.clear()
+    let fin_res: Result<u64, std.compress.zstd.Error> = try dec.finish(mut out)
+    match fin_res {
+        .Ok(_) => {},
+        .Err(err) => return .Err(.Zstd { why: "zstd finish on $path failed: $err" }),
+    }
+    if !out.is_empty() {
+        tar.feed(out)?
+    }
+    tar.finish()
+}

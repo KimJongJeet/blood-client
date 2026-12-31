@@ -1,0 +1,812 @@
+/// Epoch rewards store, binary persistence (`BREWD1`), HTTP path/JSON codec, and pure
+/// boundary/partition row extractors for `POST /replay/rewards/<epoch>`.
+///
+/// Tracks the last `max_epochs` (default 3) rewarded epochs in memory and on disk
+/// (`DIR/rewards-<epoch>.bin`, written atomically once the final partition block completes).
+/// If replay began mid-distribution, `complete` remains `false`, nothing is guessed, and
+/// an existing complete on-disk file for that epoch is never overwritten.
+///
+/// 100% pure Blood 0.0.28. All private symbols are prefixed with `lrw_` / `LRW_`.
+namespace svm
+
+// ---------------------------------------------------------------------------
+// 1. Constants & Public Types
+// ---------------------------------------------------------------------------
+
+/// Default number of most-recent epochs retained in memory and on disk.
+pub const LRW_DEFAULT_MAX_EPOCHS: u64 = 3
+
+/// Sentinel stored in `EpochRewardRow.commission` when validator commission is absent (`null` in JSON).
+pub const LRW_COMMISSION_NONE: u8 = 255u8
+
+/// Sentinel `commission_bps` value indicating no commission (`65535` -> `null` in JSON).
+pub const LRW_COMMISSION_BPS_NONE: u16 = 65_535u16
+
+/// Maximum number of newline-delimited addresses accepted by `POST /replay/rewards/<epoch>`.
+pub const LRW_HTTP_MAX_ADDRESSES: u64 = 1_000
+
+/// Binary persistence magic header (`BREWD1`, 6 bytes).
+pub const LRW_BIN_MAGIC: [u8; 6] = b"BREWD1"
+
+/// Binary persistence format version.
+pub const LRW_BIN_VERSION: u8 = 1u8
+
+/// Fixed header byte size (`magic 6 + version 1 + epoch 8 + effective_slot 8 + complete 1 + count 4 = 28`).
+pub const LRW_BIN_HEADER_BYTES: u64 = 28
+
+/// Fixed per-row byte size (`address 32 + amount 8 + post_balance 8 + effective_slot 8 + commission 1 = 57`).
+pub const LRW_BIN_ROW_BYTES: u64 = 57
+
+priv const LRW_MAX_DECODE_ROWS: u64 = 20_000_000
+
+/// One stake or vote/commission reward entry recorded for a rewarded epoch.
+/// `commission` is validator commission in percent (`0..=100`), or `255` (`LRW_COMMISSION_NONE`) for `null`.
+@derive(Copy, Eq)
+pub struct EpochRewardRow {
+    address: Key
+    amount: u64
+    post_balance: u64
+    effective_slot: u64
+    commission: u8
+}
+
+/// All rewards credited for a single rewarded epoch, stored compactly in a flat `Vec<EpochRewardRow>`
+/// with an O(1) `SecureMap<Key, u64>` row index.
+pub struct EpochRewardTable {
+    epoch: u64
+    effective_slot: u64
+    complete: bool
+    rows: Vec<EpochRewardRow>
+    index: std.SecureMap<Key, u64>
+    /// Internal lifecycle flag: `true` iff recording started at the epoch boundary (`begin_epoch(..., true)`).
+    /// Only tables with `complete_from_start == true` transition to `complete = true` and persist to disk.
+    complete_from_start: bool = true
+}
+
+/// Bounded in-memory and on-disk store holding the last `max_epochs` (default 3) rewarded epochs.
+pub struct LreEpochRewardsStore {
+    epochs: Vec<EpochRewardTable>
+    max_epochs: u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Private Helpers
+// ---------------------------------------------------------------------------
+
+priv fn lrw_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x6c, 0x72, 0x77, 0x5f, 0x65, 0x70, 0x6f, 0x63,
+        0x68, 0x5f, 0x72, 0x65, 0x77, 0x61, 0x72, 0x64,
+    ])
+}
+
+priv fn lrw_trim_slash(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let end = raw.len()
+    while end > 1 && (raw[end - 1] == '/' || raw[end - 1] == '\\') {
+        end -= 1
+    }
+    std.text.from_utf8_lossy(raw.view_of()[0..end])
+}
+
+priv fn lrw_parse_ascii_u64(bytes: [u8]) -> Option<u64> {
+    if bytes.is_empty() { return .None }
+    let acc: u64 = 0
+    for b in bytes {
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+priv fn lrw_is_base58_char(b: u8) -> bool {
+    if b >= '1' && b <= '9' { return true }
+    if b >= 'A' && b <= 'H' { return true }
+    if b >= 'J' && b <= 'N' { return true }
+    if b >= 'P' && b <= 'Z' { return true }
+    if b >= 'a' && b <= 'k' { return true }
+    if b >= 'm' && b <= 'z' { return true }
+    false
+}
+
+priv fn lrw_parse_strict_key(bytes: [u8]) -> Option<Key> {
+    if bytes.len() < 32 || bytes.len() > 44 { return .None }
+    for b in bytes {
+        if !lrw_is_base58_char(b) { return .None }
+    }
+    let text = Vec.into_str(bytes.to_vec()) ?? ""
+    if text.len() != bytes.len() { return .None }
+    let k = key(text)
+    if k.text() == text { .Some(k) } else { .None }
+}
+
+priv fn lrw_normalize_commission(c: u8) -> u8 {
+    if c <= 100u8 { c } else { LRW_COMMISSION_NONE }
+}
+
+/// Converts validator `commission_bps` (`0..=10_000`, or `65_535` = none) into integer percent
+/// `0..=100` (`commission_bps / 100`, matching Solana `getInflationReward`) or `255` (`null`).
+pub fn lrw_commission_bps_to_pct(commission_bps: u16) -> u8 {
+    if commission_bps == LRW_COMMISSION_BPS_NONE {
+        return LRW_COMMISSION_NONE
+    }
+    let pct = commission_bps / 100u16
+    if pct > 100u16 { 100u8 } else { pct.to_u8() }
+}
+
+/// Parses a persisted epoch rewards filename `rewards-<epoch>.bin`, returning `.Some(epoch)`.
+/// Rejects temp files (e.g. `.rewards-...tmp`), non-canonical leading zeros, and unrelated names.
+pub fn parse_rewards_bin_filename(name: str) -> Option<u64> {
+    let raw = std.bytes.of_str(name)
+    let prefix = b"rewards-"
+    let suffix = b".bin"
+    if raw.len() <= prefix.len() + suffix.len() { return .None }
+    if !std.bytes.eq(raw.view_of()[0..prefix.len()], prefix) { return .None }
+    if !std.bytes.eq(raw.view_of()[raw.len() - suffix.len()..raw.len()], suffix) { return .None }
+    let num = raw.view_of()[prefix.len()..raw.len() - suffix.len()]
+    if num.len() > 1 && num[0] == '0' { return .None }
+    lrw_parse_ascii_u64(num)
+}
+
+priv fn lrw_write_atomic(dir_clean: str, final_path: str, epoch: u64, bytes: [u8]) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let tmp_path = "$dir_clean/.rewards-$epoch.bin.tmp.${std.sys.Clock.now()}"
+    let fd = match (try std.sys.Fs.open(tmp_path, .Truncate)) {
+        .Ok(f) => move f,
+        .Err(err) => return .Err("open temp rewards file $tmp_path failed: ${err.kind}"),
+    }
+    let write_res = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    match write_res {
+        .Ok(_) => {
+            if (try std.sys.Fs.close(move fd)) is .Err(err) {
+                let _ = try std.sys.Fs.remove(tmp_path)
+                return .Err("close temp rewards file $tmp_path failed: ${err.kind}")
+            }
+        },
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = try std.sys.Fs.remove(tmp_path)
+            return .Err("write temp rewards file $tmp_path failed: ${err.kind}")
+        },
+    }
+    if (try std.sys.Fs.rename(tmp_path, final_path)) is .Err(err) {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        return .Err("rename $tmp_path -> $final_path failed: ${err.kind}")
+    }
+    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir_clean))
+    .Ok(())
+}
+
+priv fn lrw_list_disk_reward_files(dir_clean: str) -> Vec<(u64, str)> needs { std.sys.Fs } {
+    let entries = match (try std.sys.Fs.list(dir_clean)) {
+        .Ok(list) => move list,
+        .Err(_) => return [],
+    }
+    let found: Vec<(u64, str)> = []
+    for ent in entries {
+        let .Some(ep) = parse_rewards_bin_filename(ent.name) else { continue }
+        found.push((ep, "$dir_clean/${ent.name}"))
+    }
+    found.sort_by({ a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else { .Equal }
+    })
+    found
+}
+
+priv fn lrw_prune_disk_epochs(dir_clean: str, max_epochs: u64) needs { std.sys.Fs } {
+    if max_epochs == 0 { return }
+    let files = lrw_list_disk_reward_files(dir_clean)
+    if files.len() <= max_epochs { return }
+    let drop = files.len() - max_epochs
+    let i: u64 = 0
+    while i < drop {
+        let _ = try std.sys.Fs.remove(files[i].1)
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `EpochRewardTable` & `LreEpochRewardsStore` Lifecycle API
+// ---------------------------------------------------------------------------
+
+/// Creates an empty `EpochRewardTable` for `epoch` starting at `effective_slot`.
+/// `complete` always starts `false` until `finish_epoch` (or `mark_complete_in_memory`) runs.
+pub fn EpochRewardTable.new(epoch: u64, effective_slot: u64, complete_from_start: bool) -> EpochRewardTable {
+    EpochRewardTable {
+        epoch,
+        effective_slot,
+        complete: false,
+        rows: [],
+        index: std.SecureMap.with_key(lrw_sip_key()),
+        complete_from_start,
+    }
+}
+
+/// Returns the recorded reward row for `address`, if any.
+pub fn EpochRewardTable.get(t: view EpochRewardTable, address: Key) -> Option<EpochRewardRow> {
+    let idx = t.index.get(address) ?? NO_PLACE
+    if idx < t.rows.len() { .Some(t.rows[idx]) } else { .None }
+}
+
+/// Returns the number of rewarded addresses stored in `t`.
+pub fn EpochRewardTable.len(t: view EpochRewardTable) -> u64 {
+    t.rows.len()
+}
+
+/// Clones `t` including its compact row vector and O(1) lookup index.
+pub fn EpochRewardTable.clone_table(t: view EpochRewardTable) -> EpochRewardTable {
+    let rows: Vec<EpochRewardRow> = Vec.with_capacity(t.rows.len())
+    let index: std.SecureMap<Key, u64> = std.SecureMap.with_key_and_capacity(lrw_sip_key(), t.rows.len() + 16)
+    let i: u64 = 0
+    while i < t.rows.len() {
+        let r = t.rows[i]
+        rows.push(r)
+        index.insert(r.address, i)
+        i += 1
+    }
+    EpochRewardTable {
+        epoch: t.epoch,
+        effective_slot: t.effective_slot,
+        complete: t.complete,
+        rows: move rows,
+        index: move index,
+        complete_from_start: t.complete_from_start,
+    }
+}
+
+/// Creates an empty `LreEpochRewardsStore` keeping the newest `max_epochs` (default 3) epochs.
+pub fn LreEpochRewardsStore.new(max_epochs: u64 = LRW_DEFAULT_MAX_EPOCHS) -> LreEpochRewardsStore {
+    let keep = if max_epochs == 0 { 1u64 } else { max_epochs }
+    LreEpochRewardsStore { epochs: [], max_epochs: keep }
+}
+
+/// Returns the number of epochs currently held in memory.
+pub fn LreEpochRewardsStore.epoch_count(s: view LreEpochRewardsStore) -> u64 {
+    s.epochs.len()
+}
+
+/// Finds the index of `epoch` inside `s.epochs`, if present.
+pub fn LreEpochRewardsStore.find_epoch(s: view LreEpochRewardsStore, epoch: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.epochs.len() {
+        if s.epochs[i].epoch == epoch { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Looks up one address's reward row for `epoch` in O(1).
+pub fn LreEpochRewardsStore.get_row(s: view LreEpochRewardsStore, epoch: u64, address: Key) -> Option<EpochRewardRow> {
+    let idx = s.find_epoch(epoch)?
+    let tbl: view EpochRewardTable = s.epochs[idx]
+    tbl.get(address)
+}
+
+priv fn lrw_store_insert_sorted(mut s: LreEpochRewardsStore, move table: EpochRewardTable) {
+    let ep = table.epoch
+    let ins_at: u64 = 0
+    while ins_at < s.epochs.len() && s.epochs[ins_at].epoch < ep {
+        ins_at += 1
+    }
+    let next: Vec<EpochRewardTable> = Vec.with_capacity(s.epochs.len() + 1)
+    let pending: Option<EpochRewardTable> = .Some(move table)
+    let i: u64 = 0
+    for item in move std.mem.take(mut s.epochs) {
+        if i == ins_at {
+            if pending.take() is .Some(t) { next.push(move t) }
+        }
+        next.push(move item)
+        i += 1
+    }
+    if pending.take() is .Some(t) { next.push(move t) }
+
+    let keep = if s.max_epochs == 0 { 1u64 } else { s.max_epochs }
+    if next.len() > keep {
+        let drop = next.len() - keep
+        let trimmed: Vec<EpochRewardTable> = Vec.with_capacity(keep)
+        let k: u64 = 0
+        for item in move next {
+            if k >= drop { trimmed.push(move item) }
+            k += 1
+        }
+        s.epochs = move trimmed
+    } else {
+        s.epochs = move next
+    }
+}
+
+/// Inserts or replaces an `EpochRewardTable` in memory, keeping epochs sorted ascending and
+/// bounded to the newest `s.max_epochs`. Never downgrades an already-`complete` table to incomplete.
+pub fn LreEpochRewardsStore.upsert_table(mut s: LreEpochRewardsStore, move table: EpochRewardTable) {
+    if s.find_epoch(table.epoch) is .Some(idx) {
+        if !table.complete && s.epochs[idx].complete {
+            return
+        }
+        s.epochs[idx] = move table
+        return
+    }
+    lrw_store_insert_sorted(mut s, move table)
+}
+
+/// Initializes or resets an epoch bucket for `rewarded_epoch` at `boundary_slot`.
+/// Pass `complete_from_start = true` when starting before the epoch boundary, or `false` when
+/// replay started mid-distribution (which keeps `complete == false` and preserves any already-
+/// complete table in memory or on disk). Prunes the oldest epoch if `epochs.len() > max_epochs`.
+pub fn LreEpochRewardsStore.begin_epoch(
+    mut s: LreEpochRewardsStore,
+    rewarded_epoch: u64,
+    boundary_slot: u64,
+    complete_from_start: bool,
+) {
+    if s.find_epoch(rewarded_epoch) is .Some(idx) {
+        if !complete_from_start && s.epochs[idx].complete {
+            return
+        }
+        s.epochs[idx] = EpochRewardTable.new(rewarded_epoch, boundary_slot, complete_from_start)
+        return
+    }
+    lrw_store_insert_sorted(mut s, EpochRewardTable.new(rewarded_epoch, boundary_slot, complete_from_start))
+}
+
+/// Appends/accumulates reward rows into `rewarded_epoch`.
+/// - Rows with `amount == 0` are ignored (unrewarded accounts return `null`).
+/// - If an address already has a row in `rewarded_epoch` (e.g. a shared custom commission collector
+///   receiving multiple commissions), `amount` is accumulated (saturating), `post_balance` and
+///   `effective_slot` update to the latest values, and any non-null `commission` is retained.
+pub fn LreEpochRewardsStore.record_batch(
+    mut s: LreEpochRewardsStore,
+    rewarded_epoch: u64,
+    rows: [EpochRewardRow],
+) {
+    if rows.is_empty() { return }
+    let idx = match s.find_epoch(rewarded_epoch) {
+        .Some(i) => i,
+        .None => {
+            lrw_store_insert_sorted(mut s, EpochRewardTable.new(rewarded_epoch, 0u64, false))
+            match s.find_epoch(rewarded_epoch) {
+                .Some(i) => i,
+                .None => return,
+            }
+        },
+    }
+    for row in rows {
+        if row.amount == 0 { continue }
+        let norm_comm = lrw_normalize_commission(row.commission)
+        let pos = s.epochs[idx].index.get(row.address) ?? NO_PLACE
+        if pos != NO_PLACE {
+            let cur = s.epochs[idx].rows[pos]
+            cur.amount = cur.amount.saturating_add(row.amount)
+            cur.post_balance = row.post_balance
+            cur.effective_slot = row.effective_slot
+            if norm_comm != LRW_COMMISSION_NONE {
+                cur.commission = norm_comm
+            }
+            s.epochs[idx].rows[pos] = cur
+        } else {
+            let new_pos = s.epochs[idx].rows.len()
+            s.epochs[idx].index.insert(row.address, new_pos)
+            s.epochs[idx].rows.push(EpochRewardRow {
+                address: row.address,
+                amount: row.amount,
+                post_balance: row.post_balance,
+                effective_slot: row.effective_slot,
+                commission: norm_comm,
+            })
+        }
+    }
+}
+
+/// Marks `rewarded_epoch` complete in memory iff `complete_from_start == true` (without disk I/O).
+/// Returns whether `complete` is now `true`. Useful for mirroring completion into the HTTP thread.
+pub fn LreEpochRewardsStore.mark_complete_in_memory(mut s: LreEpochRewardsStore, rewarded_epoch: u64) -> bool {
+    let .Some(idx) = s.find_epoch(rewarded_epoch) else { return false }
+    if !s.epochs[idx].complete_from_start {
+        s.epochs[idx].complete = false
+        return false
+    }
+    s.epochs[idx].complete = true
+    true
+}
+
+/// Completes `rewarded_epoch` once the final partition block is paid:
+/// - If `complete_from_start` is `false`, keeps `complete = false`, does NOT write to disk
+///   (never overwriting an existing complete file for that epoch), and returns `.Ok(.None)`.
+/// - If `complete_from_start` is `true`, marks `complete = true`, atomically writes
+///   `DIR/rewards-<epoch>.bin` via `.tmp` + fsync + rename, prunes on-disk epoch files beyond
+///   `s.max_epochs`, and returns `.Ok(.Some(saved_path))`.
+pub fn LreEpochRewardsStore.finish_epoch(
+    mut s: LreEpochRewardsStore,
+    rewarded_epoch: u64,
+    dir: str,
+) -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(idx) = s.find_epoch(rewarded_epoch) else {
+        return .Ok(.None)
+    }
+    if !s.epochs[idx].complete_from_start {
+        s.epochs[idx].complete = false
+        return .Ok(.None)
+    }
+    s.epochs[idx].complete = true
+    if dir.is_empty() {
+        return .Ok(.None)
+    }
+    let clean = lrw_trim_slash(dir)
+    let final_path = "$clean/rewards-$rewarded_epoch.bin"
+    let encoded = encode_epoch_rewards_bin(s.epochs[idx])
+    lrw_write_atomic(clean, final_path, rewarded_epoch, encoded)?
+    lrw_prune_disk_epochs(clean, s.max_epochs)
+    .Ok(.Some(move final_path))
+}
+
+/// Scans `dir` for persisted `rewards-<epoch>.bin` files, loads up to the newest `s.max_epochs`
+/// valid epochs (retaining them sorted ascending by epoch in memory), prunes older files beyond
+/// `s.max_epochs` once the newest set is loaded, and returns the number of epochs loaded.
+pub fn LreEpochRewardsStore.load_from_dir(mut s: LreEpochRewardsStore, dir: str) -> u64 needs { std.sys.Fs } {
+    if dir.is_empty() { return 0u64 }
+    let clean = lrw_trim_slash(dir)
+    let files = lrw_list_disk_reward_files(clean)
+    if files.is_empty() { return 0u64 }
+
+    let keep = if s.max_epochs == 0 { 1u64 } else { s.max_epochs }
+    let loaded: u64 = 0
+    let i = files.len()
+    while i > 0 {
+        i -= 1
+        let ep = files[i].0
+        let path = files[i].1
+        if loaded >= keep {
+            let _ = try std.sys.Fs.remove(path)
+            continue
+        }
+        let raw = match (try std.sys.Fs.read(path)) {
+            .Ok(b) => move b,
+            .Err(_) => continue,
+        }
+        match decode_epoch_rewards_bin(raw) {
+            .Ok(tbl) => {
+                if tbl.epoch != ep { continue }
+                s.upsert_table(move tbl)
+                loaded += 1
+            },
+            .Err(_) => continue,
+        }
+    }
+    loaded
+}
+
+// ---------------------------------------------------------------------------
+// 4. Binary Persistence Codec (`BREWD1`)
+// ---------------------------------------------------------------------------
+
+/// Encodes `t` into the exact `BREWD1` binary format:
+/// `magic "BREWD1" (6B) | version u8 (1) | epoch u64 | effective_slot u64 | complete u8 | count u32 |`
+/// `count * (address 32B | amount u64 | post_balance u64 | effective_slot u64 | commission u8)`
+pub fn encode_epoch_rewards_bin(t: view EpochRewardTable) -> Vec<u8> {
+    let count = if t.rows.len() > 0xffff_ffffu64 { 0xffff_ffffu64 } else { t.rows.len() }
+    let total_bytes = LRW_BIN_HEADER_BYTES + count * LRW_BIN_ROW_BYTES
+    let out = std.bytes.Bytes.with_capacity(total_bytes)
+    out.push_bytes(LRW_BIN_MAGIC)
+    out.push_byte(LRW_BIN_VERSION)
+    out.push_u64_le(t.epoch)
+    out.push_u64_le(t.effective_slot)
+    out.push_byte(if t.complete { 1u8 } else { 0u8 })
+    out.push_u32_le(count.to_u32())
+    let i: u64 = 0
+    while i < count {
+        let r = t.rows[i]
+        out.push_bytes(r.address.bytes)
+        out.push_u64_le(r.amount)
+        out.push_u64_le(r.post_balance)
+        out.push_u64_le(r.effective_slot)
+        out.push_byte(lrw_normalize_commission(r.commission))
+        i += 1
+    }
+    out.into_vec()
+}
+
+/// Decodes a `BREWD1` binary payload into an `EpochRewardTable` with rebuilt O(1) lookup index.
+pub fn decode_epoch_rewards_bin(raw: [u8]) -> Result<EpochRewardTable, str> {
+    if raw.len() < LRW_BIN_HEADER_BYTES {
+        return .Err("truncated BREWD1 header (${raw.len()} bytes)")
+    }
+    if !std.bytes.eq(raw[0..6], LRW_BIN_MAGIC) {
+        return .Err("bad BREWD1 magic")
+    }
+    let version = raw[6]
+    if version != LRW_BIN_VERSION {
+        return .Err("unsupported BREWD1 version $version")
+    }
+    let epoch = std.bytes.load_u64_le(raw, 7)
+    let effective_slot = std.bytes.load_u64_le(raw, 15)
+    let complete_u8 = raw[23]
+    if complete_u8 > 1u8 {
+        return .Err("invalid BREWD1 complete flag $complete_u8")
+    }
+    let complete = complete_u8 == 1u8
+    let count = std.bytes.load_u32_le(raw, 24).to_u64()
+    if count > LRW_MAX_DECODE_ROWS {
+        return .Err("implausible BREWD1 row count $count")
+    }
+    let expected_len = LRW_BIN_HEADER_BYTES + count * LRW_BIN_ROW_BYTES
+    if raw.len() != expected_len {
+        return .Err("BREWD1 length mismatch: got ${raw.len()}, expected $expected_len")
+    }
+
+    let rows: Vec<EpochRewardRow> = Vec.with_capacity(count)
+    let index: std.SecureMap<Key, u64> = std.SecureMap.with_key_and_capacity(lrw_sip_key(), count + 16)
+    let i: u64 = 0
+    while i < count {
+        let off = LRW_BIN_HEADER_BYTES + i * LRW_BIN_ROW_BYTES
+        let addr = key_at(raw, off)
+        let amount = std.bytes.load_u64_le(raw, off + 32)
+        let post_balance = std.bytes.load_u64_le(raw, off + 40)
+        let row_slot = std.bytes.load_u64_le(raw, off + 48)
+        let comm = raw[off + 56]
+        if comm > 100u8 && comm != LRW_COMMISSION_NONE {
+            return .Err("invalid BREWD1 commission $comm at row $i")
+        }
+        if index.contains(addr) {
+            return .Err("duplicate BREWD1 address at row $i")
+        }
+        index.insert(addr, i)
+        rows.push(EpochRewardRow {
+            address: addr,
+            amount,
+            post_balance,
+            effective_slot: row_slot,
+            commission: comm,
+        })
+        i += 1
+    }
+
+    .Ok(EpochRewardTable {
+        epoch,
+        effective_slot,
+        complete,
+        rows: move rows,
+        index: move index,
+        complete_from_start: complete,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 5. HTTP Request Parser & JSON Response Formatter
+// ---------------------------------------------------------------------------
+
+/// Parses `/replay/rewards/<epoch>` (ignoring an optional `?query` suffix), returning `.Some(epoch)`.
+pub fn parse_replay_rewards_path(raw_target: [u8]) -> Option<u64> {
+    let qm = std.bytes.find_byte(raw_target, 0, raw_target.len(), '?')
+    let path = raw_target[0..qm]
+    let prefix = b"/replay/rewards/"
+    if path.len() <= prefix.len() { return .None }
+    if !std.bytes.eq(path[0..prefix.len()], prefix) { return .None }
+    lrw_parse_ascii_u64(path[prefix.len()..path.len()])
+}
+
+/// Parses newline-delimited base58 addresses (at most 1,000) for `POST /replay/rewards/<epoch>`.
+pub fn parse_replay_rewards_body(body: [u8]) -> Result<Vec<Key>, str> {
+    let keys: Vec<Key> = []
+    let pos: u64 = 0
+    while pos < body.len() {
+        let end = std.bytes.find_byte(body, pos, body.len(), '\n')
+        let lo = pos
+        let hi = end
+        while lo < hi && (body[lo] == ' ' || body[lo] == '\t' || body[lo] == '\r') { lo += 1 }
+        while hi > lo && (body[hi - 1] == ' ' || body[hi - 1] == '\t' || body[hi - 1] == '\r') { hi -= 1 }
+        if hi > lo {
+            if keys.len() >= LRW_HTTP_MAX_ADDRESSES {
+                return .Err("too many addresses (max 1000)")
+            }
+            let .Some(k) = lrw_parse_strict_key(body[lo..hi]) else {
+                return .Err("invalid base58 address")
+            }
+            keys.push(k)
+        }
+        pos = if end < body.len() { end + 1 } else { body.len() }
+    }
+    .Ok(move keys)
+}
+
+/// Formats the JSON of `POST /replay/rewards/<epoch>`:
+/// `{"epoch":1129,"effectiveSlot":488160000,"complete":true,"rewards":[{"amount":"...","postBalance":"...","effectiveSlot":...,"commission":...},null,...]}`
+pub fn format_replay_rewards_json(store: view LreEpochRewardsStore, epoch: u64, keys: [Key]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64 + keys.len() * 112)
+    match store.find_epoch(epoch) {
+        .None => {
+            out.push_str("{\"epoch\":")
+            out.push_u64(epoch)
+            out.push_str(",\"effectiveSlot\":0,\"complete\":false,\"rewards\":[")
+            let i: u64 = 0
+            while i < keys.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str("null")
+                i += 1
+            }
+            out.push_str("]}")
+            out.into_vec()
+        },
+        .Some(t_idx) => {
+            let tbl: view EpochRewardTable = store.epochs[t_idx]
+            out.push_str("{\"epoch\":")
+            out.push_u64(epoch)
+            out.push_str(",\"effectiveSlot\":")
+            out.push_u64(tbl.effective_slot)
+            out.push_str(",\"complete\":")
+            out.push_str(if tbl.complete { "true" } else { "false" })
+            out.push_str(",\"rewards\":[")
+            let i: u64 = 0
+            while i < keys.len() {
+                if i > 0 { out.push_byte(',') }
+                let r_idx = tbl.index.get(keys[i]) ?? NO_PLACE
+                if r_idx < tbl.rows.len() {
+                    let row = tbl.rows[r_idx]
+                    if row.amount == 0 {
+                        out.push_str("null")
+                    } else {
+                        out.push_str("{\"amount\":\"")
+                        out.push_u64(row.amount)
+                        out.push_str("\",\"postBalance\":\"")
+                        out.push_u64(row.post_balance)
+                        out.push_str("\",\"effectiveSlot\":")
+                        out.push_u64(row.effective_slot)
+                        out.push_str(",\"commission\":")
+                        if row.commission <= 100u8 {
+                            out.push_u64(row.commission.to_u64())
+                        } else {
+                            out.push_str("null")
+                        }
+                        out.push_byte('}')
+                    }
+                } else {
+                    out.push_str("null")
+                }
+                i += 1
+            }
+            out.push_str("]}")
+            out.into_vec()
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Pure Helpers for Boundary Commission & Partition Stake Row Extraction
+// ---------------------------------------------------------------------------
+
+/// Builds the delayed validator commission map (`vote_pubkey -> commission_bps`) using Agave's
+/// exact lookup precedence: `snapshot_votes` -> `rewarded_votes` -> `dist_votes`.
+pub fn lrw_build_commission_bps_map(
+    snapshot_votes: [EpochVoteSnapshot],
+    rewarded_votes: [EpochVoteSnapshot],
+    dist_votes: [EpochVoteSnapshot],
+) -> std.SecureMap<Key, u16> {
+    let cap = dist_votes.len() + rewarded_votes.len() + 64
+    let out: std.SecureMap<Key, u16> = std.SecureMap.with_key_and_capacity(lrw_sip_key(), cap)
+    for v in dist_votes {
+        out.insert(v.vote_pubkey, v.commission_bps)
+    }
+    for v in rewarded_votes {
+        out.insert(v.vote_pubkey, v.commission_bps)
+    }
+    for v in snapshot_votes {
+        out.insert(v.vote_pubkey, v.commission_bps)
+    }
+    out
+}
+
+/// Extracts vote / custom-collector commission `EpochRewardRow`s right after `begin_partitioned_rewards`
+/// has credited commissions into `store` at `boundary_slot`.
+/// Only emits rows with `amount > 0` whose account was actually credited in `store`.
+pub fn lrw_collect_vote_commission_rows(
+    store: Store,
+    boundary_slot: u64,
+    commissions: [(Key, u64, u64, bool)],
+    comm_bps_by_key: view std.SecureMap<Key, u16>,
+) -> Vec<EpochRewardRow> {
+    let out: Vec<EpochRewardRow> = Vec.with_capacity(commissions.len())
+    for c in commissions {
+        let comm_pk = c.0
+        let comm_lam = c.1
+        let _burned = c.2
+        let is_vote = c.3
+        if comm_lam == 0 { continue }
+        if !is_vote && (comm_pk == INCINERATOR || comm_pk.reserved()) { continue }
+        let place = store.place(comm_pk)
+        if place == NO_PLACE { continue }
+        if store.kept[place].changed != boundary_slot { continue }
+        let acc: view Account = store.kept[place].account
+        if acc.lamports == 0 { continue }
+        if !is_vote && acc.owner != SYSTEM { continue }
+        let comm_pct = lrw_commission_bps_to_pct(comm_bps_by_key.get(comm_pk) ?? LRW_COMMISSION_BPS_NONE)
+        out.push(EpochRewardRow {
+            address: comm_pk,
+            amount: comm_lam,
+            post_balance: acc.lamports,
+            effective_slot: boundary_slot,
+            commission: comm_pct,
+        })
+    }
+    out
+}
+
+priv fn lrw_extract_stake_row(
+    store: Store,
+    slot: u64,
+    item: PartitionedStakeRewardItem,
+    comm_bps_by_vote: view std.SecureMap<Key, u16>,
+) -> Option<EpochRewardRow> {
+    let total_amount = item.stake_reward.saturating_add(item.block_reward)
+    if total_amount == 0 { return .None }
+    let place = store.place(item.stake_pubkey)
+    if place == NO_PLACE { return .None }
+    if store.kept[place].changed != slot { return .None }
+    let acc: view Account = store.kept[place].account
+    if acc.lamports == 0
+        || acc.owner != STAKE_PROGRAM_ID
+        || acc.data.len() < STAKE_STATE_MIN_BYTES
+        || std.bytes.load_u32_le(acc.data, 0) != 2u32
+    {
+        return .None
+    }
+    let comm_pct = lrw_commission_bps_to_pct(comm_bps_by_vote.get(item.updated_delegation.voter_pubkey) ?? LRW_COMMISSION_BPS_NONE)
+    .Some(EpochRewardRow {
+        address: item.stake_pubkey,
+        amount: total_amount,
+        post_balance: acc.lamports,
+        effective_slot: slot,
+        commission: comm_pct,
+    })
+}
+
+/// Extracts stake `EpochRewardRow`s right after `distribute_partitioned_epoch_rewards` has credited
+/// a partition's items into `store` at `slot`.
+/// `amount = stake_reward + block_reward` (inflation + SIMD-0123 block revenue share); items with
+/// total `amount == 0` or burned/uncredited stake accounts are omitted.
+pub fn lrw_collect_partition_stake_rows(
+    store: Store,
+    slot: u64,
+    items: [PartitionedStakeRewardItem],
+    comm_bps_by_vote: view std.SecureMap<Key, u16>,
+) -> Vec<EpochRewardRow> {
+    let out: Vec<EpochRewardRow> = Vec.with_capacity(items.len())
+    for item in items {
+        if lrw_extract_stake_row(store, slot, item, comm_bps_by_vote) is .Some(row) {
+            out.push(row)
+        }
+    }
+    out
+}
+
+/// Zero-copy convenience extractor for a paying block at `(slot, block_height)` directly from
+/// `EpochRewardsRuntimeState` right after `distribute_partitioned_epoch_rewards` runs (works on
+/// all partitions including the final partition block where `state.active` just became `false`).
+pub fn lrw_collect_partition_rows_for_height(
+    store: Store,
+    slot: u64,
+    block_height: u64,
+    state: view EpochRewardsRuntimeState,
+    comm_bps_by_vote: view std.SecureMap<Key, u16>,
+) -> Vec<EpochRewardRow> {
+    if !state.partitioned || block_height < state.distribution_starting_block_height {
+        return []
+    }
+    let part_idx = block_height - state.distribution_starting_block_height
+    if part_idx >= state.partition_indices.len() {
+        return []
+    }
+    let indices: view Vec<u64> = state.partition_indices[part_idx]
+    let out: Vec<EpochRewardRow> = Vec.with_capacity(indices.len())
+    for r_idx in indices {
+        if r_idx < state.rewards.len() {
+            if lrw_extract_stake_row(store, slot, state.rewards[r_idx], comm_bps_by_vote) is .Some(row) {
+                out.push(row)
+            }
+        }
+    }
+    out
+}

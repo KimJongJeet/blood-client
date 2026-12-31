@@ -1,0 +1,1031 @@
+/// Comprehensive unit tests for `svm/load.blood`:
+/// Agave v4.5.2 5-phase transaction engine, exact TransactionError/InstructionError codes,
+/// ALT validation + cooldown + last_extended_slot, SIMD-0186 LTDS + Loader v3 ProgramData floor + FeesOnly,
+/// SIMD-0392 rent transitions, SIMD-0385 TX V1 inline config & defaults, Vote 3k/200k CU migration,
+/// durable nonce advance & rollback (separate + same fee payer), lamport conservation, SIMD-0182 depleted CUs,
+/// strict Precompile parity (Ed25519 verify_dalek / Secp256k1 / Secp256r1), and System program parity.
+namespace svm
+
+// ---------------------------------------------------------------------------
+// Test Builders (all private symbols prefixed `txl_test_`)
+// ---------------------------------------------------------------------------
+
+priv fn txl_test_key(tag: u8) -> Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = tag
+    b[31] = tag
+    Key { bytes: b }
+}
+
+priv fn txl_test_hex_nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return 10u8 + (c - 'a') }
+    if c >= 'A' && c <= 'F' { return 10u8 + (c - 'A') }
+    0u8
+}
+
+priv fn txl_test_hex_decode(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out = Vec.with_capacity_u8(raw.len() / 2)
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        let hi = txl_test_hex_nibble(raw[i])
+        let lo = txl_test_hex_nibble(raw[i + 1])
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+priv fn txl_test_push_short_u16(mut out: Vec<u8>, n: u64) {
+    let v = n
+    while true {
+        let elem = (v & 0x7fu64).to_u8()
+        v = v >> 7
+        if v == 0 {
+            out.push(elem)
+            break
+        }
+        out.push(elem | 0x80u8)
+    }
+}
+
+priv fn txl_test_make_bank(slot: u64) -> Bank {
+    let store = Store.new(std.crypto.SipKey.from_bytes([0x4au8; 16]))
+    store.slot = slot
+    let rent_data = encode_rent(RentSysvar.mainnet())
+    store.put(RENT, Account { owner: SYSVAR, lamports: 1_000_000, data: move rent_data, executable: false })
+    let clk_data = encode_clock(ClockSysvar { slot, epoch_start_timestamp: 1000, epoch: 10, leader_schedule_epoch: 11, unix_timestamp: 2000 })
+    store.put(CLOCK, Account { owner: SYSVAR, lamports: 1_000_000, data: move clk_data, executable: false })
+    store.read_sysvars()
+    let b = Bank.new(move store, [])
+    b.generous = false
+    b.patience = 0
+    b
+}
+
+priv fn txl_test_make_run(move held: Vec<Held>) -> Run {
+    Run {
+        held: move held,
+        left: 10_000,
+        heap: 32_768,
+        stack: [],
+        trace: [],
+        surplus: (0, 0),
+        growth: 0,
+        answer: [],
+        answerer: SYSTEM,
+        watched: [],
+        events: [],
+        nonce: SYSTEM,
+        doubt: false,
+        generous: false,
+        lack: .Nothing,
+        logging: false,
+        log: [],
+        log_most: LOG_MOST,
+        logged: 0,
+        full: false,
+    }
+}
+
+priv fn txl_test_held(key: Key, writable: bool, owner: Key, lamports: u64, move data: Vec<u8>, executable: bool) -> Held {
+    let len = data.len()
+    Held {
+        key,
+        place: NO_PLACE,
+        writable,
+        owner,
+        lamports,
+        data: move data,
+        executable,
+        code: .Unread,
+        guess: false,
+        was_owner: owner,
+        was_lamports: lamports,
+        was_length: len,
+        was: .None,
+        version: 0,
+    }
+}
+
+priv fn txl_test_cfg(bh: Key, move feats: TxFeatures) -> TxExecConfig {
+    TxExecConfig {
+        features: move feats,
+        blockhash_queue: [(bh, 5000u64)],
+        rbh_lamports_per_signature: 5000u64,
+        lamports_per_signature: 5000u64,
+        total_epoch_stake: 0u64,
+        commit_to_store: true,
+        verify_signatures: false,
+    }
+}
+
+priv struct TxlTestIx {
+    prog: u8
+    accts: Vec<u8>
+    data: Vec<u8>
+}
+
+priv struct TxlTestAlt {
+    table: Key
+    writable: Vec<u8>
+    readonly: Vec<u8>
+}
+
+priv fn txl_test_encode_legacy(
+    sig_count: u8,
+    num_req_sigs: u8,
+    ro_signed: u8,
+    ro_unsigned: u8,
+    keys: [Key],
+    bh: Key,
+    ixs: [TxlTestIx],
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(sig_count)
+    for _ in 0..sig_count.to_u64() {
+        for _ in 0..64 { out.push(0u8) }
+    }
+    out.push(num_req_sigs)
+    out.push(ro_signed)
+    out.push(ro_unsigned)
+    txl_test_push_short_u16(mut out, keys.len())
+    for k in keys { out.push_bytes(k.bytes) }
+    out.push_bytes(bh.bytes)
+    txl_test_push_short_u16(mut out, ixs.len())
+    for ix in ixs {
+        out.push(ix.prog)
+        txl_test_push_short_u16(mut out, ix.accts.len())
+        out.push_bytes(ix.accts)
+        txl_test_push_short_u16(mut out, ix.data.len())
+        out.push_bytes(ix.data)
+    }
+    out
+}
+
+priv fn txl_test_encode_v0(
+    sig_count: u8,
+    num_req_sigs: u8,
+    ro_signed: u8,
+    ro_unsigned: u8,
+    keys: [Key],
+    bh: Key,
+    ixs: [TxlTestIx],
+    alts: [TxlTestAlt],
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(sig_count)
+    for _ in 0..sig_count.to_u64() {
+        for _ in 0..64 { out.push(0u8) }
+    }
+    out.push(0x80u8)
+    out.push(num_req_sigs)
+    out.push(ro_signed)
+    out.push(ro_unsigned)
+    txl_test_push_short_u16(mut out, keys.len())
+    for k in keys { out.push_bytes(k.bytes) }
+    out.push_bytes(bh.bytes)
+    txl_test_push_short_u16(mut out, ixs.len())
+    for ix in ixs {
+        out.push(ix.prog)
+        txl_test_push_short_u16(mut out, ix.accts.len())
+        out.push_bytes(ix.accts)
+        txl_test_push_short_u16(mut out, ix.data.len())
+        out.push_bytes(ix.data)
+    }
+    txl_test_push_short_u16(mut out, alts.len())
+    for a in alts {
+        out.push_bytes(a.table.bytes)
+        txl_test_push_short_u16(mut out, a.writable.len())
+        out.push_bytes(a.writable)
+        txl_test_push_short_u16(mut out, a.readonly.len())
+        out.push_bytes(a.readonly)
+    }
+    out
+}
+
+priv fn txl_test_encode_v1(
+    num_req_sigs: u8,
+    ro_signed: u8,
+    ro_unsigned: u8,
+    mask: u32,
+    bh: Key,
+    keys: [Key],
+    priority_fee: u64,
+    cu_limit: u32,
+    loaded_limit: u32,
+    heap_size: u32,
+    ixs: [TxlTestIx],
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(0x81u8)
+    out.push(num_req_sigs)
+    out.push(ro_signed)
+    out.push(ro_unsigned)
+    out.push_u32_le(mask)
+    out.push_bytes(bh.bytes)
+    out.push(ixs.len().to_u8())
+    out.push(keys.len().to_u8())
+    for k in keys { out.push_bytes(k.bytes) }
+    if (mask & 0x03u32) == 0x03u32 { out.push_u64_le(priority_fee) }
+    if (mask & 0x04u32) != 0u32 { out.push_u32_le(cu_limit) }
+    if (mask & 0x08u32) != 0u32 { out.push_u32_le(loaded_limit) }
+    if (mask & 0x10u32) != 0u32 { out.push_u32_le(heap_size) }
+    for ix in ixs {
+        out.push(ix.prog)
+        out.push(ix.accts.len().to_u8())
+        out.push_u16_le(ix.data.len().to_u16())
+    }
+    for ix in ixs {
+        out.push_bytes(ix.accts)
+        out.push_bytes(ix.data)
+    }
+    for _ in 0..num_req_sigs.to_u64() {
+        for _ in 0..64 { out.push(0u8) }
+    }
+    out
+}
+
+priv fn txl_test_sys_transfer_data(lamports: u64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_le(2u32)
+    d.push_u64_le(lamports)
+    d
+}
+
+priv fn txl_test_nonce_data(version: u32, set: bool, auth: Key, val: Key, lps: u64) -> Vec<u8> {
+    let d = Vec.zeroed_u8(80)
+    d.put_u32_le(0, version)
+    d.put_u32_le(4, if set { 1u32 } else { 0u32 })
+    if set {
+        Vec.copy_from_slice(mut d, 8, auth.bytes, 0, 32)
+        Vec.copy_from_slice(mut d, 40, val.bytes, 0, 32)
+        d.put_u64_le(72, lps)
+    }
+    d
+}
+
+priv fn txl_test_rbh_data(entries: [(Key, u64)]) -> Vec<u8> {
+    let d = Vec.with_capacity_u8(8 + entries.len() * 40)
+    d.push_u64_le(entries.len())
+    for e in entries {
+        d.push_bytes(e.0.bytes)
+        d.push_u64_le(e.1)
+    }
+    d
+}
+
+priv fn txl_test_slot_hashes_data(entries: [(u64, Key)]) -> Vec<u8> {
+    let d = Vec.with_capacity_u8(8 + entries.len() * 40)
+    d.push_u64_le(entries.len())
+    for e in entries {
+        d.push_u64_le(e.0)
+        d.push_bytes(e.1.bytes)
+    }
+    d
+}
+
+priv fn txl_test_alt_account(disc: u32, deactivation_slot: u64, last_extended_slot: u64, start_idx: u8, addrs: [Key]) -> Account {
+    let data = Vec.zeroed_u8(56 + addrs.len() * 32)
+    data.put_u32_le(0, disc)
+    data.put_u64_le(4, deactivation_slot)
+    data.put_u64_le(12, last_extended_slot)
+    data[20] = start_idx
+    data[21] = 0u8
+    for i in 0..addrs.len() {
+        Vec.copy_from_slice(mut data, 56 + i * 32, addrs[i].bytes, 0, 32)
+    }
+    Account { owner: LOOKUP_TABLE, lamports: 10_000_000, data: move data, executable: false }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Exact Protosol Error Mapping & Feature Gate Decoding
+// ---------------------------------------------------------------------------
+
+test "load: wrong_to_protosol_code and feature gate decoding" {
+    assert wrong_to_protosol_code(INVALID_ARGUMENT) == (2u32, 0u32)
+    assert wrong_to_protosol_code(INVALID_INSTRUCTION) == (3u32, 0u32)
+    assert wrong_to_protosol_code(READONLY_LAMPORTS) == (15u32, 0u32)
+    assert wrong_to_protosol_code(custom(7u32)) == (26u32, 7u32)
+    assert wrong_to_protosol_code(INVALID_ERROR) == (27u32, 0u32)
+    assert wrong_to_protosol_code(UNSUPPORTED_PROGRAM) == (31u32, 0u32)
+    assert wrong_to_protosol_code(NO_UNITS) == (38u32, 0u32)
+    assert wrong_to_protosol_code(INCOMPLETE) == (41u32, 0u32)
+    // Verify post-BorshIoError (45) shift: INVALID_OWNER=47, OVERFLOW=48, UNSUPPORTED_SYSVAR=49.
+    assert wrong_to_protosol_code(INVALID_OWNER) == (47u32, 0u32)
+    assert wrong_to_protosol_code(OVERFLOW) == (48u32, 0u32)
+    assert wrong_to_protosol_code(UNSUPPORTED_SYSVAR) == (49u32, 0u32)
+    assert wrong_to_protosol_code(TOO_MUCH_GROWTH) == (51u32, 0u32)
+    assert wrong_to_protosol_code(TOO_MANY_ACCOUNTS) == (52u32, 0u32)
+    assert wrong_to_protosol_code(TRACE_TOO_LONG) == (53u32, 0u32)
+
+    let empty = tx_features_from_list([])
+    assert !empty.enable_tx_v1
+    assert !empty.loaderv3_programdata_size_floor
+    assert !empty.relax_post_exec_min_balance_check
+    assert !empty.create_account_allow_prefund
+
+    let sel = tx_features_from_list([
+        0x9c92e629e8d74f0du64, // enable_tx_v1
+        0xb0e642812b3e0576u64, // loaderv3_programdata_size_floor
+        0x4153c63f859c899cu64, // relax_post_exec_min_balance_check
+        0x632b9b7c9e9a3257u64, // create_account_allow_prefund
+    ])
+    assert sel.enable_tx_v1
+    assert sel.loaderv3_programdata_size_floor
+    assert sel.relax_post_exec_min_balance_check
+    assert sel.create_account_allow_prefund
+    assert !sel.increase_tx_v1_account_lock_limit
+    assert sel.raw_features.len() == 4
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exact TransactionError Codes (Phase A, B, C)
+// ---------------------------------------------------------------------------
+
+test "load: exact TransactionError codes across phases A, B, and C" {
+    let payer = txl_test_key(1)
+    let dest = txl_test_key(2)
+    let bh = txl_test_key(99)
+    let b = txl_test_make_bank(100)
+    b.store.put(payer, Account { owner: SYSTEM, lamports: 10_000_000, data: [], executable: false })
+    b.store.put(dest, Account { owner: SYSTEM, lamports: 1_000_000, data: [], executable: false })
+
+    // AccountLoadedTwice (2)
+    let dup_raw = txl_test_encode_legacy(1, 1, 0, 1, [payer, payer, SYSTEM], bh, [])
+    let out_dup = b.execute_tx_strict(dup_raw, txl_test_cfg(bh, tx_features_mainnet()))
+    assert !out_dup.executed && out_dup.txn_error == 2u32
+
+    // BlockhashNotFound (8)
+    let stale_raw = txl_test_encode_legacy(1, 1, 0, 1, [payer, dest, SYSTEM], txl_test_key(77), [
+        TxlTestIx { prog: 2u8, accts: [0u8, 1u8], data: txl_test_sys_transfer_data(100) },
+    ])
+    let out_bh = b.execute_tx_strict(stale_raw, txl_test_cfg(bh, tx_features_mainnet()))
+    assert !out_bh.executed && out_bh.txn_error == 8u32
+
+    // InvalidAccountForFee (6): missing payer
+    let missing_payer_raw = txl_test_encode_legacy(1, 1, 0, 1, [txl_test_key(88), dest, SYSTEM], bh, [])
+    let out_inv_fee = b.execute_tx_strict(missing_payer_raw, txl_test_cfg(bh, tx_features_mainnet()))
+    assert !out_inv_fee.executed && out_inv_fee.txn_error == 6u32
+
+    // InvalidAccountForFee (6): payer has non-nonce data (10 bytes)
+    let data_payer = txl_test_key(3)
+    b.store.put(data_payer, Account { owner: SYSTEM, lamports: 10_000_000, data: Vec.zeroed_u8(10), executable: false })
+    let bad_payer_raw = txl_test_encode_legacy(1, 1, 0, 1, [data_payer, SYSTEM], bh, [])
+    let out_bad_payer = b.execute_tx_strict(bad_payer_raw, txl_test_cfg(bh, tx_features_mainnet()))
+    assert !out_bad_payer.executed && out_bad_payer.txn_error == 6u32
+
+    // InsufficientFundsForFee (5)
+    let poor_payer = txl_test_key(4)
+    b.store.put(poor_payer, Account { owner: SYSTEM, lamports: 4999, data: [], executable: false })
+    let poor_raw = txl_test_encode_legacy(1, 1, 0, 1, [poor_payer, SYSTEM], bh, [])
+    let out_poor = b.execute_tx_strict(poor_raw, txl_test_cfg(bh, tx_features_mainnet()))
+    assert !out_poor.executed && out_poor.txn_error == 5u32
+
+    // InsufficientFundsForRent (32) on fee payer: drops from rent-exempt to rent-paying (0 < post < 890880)
+    let edge_payer = txl_test_key(5)
+    let min0 = b.store.rent(0)
+    b.store.put(edge_payer, Account { owner: SYSTEM, lamports: min0 + 1000, data: [], executable: false })
+    let edge_raw = txl_test_encode_legacy(1, 1, 0, 1, [edge_payer, SYSTEM], bh, [])
+    let out_edge = b.execute_tx_strict(edge_raw, txl_test_cfg(bh, tx_features_mainnet()))
+    assert !out_edge.executed && out_edge.txn_error == 32u32
+
+    // DuplicateInstruction (31): two SetComputeUnitLimit instructions
+    let cb1: Vec<u8> = [2u8, 0x40u8, 0x42u8, 0x0fu8, 0u8]
+    let cb2: Vec<u8> = [2u8, 0x80u8, 0x84u8, 0x1eu8, 0u8]
+    let dup_cb_raw = txl_test_encode_legacy(1, 1, 0, 1, [payer, COMPUTE_BUDGET], bh, [
+        TxlTestIx { prog: 1u8, accts: [], data: move cb1 },
+        TxlTestIx { prog: 1u8, accts: [], data: move cb2 },
+    ])
+    let out_dup_cb = b.execute_tx_strict(dup_cb_raw, txl_test_cfg(bh, tx_features_mainnet()))
+    assert !out_dup_cb.executed && out_dup_cb.txn_error == 31u32
+
+    // ComputeBudget Unused (0) and truncated payload -> InstructionError(0, InvalidInstructionData=3),
+    // while trailing bytes are allowed per Agave try_from_slice_unchecked
+    let unused_cb_raw = txl_test_encode_legacy(1, 1, 0, 1, [payer, COMPUTE_BUDGET], bh, [
+        TxlTestIx { prog: 1u8, accts: [], data: [0u8] },
+    ])
+    let out_unused = b.execute_tx_strict(unused_cb_raw, txl_test_cfg(bh, tx_features_mainnet()))
+    assert !out_unused.executed && out_unused.txn_error == 9u32 && out_unused.instruction_error == 3u32
+
+    let trunc_cb_raw = txl_test_encode_legacy(1, 1, 0, 1, [payer, COMPUTE_BUDGET], bh, [
+        TxlTestIx { prog: 1u8, accts: [], data: [2u8, 1u8, 0u8] },
+    ])
+    let out_trunc = b.execute_tx_strict(trunc_cb_raw, txl_test_cfg(bh, tx_features_mainnet()))
+    assert !out_trunc.executed && out_trunc.txn_error == 9u32 && out_trunc.instruction_error == 3u32
+
+    let trailing_cb_raw = txl_test_encode_legacy(1, 1, 0, 1, [payer, COMPUTE_BUDGET], bh, [
+        TxlTestIx { prog: 1u8, accts: [], data: [2u8, 0xe8u8, 0x03u8, 0u8, 0u8, 0u8] },
+    ])
+    let out_trailing = b.execute_tx_strict(trailing_cb_raw, txl_test_cfg(bh, tx_features_mainnet()))
+    assert out_trailing.executed && out_trailing.txn_error == 0u32
+
+    // InvalidLoadedAccountsDataSizeLimit (34): SetLoadedAccountsDataSizeLimit(0)
+    let zero_ld: Vec<u8> = [4u8, 0u8, 0u8, 0u8, 0u8]
+    let zero_ld_raw = txl_test_encode_legacy(1, 1, 0, 1, [payer, COMPUTE_BUDGET], bh, [
+        TxlTestIx { prog: 1u8, accts: [], data: move zero_ld },
+    ])
+    let out_zld = b.execute_tx_strict(zero_ld_raw, txl_test_cfg(bh, tx_features_mainnet()))
+    assert !out_zld.executed && out_zld.txn_error == 34u32
+
+    // UnsupportedVersion (19): V1 when enable_tx_v1 == false, and unknown version prefix 0x82
+    let v1_raw = txl_test_encode_v1(1, 0, 1, 0u32, bh, [payer, SYSTEM], 0, 0, 0, 0, [])
+    let feats_no_v1 = tx_features_mainnet()
+    feats_no_v1.enable_tx_v1 = false
+    let out_no_v1 = b.execute_tx_strict(v1_raw, txl_test_cfg(bh, move feats_no_v1))
+    assert !out_no_v1.executed && out_no_v1.txn_error == 19u32
+
+    let bad_ver: Vec<u8> = [0u8, 0x82u8, 1u8, 0u8, 0u8, 0u8]
+    let out_bad_ver = b.execute_tx_strict(bad_ver, txl_test_cfg(bh, tx_features_mainnet()))
+    assert !out_bad_ver.executed && out_bad_ver.txn_error == 19u32
+
+    // SanitizeFailure (15): > 64 instructions, > 255 ix accounts, > 1232B legacy, bad V1 heap
+    let many_ixs: Vec<TxlTestIx> = []
+    for _ in 0..65 {
+        many_ixs.push(TxlTestIx { prog: 1u8, accts: [], data: [] })
+    }
+    let big_ix_raw = txl_test_encode_legacy(1, 1, 0, 1, [payer, SYSTEM], bh, many_ixs)
+    let out_big_ix = b.execute_tx_strict(big_ix_raw, txl_test_cfg(bh, tx_features_mainnet()))
+    assert !out_big_ix.executed && out_big_ix.txn_error == 15u32
+
+    let accts256 = Vec.zeroed_u8(256)
+    let big_accts_raw = txl_test_encode_legacy(1, 1, 0, 1, [payer, SYSTEM], bh, [
+        TxlTestIx { prog: 1u8, accts: move accts256, data: [] },
+    ])
+    let out_big_accts = b.execute_tx_strict(big_accts_raw, txl_test_cfg(bh, tx_features_mainnet()))
+    assert !out_big_accts.executed && out_big_accts.txn_error == 15u32
+
+    let v1_bad_heap = txl_test_encode_v1(1, 0, 1, 0x10u32, bh, [payer, SYSTEM], 0, 0, 0, 1024u32, [])
+    let out_bad_heap = b.execute_tx_strict(v1_bad_heap, txl_test_cfg(bh, tx_features_mainnet()))
+    assert !out_bad_heap.executed && out_bad_heap.txn_error == 15u32
+
+    // TooManyAccountLocks (23): 65 unique accounts in V1 with default 64 limit, accepted with 96 limit!
+    let keys65: Vec<Key> = [payer]
+    for i in 1u8..65u8 { keys65.push(txl_test_key(100u8 + i)) }
+    let v1_65_raw = txl_test_encode_v1(1, 0, 64, 0x0cu32, bh, keys65, 0, 10_000, 100_000, 0, [])
+    let out_65_err = b.execute_tx_strict(v1_65_raw, txl_test_cfg(bh, tx_features_mainnet()))
+    assert !out_65_err.executed && out_65_err.txn_error == 23u32
+
+    let feats_96 = tx_features_mainnet()
+    feats_96.increase_tx_v1_account_lock_limit = true
+    let cfg_96 = txl_test_cfg(bh, move feats_96)
+    cfg_96.commit_to_store = false
+    let out_65_ok = b.execute_tx_strict(v1_65_raw, cfg_96)
+    assert out_65_ok.executed && out_65_ok.txn_error == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// 3. ALT Validation: Codes 24, 25, 26 (incl disc=0), 27, Cooldown & Visibility
+// ---------------------------------------------------------------------------
+
+test "load: ALT errors (24, 25, 26, 27), deactivation cooldown, and last_extended_slot visibility" {
+    let payer = txl_test_key(70)
+    let bh = txl_test_key(71)
+    let alt_missing = txl_test_key(72)
+    let alt_wrong_owner = txl_test_key(73)
+    let alt_disc0 = txl_test_key(74)
+    let alt_deactivated = txl_test_key(75)
+    let alt_cooling = txl_test_key(76)
+    let alt_extended_same_slot = txl_test_key(77)
+    let target0 = txl_test_key(78)
+    let target1 = txl_test_key(79)
+
+    let b = txl_test_make_bank(500)
+    b.store.put(payer, Account { owner: SYSTEM, lamports: 10_000_000, data: [], executable: false })
+    // SlotHashes includes slot 490 (cooling down) but NOT slot 400 (fully deactivated).
+    b.store.put(SLOT_HASHES, Account { owner: SYSVAR, lamports: 1_000_000, data: txl_test_slot_hashes_data([(490u64, bh)]), executable: false })
+    b.store.read_sysvars()
+
+    b.store.put(alt_wrong_owner, Account { owner: SYSTEM, lamports: 10_000_000, data: Vec.zeroed_u8(88), executable: false })
+    b.store.put(alt_disc0, txl_test_alt_account(0u32, std.u64.MAX, 100, 0, [target0]))
+    b.store.put(alt_deactivated, txl_test_alt_account(1u32, 400u64, 100, 0, [target0]))
+    b.store.put(alt_cooling, txl_test_alt_account(1u32, 490u64, 100, 0, [target0]))
+    // Extended in current slot 500 with start_idx = 1 -> only index 0 is visible; index 1 is NOT visible yet!
+    b.store.put(alt_extended_same_slot, txl_test_alt_account(1u32, std.u64.MAX, 500, 1, [target0, target1]))
+
+    // 24: missing ALT
+    let r24a = txl_test_encode_v0(1, 1, 0, 0, [payer], bh, [], [TxlTestAlt { table: alt_missing, writable: [], readonly: [0u8] }])
+    assert b.execute_tx_strict(r24a, txl_test_cfg(bh, tx_features_mainnet())).txn_error == 24u32
+
+    // 24: fully deactivated ALT (deactivation_slot 400 not in SlotHashes)
+    let r24b = txl_test_encode_v0(1, 1, 0, 0, [payer], bh, [], [TxlTestAlt { table: alt_deactivated, writable: [], readonly: [0u8] }])
+    assert b.execute_tx_strict(r24b, txl_test_cfg(bh, tx_features_mainnet())).txn_error == 24u32
+
+    // Active during cooldown (deactivation_slot 490 IS in SlotHashes) -> succeeds!
+    let r_cool = txl_test_encode_v0(1, 1, 0, 0, [payer], bh, [], [TxlTestAlt { table: alt_cooling, writable: [], readonly: [0u8] }])
+    let cfg_cool = txl_test_cfg(bh, tx_features_mainnet())
+    cfg_cool.commit_to_store = false
+    assert b.execute_tx_strict(r_cool, cfg_cool).txn_error == 0u32
+
+    // 25: wrong owner
+    let r25 = txl_test_encode_v0(1, 1, 0, 0, [payer], bh, [], [TxlTestAlt { table: alt_wrong_owner, writable: [], readonly: [0u8] }])
+    assert b.execute_tx_strict(r25, txl_test_cfg(bh, tx_features_mainnet())).txn_error == 25u32
+
+    // 26: disc == 0 (Uninitialized ALT data must fail with 26!)
+    let r26 = txl_test_encode_v0(1, 1, 0, 0, [payer], bh, [], [TxlTestAlt { table: alt_disc0, writable: [], readonly: [0u8] }])
+    assert b.execute_tx_strict(r26, txl_test_cfg(bh, tx_features_mainnet())).txn_error == 26u32
+
+    // 27: last_extended_slot == current_slot (index 1 hidden, index 0 visible!)
+    let r27 = txl_test_encode_v0(1, 1, 0, 0, [payer], bh, [], [TxlTestAlt { table: alt_extended_same_slot, writable: [], readonly: [1u8] }])
+    assert b.execute_tx_strict(r27, txl_test_cfg(bh, tx_features_mainnet())).txn_error == 27u32
+
+    let r_vis = txl_test_encode_v0(1, 1, 0, 0, [payer], bh, [], [TxlTestAlt { table: alt_extended_same_slot, writable: [], readonly: [0u8] }])
+    let cfg_vis = txl_test_cfg(bh, tx_features_mainnet())
+    cfg_vis.commit_to_store = false
+    assert b.execute_tx_strict(r_vis, cfg_vis).txn_error == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// 4. Phase D FeesOnly & SIMD-0186 LTDS (64B base, 0B absent, 8248B ALT, 109B floor)
+// ---------------------------------------------------------------------------
+
+test "load: SIMD-0186 LTDS (64B base, 0B absent, 8248B ALT, Loader v3 109B floor) and FeesOnly" {
+    let payer = txl_test_key(10)
+    let ghost = txl_test_key(11)
+    let non_prog = txl_test_key(12)
+    let prog_acc = txl_test_key(13)
+    let pd_acc = txl_test_key(14)
+    let alt_key = txl_test_key(15)
+    let alt_target = txl_test_key(16)
+    let bh = txl_test_key(98)
+
+    let b = txl_test_make_bank(200)
+    b.store.put(payer, Account { owner: SYSTEM, lamports: 10_000_000, data: [], executable: false })
+    b.store.put(non_prog, Account { owner: SYSTEM, lamports: 1_000_000, data: Vec.zeroed_u8(16), executable: false })
+    let prog_data = Vec.zeroed_u8(36)
+    prog_data.put_u32_le(0, 2u32)
+    Vec.copy_from_slice(mut prog_data, 4, pd_acc.bytes, 0, 32)
+    b.store.put(prog_acc, Account { owner: THIRD_LOADER, lamports: 2_000_000, data: move prog_data, executable: true })
+    b.store.put(alt_key, txl_test_alt_account(1u32, std.u64.MAX, 100, 0, [alt_target]))
+
+    // 1. ProgramAccountNotFound (4) -> FeesOnly: fee charged, rollback committed!
+    let raw_missing_prog = txl_test_encode_legacy(1, 1, 0, 1, [payer, ghost], bh, [
+        TxlTestIx { prog: 1u8, accts: [], data: [] },
+    ])
+    let out_p4 = b.execute_tx_strict(raw_missing_prog, txl_test_cfg(bh, tx_features_mainnet()))
+    assert out_p4.executed && out_p4.txn_error == 4u32 && out_p4.transaction_fee == 5000u64
+    assert out_p4.modified_accounts.len() == 0 && out_p4.rollback_accounts.len() == 1
+    assert b.store.balance(payer) == 9_995_000u64
+
+    // 2. InvalidProgramForExecution (14) -> FeesOnly: non-loader owner
+    let raw_bad_prog = txl_test_encode_legacy(1, 1, 0, 1, [payer, non_prog], bh, [
+        TxlTestIx { prog: 1u8, accts: [], data: [] },
+    ])
+    let out_p14 = b.execute_tx_strict(raw_bad_prog, txl_test_cfg(bh, tx_features_mainnet()))
+    assert out_p14.executed && out_p14.txn_error == 14u32
+    assert b.store.balance(payer) == 9_990_000u64
+
+    // 3. SIMD-0186 LTDS exact byte math:
+    //    ALT (8248) + payer (64 + 0) + prog_acc (64 + 36 = 100) + absent pd_acc floor (64 + 45 = 109) + absent alt_target (0) + INSTRUCTIONS (0)
+    //    Total with floor ON = 8521; floor OFF = 8412!
+    let raw_v0_ltds = txl_test_encode_v0(
+        1, 1, 0, 2,
+        [payer, prog_acc, INSTRUCTIONS],
+        bh,
+        [],
+        [TxlTestAlt { table: alt_key, writable: [], readonly: [0u8] }],
+    )
+    let cfg_floor_on = txl_test_cfg(bh, tx_features_mainnet())
+    cfg_floor_on.commit_to_store = false
+    let out_floor_on = b.execute_tx_strict(raw_v0_ltds, cfg_floor_on)
+    assert out_floor_on.executed && out_floor_on.txn_error == 0u32 && out_floor_on.loaded_accounts_data_size == 8521u64
+
+    let feats_floor_off = tx_features_mainnet()
+    feats_floor_off.loaderv3_programdata_size_floor = false
+    let cfg_floor_off = txl_test_cfg(bh, move feats_floor_off)
+    cfg_floor_off.commit_to_store = false
+    let out_floor_off = b.execute_tx_strict(raw_v0_ltds, cfg_floor_off)
+    assert out_floor_off.executed && out_floor_off.txn_error == 0u32 && out_floor_off.loaded_accounts_data_size == 8412u64
+
+    // 4. MaxLoadedAccountsDataSizeExceeded (33) -> FeesOnly + clamped loaded_accounts_data_size!
+    let set_limit_100: Vec<u8> = [4u8, 100u8, 0u8, 0u8, 0u8]
+    let raw_exceed = txl_test_encode_legacy(1, 1, 0, 2, [payer, prog_acc, COMPUTE_BUDGET], bh, [
+        TxlTestIx { prog: 2u8, accts: [], data: move set_limit_100 },
+    ])
+    let out_ex = b.execute_tx_strict(raw_exceed, txl_test_cfg(bh, tx_features_mainnet()))
+    assert out_ex.executed && out_ex.txn_error == 33u32 && out_ex.loaded_accounts_data_size == 100u64
+    assert out_ex.modified_accounts.len() == 0 && out_ex.rollback_accounts.len() == 1
+    assert b.store.balance(payer) == 9_985_000u64
+}
+
+// ---------------------------------------------------------------------------
+// 5. SIMD-0392 Relaxed Post-Exec Rent Transition vs Pre-SIMD-0392 + Incinerator
+// ---------------------------------------------------------------------------
+
+test "load: SIMD-0392 relaxed post-exec rent transition vs pre-SIMD-0392 and incinerator" {
+    let payer = txl_test_key(20)
+    let rent_paying = txl_test_key(21)
+    let bh = txl_test_key(97)
+    let b = txl_test_make_bank(300)
+    b.store.put(payer, Account { owner: SYSTEM, lamports: 50_000_000, data: [], executable: false })
+    b.store.put(rent_paying, Account { owner: SYSTEM, lamports: 100_000, data: [], executable: false })
+
+    let raw_credit = txl_test_encode_legacy(1, 1, 0, 1, [payer, rent_paying, SYSTEM], bh, [
+        TxlTestIx { prog: 2u8, accts: [0u8, 1u8], data: txl_test_sys_transfer_data(1000) },
+    ])
+
+    // Pre-SIMD-0392: crediting a RentPaying account (post > pre, still < min_balance) FAILS with 32!
+    let feats_pre = tx_features_mainnet()
+    feats_pre.relax_post_exec_min_balance_check = false
+    let cfg_pre = txl_test_cfg(bh, move feats_pre)
+    cfg_pre.commit_to_store = false
+    let out_pre = b.execute_tx_strict(raw_credit, cfg_pre)
+    assert out_pre.executed && out_pre.txn_error == 32u32
+
+    // Post-SIMD-0392: same owner, same size, post >= pre -> SUCCEEDS!
+    let cfg_post = txl_test_cfg(bh, tx_features_mainnet())
+    cfg_post.commit_to_store = false
+    let out_post = b.execute_tx_strict(raw_credit, cfg_post)
+    assert out_post.executed && out_post.txn_error == 0u32
+
+    // Incinerator skipped for rent check (transfer 1 lamport to INCINERATOR succeeds!).
+    let raw_burn = txl_test_encode_legacy(1, 1, 0, 1, [payer, INCINERATOR, SYSTEM], bh, [
+        TxlTestIx { prog: 2u8, accts: [0u8, 1u8], data: txl_test_sys_transfer_data(1) },
+    ])
+    let cfg_burn = txl_test_cfg(bh, tx_features_mainnet())
+    cfg_burn.commit_to_store = false
+    let out_burn = b.execute_tx_strict(raw_burn, cfg_burn)
+    assert out_burn.executed && out_burn.txn_error == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// 6. SIMD-0385 TX V1 Inline Config, Defaults, Vote 3k/200k Budget & Tracker
+// ---------------------------------------------------------------------------
+
+test "load: SIMD-0385 TX V1 inline config, defaults, vote 3k/200k CU budget, and tracker" {
+    let payer = txl_test_key(30)
+    let dest = txl_test_key(31)
+    let bh = txl_test_key(96)
+    let b = txl_test_make_bank(400)
+    b.store.put(payer, Account { owner: SYSTEM, lamports: 50_000_000, data: [], executable: false })
+    b.store.put(dest, Account { owner: SYSTEM, lamports: 2_000_000, data: [], executable: false })
+
+    // V1 with mask=0 -> default loaded_limit=0 fails with MaxLoadedAccountsDataSizeExceeded (33, FeesOnly), NOT 34!
+    let raw_v1_def = txl_test_encode_v1(1, 0, 1, 0u32, bh, [payer, dest, SYSTEM], 0, 0, 0, 0, [
+        TxlTestIx { prog: 2u8, accts: [0u8, 1u8], data: txl_test_sys_transfer_data(500) },
+    ])
+    let cfg_def = txl_test_cfg(bh, tx_features_mainnet())
+    cfg_def.commit_to_store = false
+    let out_def = b.execute_tx_strict(raw_v1_def, cfg_def)
+    assert out_def.executed && out_def.txn_error == 33u32 && out_def.loaded_accounts_data_size == 0u64
+
+    // V1 with explicit inline config: priority_fee=777, cu_limit=5000, loaded_limit=4096, heap=65536
+    let raw_v1_ok = txl_test_encode_v1(1, 0, 1, 0x1fu32, bh, [payer, dest, SYSTEM], 777u64, 5000u32, 4096u32, 65536u32, [
+        TxlTestIx { prog: 2u8, accts: [0u8, 1u8], data: txl_test_sys_transfer_data(12345) },
+    ])
+    let out_ok = b.execute_tx_strict(raw_v1_ok, txl_test_cfg(bh, tx_features_mainnet()))
+    assert out_ok.executed && out_ok.txn_error == 0u32
+    assert out_ok.executed_units == 150u64
+    assert out_ok.transaction_fee == 5000u64 && out_ok.prioritization_fee == 777u64
+    assert b.store.balance(payer) == 50_000_000u64 - 5777u64 - 12345u64
+    assert b.store.balance(dest) == 2_000_000u64 + 12345u64
+    assert b.tracker.sig_count == 1u64
+    assert b.tracker.slot_base_fees == 5000u64 && b.tracker.slot_priority_fees == 777u64
+
+    // Vote default CU budget migration (`bls_pubkey_management_in_vote_account` false = 3k, true = 200k)
+    // and SECP256R1 always 200k (NOT in 3k builtin list)!
+    let price_1m: Vec<u8> = [3u8, 0x40u8, 0x42u8, 0x0fu8, 0u8, 0u8, 0u8, 0u8, 0u8] // 1_000_000 micro-lamports/CU = 1 lamport/CU
+    let raw_vote_cb = txl_test_encode_legacy(1, 1, 0, 2, [payer, COMPUTE_BUDGET, VOTE], bh, [
+        TxlTestIx { prog: 1u8, accts: [], data: move price_1m },
+        TxlTestIx { prog: 2u8, accts: [], data: [] },
+    ])
+    let feats_vote_old = tx_features_mainnet()
+    feats_vote_old.bls_pubkey_management_in_vote_account = false
+    let cfg_v_old = txl_test_cfg(bh, move feats_vote_old)
+    cfg_v_old.commit_to_store = false
+    // 3k (CB) + 3k (VOTE) = 6_000 CUs -> priority_fee = 6_000
+    assert b.execute_tx_strict(raw_vote_cb, cfg_v_old).prioritization_fee == 6_000u64
+
+    let cfg_v_new = txl_test_cfg(bh, tx_features_mainnet())
+    cfg_v_new.commit_to_store = false
+    // 3k (CB) + 200k (VOTE migrated) = 203_000 CUs -> priority_fee = 203_000
+    assert b.execute_tx_strict(raw_vote_cb, cfg_v_new).prioritization_fee == 203_000u64
+}
+
+// ---------------------------------------------------------------------------
+// 7. Durable Nonce Advance + Atomic Rollback (Separate + Same Fee Payer)
+// ---------------------------------------------------------------------------
+
+test "load: durable nonce advance and atomic rollback (separate and same payer)" {
+    let payer = txl_test_key(40)
+    let nonce_acc = txl_test_key(41)
+    let dest = txl_test_key(42)
+    let old_bh = txl_test_key(91)
+    let cur_bh = txl_test_key(92)
+    let old_dn = durable(old_bh)
+    let next_dn = durable(cur_bh)
+
+    let b = txl_test_make_bank(500)
+    b.store.put(payer, Account { owner: SYSTEM, lamports: 50_000_000, data: [], executable: false })
+    b.store.put(
+        nonce_acc,
+        Account { owner: SYSTEM, lamports: 5_000_000, data: txl_test_nonce_data(1, true, payer, old_dn, 5000), executable: false },
+    )
+    b.store.put(dest, Account { owner: SYSTEM, lamports: 2_000_000, data: [], executable: false })
+    b.store.put(BLOCKHASHES, Account { owner: SYSVAR, lamports: 1_000_000, data: txl_test_rbh_data([(cur_bh, 7777u64)]), executable: false })
+    b.store.read_sysvars()
+
+    // Case A: Nonce authority NOT signing ix 0 -> BlockhashNotFound (8), unprocessable!
+    let adv_bad_auth = txl_test_encode_legacy(
+        1, 1, 0, 2,
+        [payer, nonce_acc, BLOCKHASHES, SYSTEM],
+        old_dn,
+        [TxlTestIx { prog: 3u8, accts: [1u8, 2u8], data: [4u8, 0u8, 0u8, 0u8] }],
+    )
+    let cfg_a = TxExecConfig {
+        features: tx_features_mainnet(),
+        blockhash_queue: [(cur_bh, 7777u64)],
+        rbh_lamports_per_signature: 7777u64,
+        lamports_per_signature: 5000u64,
+        total_epoch_stake: 0u64,
+        commit_to_store: true,
+        verify_signatures: false,
+    }
+    let out_a = b.execute_tx_strict(adv_bad_auth, cfg_a)
+    assert !out_a.executed && out_a.txn_error == 8u32
+
+    // Case B: SeparateNonceAndFeePayer — ix 0 advances nonce, ix 1 transfers 1M to dest, ix 2 fails!
+    let raw_sep = txl_test_encode_legacy(
+        1, 1, 0, 2,
+        [payer, nonce_acc, dest, BLOCKHASHES, SYSTEM],
+        old_dn,
+        [
+            TxlTestIx { prog: 4u8, accts: [1u8, 3u8, 0u8], data: [4u8, 0u8, 0u8, 0u8] },
+            TxlTestIx { prog: 4u8, accts: [0u8, 2u8], data: txl_test_sys_transfer_data(1_000_000) },
+            TxlTestIx { prog: 4u8, accts: [2u8, 0u8], data: txl_test_sys_transfer_data(999_999_999) },
+        ],
+    )
+    let cfg_b = TxExecConfig {
+        features: tx_features_mainnet(),
+        blockhash_queue: [(cur_bh, 7777u64)],
+        rbh_lamports_per_signature: 7777u64,
+        lamports_per_signature: 5000u64,
+        total_epoch_stake: 0u64,
+        commit_to_store: true,
+        verify_signatures: false,
+    }
+    let out_b = b.execute_tx_strict(raw_sep, cfg_b)
+    assert out_b.executed && out_b.txn_error == 9u32 && out_b.instruction_error_index == 2u32
+    assert out_b.executed_units == 450u64 && out_b.rollback_accounts.len() == 2
+    assert b.store.balance(payer) == 50_000_000u64 - 5000u64
+    assert b.store.balance(dest) == 2_000_000u64
+    let .Some(after_nonce) = b.store.account(nonce_acc) else { assert false; return }
+    assert std.bytes.eq(after_nonce.data.view_of()[40..72], next_dn.bytes)
+    assert std.bytes.load_u64_le(after_nonce.data, 72) == 7777u64
+
+    // Case C: SameNonceAndFeePayer — payer IS the nonce account (`nonce_idx == 0`)!
+    let self_nonce = txl_test_key(43)
+    b.store.put(
+        self_nonce,
+        Account { owner: SYSTEM, lamports: 10_000_000, data: txl_test_nonce_data(1, true, self_nonce, old_dn, 5000), executable: false },
+    )
+    let raw_same = txl_test_encode_legacy(
+        1, 1, 0, 2,
+        [self_nonce, dest, BLOCKHASHES, SYSTEM],
+        old_dn,
+        [
+            TxlTestIx { prog: 3u8, accts: [0u8, 2u8, 0u8], data: [4u8, 0u8, 0u8, 0u8] },
+            TxlTestIx { prog: 3u8, accts: [1u8, 0u8], data: txl_test_sys_transfer_data(999_999_999) },
+        ],
+    )
+    let cfg_c = TxExecConfig {
+        features: tx_features_mainnet(),
+        blockhash_queue: [(cur_bh, 8888u64)],
+        rbh_lamports_per_signature: 8888u64,
+        lamports_per_signature: 5000u64,
+        total_epoch_stake: 0u64,
+        commit_to_store: true,
+        verify_signatures: false,
+    }
+    let out_c = b.execute_tx_strict(raw_same, cfg_c)
+    assert out_c.executed && out_c.txn_error == 9u32 && out_c.rollback_accounts.len() == 1
+    assert b.store.balance(self_nonce) == 10_000_000u64 - 5000u64
+    let .Some(after_self) = b.store.account(self_nonce) else { assert false; return }
+    assert std.bytes.eq(after_self.data.view_of()[40..72], next_dn.bytes)
+    assert std.bytes.load_u64_le(after_self.data, 72) == 8888u64
+}
+
+// ---------------------------------------------------------------------------
+// 8. Lamport Conservation Helper & SIMD-0182 Depleted Units Parser
+// ---------------------------------------------------------------------------
+
+test "load: lamport conservation u128 sum and SIMD-0182 depleted units parser" {
+    let h1 = txl_test_held(txl_test_key(1), true, SYSTEM, std.u64.MAX - 10, [], false)
+    let h2 = txl_test_held(txl_test_key(2), true, SYSTEM, 25, [], false)
+    let sum = txl_sum_lamports_u128([move h1, move h2])
+    assert sum.0 == 14u64 && sum.1 == 1u64
+
+    let sample_log = b"Program 11111111111111111111111111111111 invoke [1]\nProgram 11111111111111111111111111111111 consumed 12345 of 200000 compute units\nProgram 11111111111111111111111111111111 failed: computational budget exceeded\n"
+    assert txl_depleted_units(sample_log, 0u64) == 187_655u64
+}
+
+// ---------------------------------------------------------------------------
+// 9. Strict Precompile Parity (Ed25519 / Secp256k1 / Secp256r1) & SIMD-0159
+// ---------------------------------------------------------------------------
+
+test "load: strict precompile parity (Ed25519 verify_dalek, Secp256k1, Secp256r1) and SIMD-0159" {
+    let feats = tx_features_mainnet()
+
+    // Exact Firedancer `instr/precompile` vector #1 (`0276c77b...`, "ed25519vectors 4", mixed-order A):
+    // MUST PASS under Agave `verify_dalek`!
+    let v4 = txl_test_hex_decode(
+        "01003000ffff1000ffff70001000ffffeca00a6a1b1f522ff2217691059915b097b73bc69bef396c36ddcd559b79e2b0fa9dde274f4820efb19a890f8ba2d8791710a4303ceef4aedf9dddc4e81a1f115f11918f318e44147d456b9e33399dd987efaa7fb06b2485e1dd2f2e0c1e4b0465643235353139766563746f72732034"
+    )
+    let v4_ok = try {
+        verify_precompile_strict(ED25519, v4, [v4.clone()], feats)?
+        true
+    } catch {
+        _ => false,
+    }
+    assert v4_ok
+
+    // Exact Firedancer `instr/precompile` vector #2 (`5e1544a0...`, "ed25519vectors 7", small-order R = identity):
+    // MUST FAIL with `PRECOMPILE_INVALID_SIGNATURE` (Custom(2)) under strict mode!
+    let v7 = txl_test_hex_decode(
+        "01003000ffff1000ffff70001000ffffef75b20e7540e3dff77404193652ba2bd13df99c1508eee1515e27ae25f280760100000000000000000000000000000000000000000000000000000000000000330b30d6c1f07511e2208d233b6a34d4ed7109da2dea615bcd97daee3a84270465643235353139766563746f72732037"
+    )
+    let v7_err: Option<Wrong> = try {
+        verify_precompile_strict(ED25519, v7, [v7.clone()], feats)?
+        .None
+    } catch {
+        w => .Some(w),
+    }
+    assert v7_err == .Some(PRECOMPILE_INVALID_SIGNATURE)
+
+    // Secp256k1 exact error precedence: sig_ix >= all_ix_datas.len() -> InvalidInstructionDataSize (4)!
+    let k256_bad_ix: Vec<u8> = [1u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let k256_err: Option<Wrong> = try {
+        verify_precompile_strict(SECP256K1, k256_bad_ix, [k256_bad_ix.clone()], feats)?
+        .None
+    } catch {
+        w => .Some(w),
+    }
+    assert k256_err == .Some(PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE)
+
+    // Secp256r1 feature gate disabled -> UNSUPPORTED_PROGRAM; high-S checked BEFORE bad pubkey -> InvalidSignature (2)!
+    let feats_no_r1 = tx_features_mainnet()
+    feats_no_r1.enable_secp256r1_precompile = false
+    let r1_off_err: Option<Wrong> = try {
+        verify_precompile_strict(SECP256R1, [0u8, 0u8], [], feats_no_r1)?
+        .None
+    } catch {
+        w => .Some(w),
+    }
+    assert r1_off_err == .Some(UNSUPPORTED_PROGRAM)
+
+    let r1_high_s: Vec<u8> = Vec.zeroed_u8(2 + 14 + 64 + 33)
+    r1_high_s[0] = 1u8
+    r1_high_s.put_u16_le(2, 16u16)
+    r1_high_s.put_u16_le(4, 0xffffu16)
+    r1_high_s.put_u16_le(6, 80u16)
+    r1_high_s.put_u16_le(8, 0xffffu16)
+    r1_high_s.put_u16_le(10, 0u16)
+    r1_high_s.put_u16_le(12, 0u16)
+    r1_high_s.put_u16_le(14, 0xffffu16)
+    // r = 1, s = n - 1 (high S > n/2), pubkey prefix = 0x99 (invalid pubkey) -> must still return InvalidSignature (2)!
+    r1_high_s[16 + 31] = 1u8
+    for i in 0..32 { r1_high_s[16 + 32 + i] = 0xffu8 }
+    r1_high_s[80] = 0x99u8
+    let r1_ord_err: Option<Wrong> = try {
+        verify_precompile_strict(SECP256R1, r1_high_s, [r1_high_s.clone()], feats)?
+        .None
+    } catch {
+        w => .Some(w),
+    }
+    assert r1_ord_err == .Some(PRECOMPILE_INVALID_SIGNATURE)
+
+    // Pre-SIMD-0159 (`move_precompile_verification_to_svm = false`): unprocessable, 0 fee!
+    let payer = txl_test_key(50)
+    let bh = txl_test_key(95)
+    let b = txl_test_make_bank(600)
+    b.store.put(payer, Account { owner: SYSTEM, lamports: 10_000_000, data: [], executable: false })
+    let raw_pc_fail = txl_test_encode_legacy(1, 1, 0, 1, [payer, ED25519], bh, [
+        TxlTestIx { prog: 1u8, accts: [], data: move v7 },
+    ])
+    let feats_pre_svm = tx_features_mainnet()
+    feats_pre_svm.move_precompile_verification_to_svm = false
+    let out_pre_svm = b.execute_tx_strict(raw_pc_fail, txl_test_cfg(bh, move feats_pre_svm))
+    assert !out_pre_svm.executed && out_pre_svm.txn_error == 9u32 && out_pre_svm.custom_error == 2u32
+    assert out_pre_svm.transaction_fee == 0u64 && b.store.balance(payer) == 10_000_000u64
+
+    // Post-SIMD-0159 (`move_precompile_verification_to_svm = true`): charges fee (10,000), 0 CUs, commits rollback!
+    let out = b.execute_tx_strict(raw_pc_fail, txl_test_cfg(bh, tx_features_mainnet()))
+    assert out.executed && out.txn_error == 9u32 && out.instruction_error == 26u32
+    assert out.instruction_error_index == 0u32 && out.custom_error == 2u32
+    assert out.executed_units == 0u64 && out.transaction_fee == 10_000u64
+    assert b.store.balance(payer) == 9_990_000u64
+}
+
+// ---------------------------------------------------------------------------
+// 10. System Program Strict Parity (ALL 3 Root Causes from `instr/system`)
+// ---------------------------------------------------------------------------
+
+test "load: strict System program parity fixes (RBH last entry, lps preserve, reserved demotion, empty RBH withdraw, prefund)" {
+    let payer = txl_test_key(60)
+    let nonce_key = txl_test_key(61)
+    let auth2 = txl_test_key(62)
+    let new_acc = txl_test_key(63)
+    let bh1 = txl_test_key(81)
+    let bh2 = txl_test_key(82)
+
+    let b = txl_test_make_bank(700)
+    b.store.put(BLOCKHASHES, Account { owner: SYSVAR, lamports: 1_000_000, data: txl_test_rbh_data([(bh1, 1111u64), (bh2, 9999u64)]), executable: false })
+    b.store.read_sysvars()
+
+    // Fix 1: AdvanceNonceAccount writes LAST RecentBlockhashes entry `(durable(bh2), 9999)`!
+    let r1 = txl_test_make_run([
+        txl_test_held(nonce_key, true, SYSTEM, 5_000_000, txl_test_nonce_data(1, true, payer, durable(txl_test_key(79)), 42), false),
+        txl_test_held(BLOCKHASHES, false, SYSVAR, 1_000_000, [], false),
+        txl_test_held(payer, false, SYSTEM, 1_000_000, [], false),
+    ])
+    let f1 = Frame {
+        program: 0, id: SYSTEM, spots: [], old: false, place: 0,
+        roles: [Role { index: 0, signer: false, writable: true, first: 0 }, Role { index: 1, signer: false, writable: false, first: 1 }, Role { index: 2, signer: true, writable: false, first: 2 }],
+    }
+    let ok1 = try { r1.system_strict(b.store, f1, [4u8, 0u8, 0u8, 0u8], tx_features_mainnet())?; true } catch { _ => false }
+    assert ok1 && r1.left == 10_000u64 - 150u64
+    assert std.bytes.eq(r1.held[0].data.view_of()[40..72], durable(bh2).bytes)
+    assert std.bytes.load_u64_le(r1.held[0].data, 72) == 9999u64
+
+    // Fix 2a: AuthorizeNonceAccount preserves existing `lps` (9999) and `version`!
+    let auth_ix: Vec<u8> = [7u8, 0u8, 0u8, 0u8]
+    auth_ix.push_bytes(auth2.bytes)
+    let f2 = Frame {
+        program: 0, id: SYSTEM, spots: [], old: false, place: 0,
+        roles: [Role { index: 0, signer: false, writable: true, first: 0 }, Role { index: 2, signer: true, writable: false, first: 1 }],
+    }
+    let ok2 = try { r1.system_strict(b.store, f2, auth_ix, tx_features_mainnet())?; true } catch { _ => false }
+    assert ok2
+    assert std.bytes.eq(r1.held[0].data.view_of()[8..40], auth2.bytes)
+    assert std.bytes.load_u64_le(r1.held[0].data, 72) == 9999u64
+
+    // Fix 2b: UpgradeNonceAccount preserves existing `lps` (4321) and upgrades version 0 -> 1 with `durable(val)`!
+    let r2b = txl_test_make_run([
+        txl_test_held(nonce_key, true, SYSTEM, 5_000_000, txl_test_nonce_data(0, true, payer, bh1, 4321), false),
+    ])
+    let f2b = Frame { program: 0, id: SYSTEM, spots: [], old: false, place: 0, roles: [Role { index: 0, signer: false, writable: true, first: 0 }] }
+    let ok2b = try { r2b.system_strict(b.store, f2b, [12u8, 0u8, 0u8, 0u8], tx_features_mainnet())?; true } catch { _ => false }
+    assert ok2b
+    assert std.bytes.load_u32_le(r2b.held[0].data, 0) == 1u32
+    assert std.bytes.eq(r2b.held[0].data.view_of()[40..72], durable(bh1).bytes)
+    assert std.bytes.load_u64_le(r2b.held[0].data, 72) == 4321u64
+
+    // Fix 3: Transfer targeting reserved key `SYSTEM` marked writable fails with READONLY_LAMPORTS (15)!
+    let r3 = txl_test_make_run([
+        txl_test_held(payer, true, SYSTEM, 5_000_000, [], false),
+        txl_test_held(SYSTEM, true, NATIVE_LOADER, 1, [], true),
+    ])
+    let f3 = Frame {
+        program: 1, id: SYSTEM, spots: [], old: false, place: 0,
+        roles: [Role { index: 0, signer: true, writable: true, first: 0 }, Role { index: 1, signer: false, writable: true, first: 1 }],
+    }
+    let err3: Option<Wrong> = try { r3.system_strict(b.store, f3, txl_test_sys_transfer_data(10), tx_features_mainnet())?; .None } catch { w => .Some(w) }
+    assert err3 == .Some(READONLY_LAMPORTS)
+
+    // Fix 4: WithdrawNonceAccount with EMPTY RecentBlockhashes does NOT fail with NonceNoRecentBlockhashes!
+    b.store.put(BLOCKHASHES, Account { owner: SYSVAR, lamports: 1_000_000, data: txl_test_rbh_data([]), executable: false })
+    b.store.read_sysvars()
+    let r4 = txl_test_make_run([
+        txl_test_held(nonce_key, true, SYSTEM, 5_000_000, Vec.zeroed_u8(4), false),
+        txl_test_held(payer, true, SYSTEM, 1_000_000, [], false),
+        txl_test_held(BLOCKHASHES, false, SYSVAR, 1_000_000, [], false),
+        txl_test_held(RENT, false, SYSVAR, 1_000_000, [], false),
+    ])
+    let wd_ix: Vec<u8> = [5u8, 0u8, 0u8, 0u8]
+    wd_ix.push_u64_le(100u64)
+    let f4 = Frame {
+        program: 0, id: SYSTEM, spots: [], old: false, place: 0,
+        roles: [
+            Role { index: 0, signer: true, writable: true, first: 0 },
+            Role { index: 1, signer: false, writable: true, first: 1 },
+            Role { index: 2, signer: false, writable: false, first: 2 },
+            Role { index: 3, signer: false, writable: false, first: 3 },
+        ],
+    }
+    let err4: Option<Wrong> = try { r4.system_strict(b.store, f4, wd_ix, tx_features_mainnet())?; .None } catch { w => .Some(w) }
+    assert err4 == .Some(INVALID_ACCOUNT)
+
+    // Fix 5: CreateAccountAllowPrefund (13) feature-gated!
+    let cap_ix: Vec<u8> = [13u8, 0u8, 0u8, 0u8]
+    cap_ix.push_u64_le(0u64)
+    cap_ix.push_u64_le(16u64)
+    cap_ix.push_bytes(TOKEN.bytes)
+    let r5 = txl_test_make_run([
+        txl_test_held(new_acc, true, SYSTEM, 500_000, [], false),
+    ])
+    let f5 = Frame {
+        program: 0, id: SYSTEM, spots: [], old: false, place: 0,
+        roles: [Role { index: 0, signer: true, writable: true, first: 0 }],
+    }
+    let feats_off = tx_features_mainnet()
+    feats_off.create_account_allow_prefund = false
+    let err5_off: Option<Wrong> = try { r5.system_strict(b.store, f5, cap_ix, feats_off)?; .None } catch { w => .Some(w) }
+    assert err5_off == .Some(INVALID_INSTRUCTION)
+    let f5_on = Frame {
+        program: 0, id: SYSTEM, spots: [], old: false, place: 0,
+        roles: [Role { index: 0, signer: true, writable: true, first: 0 }],
+    }
+    let ok5_on = try { r5.system_strict(b.store, f5_on, cap_ix, tx_features_mainnet())?; true } catch { _ => false }
+    assert ok5_on && r5.held[0].owner == TOKEN && r5.held[0].data.len() == 16
+}

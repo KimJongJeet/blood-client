@@ -1,0 +1,1349 @@
+/// Replay-backed `/market/results/<slot>` (`BRES` v1) and `POST /market/rpc/accounts`
+/// endpoints, plus `results.bin` parser & byte-for-byte comparator.
+///
+/// Serves the exact same binary `BRES` v1 wire format as `svm/results.blood` and the exact
+/// same JSON response as `page_rpc_accounts_batch_verified(..., bank_hash_verified = true)`
+/// in `svm/state_rpc.blood`, directly from the proven full-replay engine:
+///   - Zero cost when idle: recording is gated on a 10-minute window since the last request.
+///   - Lock-free parallelism: each Sealevel worker thread encodes its own transaction bytes via
+///     `lres_encode_strict_tx`, and the coordinator assembles the final block in exact tx order.
+///   - Complete state: replay knows every account, so no transaction is skipped and no balance
+///     uses `NO_SUM` (`0` for absent/empty accounts and `Sysvar1nstructions`).
+///   - Comparison with the engine behind the prices: full `BRES` v1 decoder (`lres_decode_bres_page`), streaming `results.bin`
+///     reader, and field-level byte-for-byte comparator (`lres_compare_bres_blocks`).
+///
+/// 100% pure Blood 0.0.28. All private helpers are prefixed `lres_` / `LRES_`.
+namespace svm
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// How long after the last `/market/results/` request blocks continue to be recorded (10 minutes).
+pub const LRES_ACTIVE_WINDOW_NS: u64 = 600_000_000_000
+/// Maximum retained bytes in `LreResultsRing` (matches `RESULTS_KEPT` in `svm/results.blood`).
+pub const LRES_DEFAULT_MAX_BYTES: u64 = 512_000_000
+/// Default inline account data cap for `POST /market/rpc/accounts` (matches `RPC_ACCOUNT_DATA_MAX`).
+pub const LRES_RPC_DATA_MAX_DEFAULT: u64 = 524_288
+/// Maximum accounts looked up per `POST /market/rpc/accounts` batch (matches `RPC_ACCOUNTS_BATCH_MAX`).
+pub const LRES_RPC_ACCOUNTS_BATCH_MAX: u64 = 100
+/// Maximum cumulative response bytes for `POST /market/rpc/accounts` (matches `RPC_BATCH_RESPONSE_MAX`).
+pub const LRES_RPC_BATCH_RESPONSE_MAX: u64 = 12_000_000
+/// Sentinel used by `svm live` (`svm/results.blood`) for an unknown account balance.
+pub const LRES_NO_SUM: u64 = 0xffff_ffff_ffff_ffff
+
+priv const LRES_MARK: [u8; 5] = [0x42, 0x52, 0x45, 0x53, 1]
+priv const LRES_HEADER_LEN: u64 = 65
+priv const LRES_PREFIX_LEN: u64 = 16
+priv const LRES_MAX_RECORD_BYTES: u64 = 256 * 1024 * 1024
+
+// Exact Protosol / Agave 4.5.2 TransactionError codes from `svm/load.blood`.
+priv const LRES_TXERR_OK: u32 = 0u32
+priv const LRES_TXERR_ACCOUNT_LOADED_TWICE: u32 = 2u32
+priv const LRES_TXERR_ACCOUNT_NOT_FOUND: u32 = 3u32
+priv const LRES_TXERR_PROGRAM_ACCOUNT_NOT_FOUND: u32 = 4u32
+priv const LRES_TXERR_INSUFFICIENT_FUNDS_FOR_FEE: u32 = 5u32
+priv const LRES_TXERR_INVALID_ACCOUNT_FOR_FEE: u32 = 6u32
+priv const LRES_TXERR_BLOCKHASH_NOT_FOUND: u32 = 8u32
+priv const LRES_TXERR_INSTRUCTION_ERROR: u32 = 9u32
+priv const LRES_TXERR_SIGNATURE_FAILURE: u32 = 13u32
+priv const LRES_TXERR_INVALID_PROGRAM_FOR_EXECUTION: u32 = 14u32
+priv const LRES_TXERR_SANITIZE_FAILURE: u32 = 15u32
+priv const LRES_TXERR_UNSUPPORTED_VERSION: u32 = 19u32
+priv const LRES_TXERR_TOO_MANY_ACCOUNT_LOCKS: u32 = 23u32
+priv const LRES_TXERR_ALT_NOT_FOUND: u32 = 24u32
+priv const LRES_TXERR_ALT_INVALID_OWNER: u32 = 25u32
+priv const LRES_TXERR_ALT_INVALID_DATA: u32 = 26u32
+priv const LRES_TXERR_ALT_INVALID_INDEX: u32 = 27u32
+priv const LRES_TXERR_DUPLICATE_INSTRUCTION: u32 = 31u32
+priv const LRES_TXERR_INSUFFICIENT_FUNDS_FOR_RENT: u32 = 32u32
+priv const LRES_TXERR_MAX_LOADED_DATA_EXCEEDED: u32 = 33u32
+priv const LRES_TXERR_INVALID_LOADED_DATA_LIMIT: u32 = 34u32
+priv const LRES_TXERR_UNBALANCED_TRANSACTION: u32 = 37u32
+
+// ---------------------------------------------------------------------------
+// 1. Wire Signature Extraction & Strict Error -> Refusal Mapping
+// ---------------------------------------------------------------------------
+
+/// Extracts the primary 64-byte Ed25519 signature from a raw Solana wire transaction,
+/// supporting Legacy, V0 (`0x80` message header), and SIMD-0385 V1 (`0x81` trailing signatures).
+/// Returns `[0u8; 64]` if `raw` is malformed or carries no signatures.
+pub fn lres_tx_seal(raw: [u8]) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    if raw.len() < 65 { return out }
+    let first = raw[0]
+    let from: u64 = if first == 0x81u8 {
+        let signers = raw[1].to_u64()
+        if signers == 0 || signers > 12 { return out }
+        let sig_bytes = signers * 64
+        if raw.len() < sig_bytes + 2 { return out }
+        raw.len() - sig_bytes
+    } else if first > 0u8 && first <= 0x7fu8 {
+        let sig_bytes = first.to_u64() * 64
+        if raw.len() < 1 + sig_bytes { return out }
+        1u64
+    } else {
+        return out
+    }
+    if from + 64 > raw.len() { return out }
+    let i: u64 = 0
+    while i < 64 {
+        out[i] = raw[from + i]
+        i += 1
+    }
+    out
+}
+
+/// Converts Agave 4.5.2 / protosol `(instruction_error, custom_error)` codes back into internal `Wrong`
+/// (exact inverse of `wrong_to_protosol_code` in `svm/load.blood`).
+pub fn lres_protosol_to_wrong(ix_err: u32, custom_err: u32) -> Option<Wrong> {
+    if ix_err == 0u32 { return .None }
+    if ix_err == 26u32 { return .Some(custom(custom_err)) }
+    if ix_err == 45u32 { return .Some(Wrong { number: 52u8, code: 0u32 }) }
+    if ix_err >= 1u32 && ix_err <= 25u32 {
+        return .Some(Wrong { number: (ix_err - 1u32).to_u8(), code: 0u32 })
+    }
+    if ix_err >= 27u32 && ix_err <= 44u32 {
+        return .Some(Wrong { number: (ix_err - 2u32).to_u8(), code: 0u32 })
+    }
+    if ix_err >= 46u32 && ix_err <= 54u32 {
+        return .Some(Wrong { number: (ix_err - 3u32).to_u8(), code: 0u32 })
+    }
+    .Some(Wrong { number: 0u8, code: 0u32 })
+}
+
+/// Maps strict execution error outputs `(txn_error, ix_index, wrong)` from `svm/load.blood`
+/// to the exact `Refusal` variant so `rpc_push_refusal` emits byte-for-byte identical JSON to `svm live`.
+pub fn lres_strict_error_to_refusal(txn_error: u32, ix_index: u32, wrong: Option<Wrong>) -> Option<Refusal> {
+    match txn_error {
+        LRES_TXERR_OK => .None,
+        LRES_TXERR_ACCOUNT_LOADED_TWICE => .Some(LOADED_TWICE),
+        LRES_TXERR_ACCOUNT_NOT_FOUND => .Some(NO_PAYER),
+        LRES_TXERR_PROGRAM_ACCOUNT_NOT_FOUND => .Some(PROGRAM_MISSING),
+        LRES_TXERR_INSUFFICIENT_FUNDS_FOR_FEE => .Some(FEE_TOO_HIGH),
+        LRES_TXERR_INVALID_ACCOUNT_FOR_FEE => .Some(BAD_PAYER),
+        LRES_TXERR_BLOCKHASH_NOT_FOUND => .Some(Refusal.Transaction { number: 7u8 }),
+        LRES_TXERR_INSTRUCTION_ERROR => .Some(Refusal.Instruction {
+            index: ix_index.to_u64(),
+            why: wrong ?? Wrong { number: 0u8, code: 0u32 },
+        }),
+        LRES_TXERR_SIGNATURE_FAILURE => .Some(Refusal.Transaction { number: 11u8 }),
+        LRES_TXERR_INVALID_PROGRAM_FOR_EXECUTION => .Some(NOT_A_PROGRAM),
+        LRES_TXERR_SANITIZE_FAILURE => .Some(MALFORMED),
+        LRES_TXERR_UNSUPPORTED_VERSION => .Some(Refusal.Transaction { number: 17u8 }),
+        LRES_TXERR_TOO_MANY_ACCOUNT_LOCKS => .Some(TOO_MANY_LOCKS),
+        LRES_TXERR_ALT_NOT_FOUND => .Some(TABLE_MISSING),
+        LRES_TXERR_ALT_INVALID_OWNER => .Some(TABLE_OWNER),
+        LRES_TXERR_ALT_INVALID_DATA => .Some(TABLE_DATA),
+        LRES_TXERR_ALT_INVALID_INDEX => .Some(TABLE_INDEX),
+        LRES_TXERR_DUPLICATE_INSTRUCTION => .Some(Refusal.TwoSettings { index: ix_index.to_u64() }),
+        LRES_TXERR_INSUFFICIENT_FUNDS_FOR_RENT => .Some(Refusal.Rent { index: ix_index.to_u64() }),
+        LRES_TXERR_MAX_LOADED_DATA_EXCEEDED => .Some(LOADED_TOO_MUCH),
+        LRES_TXERR_INVALID_LOADED_DATA_LIMIT => .Some(BAD_LIMIT),
+        LRES_TXERR_UNBALANCED_TRANSACTION => .Some(Refusal.Transaction { number: 35u8 }),
+        _ => .Some(Refusal.Unknown),
+    }
+}
+
+/// Renders a `Refusal` using `svm/state_rpc.blood`'s canonical `rpc_push_refusal`.
+pub fn lres_refusal_json(r: Refusal) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    rpc_push_refusal(mut out, r)
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Parallel-Safe Per-Transaction & Per-Block `BRES` v1 Encoder
+// ---------------------------------------------------------------------------
+
+/// Pre- or post-transaction balance and SPL Token / Token-2022 holding state for one key.
+@derive(Copy, Eq)
+pub struct LresAccountStood {
+    lamports: u64
+    purse: Option<(Key, Key, u64)>
+    newer: bool
+}
+
+/// Pre-transaction account snapshot captured BEFORE fee deduction and instruction execution.
+pub struct LresTxPre {
+    keys: Vec<Key>
+    stood: Vec<LresAccountStood>
+}
+
+priv fn lres_empty_stood() -> LresAccountStood {
+    LresAccountStood { lamports: 0u64, purse: .None, newer: false }
+}
+
+/// Extracts `LresAccountStood` from an `Account` (`lamports == 0` is treated as closed/empty).
+pub fn lres_account_stood(acc: view Account) -> LresAccountStood {
+    if acc.lamports == 0 {
+        return lres_empty_stood()
+    }
+    LresAccountStood {
+        lamports: acc.lamports,
+        purse: read_holding(acc.owner, acc.data),
+        newer: acc.owner == TOKEN_2022,
+    }
+}
+
+priv fn lres_held_stood(h: view Held) -> LresAccountStood {
+    if h.lamports == 0 {
+        return lres_empty_stood()
+    }
+    LresAccountStood {
+        lamports: h.lamports,
+        purse: read_holding(h.owner, h.data),
+        newer: h.owner == TOKEN_2022,
+    }
+}
+
+priv fn lres_find_acc(list: [(Key, Account)], target: Key) -> u64 {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].0 == target { return i }
+        i += 1
+    }
+    NO_PLACE
+}
+
+/// Captures `LresTxPre` for `keys` from `overrides` (DAG predecessor writes) layered over
+/// immutable `store`, BEFORE fee deduction. Never emits `NO_SUM`: absent accounts and
+/// `INSTRUCTIONS` are recorded as `0` lamports with no token holding.
+/// Returns an empty `LresTxPre` when `keys.len() > 255` (matching `Results.after`).
+pub fn lres_capture_tx_pre(store: Store, overrides: [(Key, Account)], keys: [Key]) -> LresTxPre {
+    let n = keys.len()
+    if n > 255 {
+        return LresTxPre { keys: [], stood: [] }
+    }
+    let out_keys: Vec<Key> = Vec.with_capacity(n)
+    let out_stood: Vec<LresAccountStood> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let k = keys[i]
+        out_keys.push(k)
+        if k == INSTRUCTIONS {
+            out_stood.push(lres_empty_stood())
+        } else {
+            let ov = lres_find_acc(overrides, k)
+            if ov != NO_PLACE {
+                out_stood.push(lres_account_stood(overrides[ov].1))
+            } else {
+                let place = store.place(k)
+                if place != NO_PLACE {
+                    out_stood.push(lres_account_stood(store.kept[place].account))
+                } else {
+                    out_stood.push(lres_empty_stood())
+                }
+            }
+        }
+        i += 1
+    }
+    LresTxPre { keys: move out_keys, stood: move out_stood }
+}
+
+priv fn lres_is_coin_bytes(owner: Key, data: [u8]) -> bool {
+    (owner == TOKEN && data.len() == 82)
+        || (owner == TOKEN_2022 && (data.len() == 82 || (data.len() > 165 && data[165] == 1u8)))
+}
+
+/// Resolves mint decimals matching `coin_digits` in `svm/results.blood`:
+/// `9` for `WRAPPED`, `data[44]` for a live SPL Token / Token-2022 mint, `255` otherwise.
+/// Checks post-tx writable `held` (when succeeded), then `overrides`, then `store` so newly
+/// created mints resolve accurately while staying immune to read-only `skip_clone`.
+priv fn lres_coin_digits(
+    store: Store,
+    overrides: [(Key, Account)],
+    post_held: [Held],
+    succeeded: bool,
+    mint: Key,
+) -> u8 {
+    if mint == WRAPPED { return 9u8 }
+    if succeeded {
+        let hi: u64 = 0
+        while hi < post_held.len() {
+            if post_held[hi].key == mint && post_held[hi].writable {
+                if post_held[hi].lamports > 0 && lres_is_coin_bytes(post_held[hi].owner, post_held[hi].data) {
+                    return post_held[hi].data[44]
+                }
+                return 255u8
+            }
+            hi += 1
+        }
+    }
+    let ov = lres_find_acc(overrides, mint)
+    if ov != NO_PLACE {
+        let acc: view Account = overrides[ov].1
+        if acc.lamports > 0 && acc.is_coin() { return acc.data[44] }
+        return 255u8
+    }
+    let place = store.place(mint)
+    if place == NO_PLACE { return 255u8 }
+    let acc: view Account = store.kept[place].account
+    if acc.lamports == 0 || !acc.is_coin() { return 255u8 }
+    acc.data[44]
+}
+
+priv fn lres_push_purse(
+    mut out: Vec<u8>,
+    store: Store,
+    overrides: [(Key, Account)],
+    post_held: [Held],
+    succeeded: bool,
+    at: u64,
+    i: u64,
+    times: u8,
+    newer: bool,
+    had: (Key, Key, u64),
+    has: u64,
+) {
+    if out[at] == 255u8 { return }
+    out[at] += 1u8
+    out.push(i.to_u8())
+    out.push(if newer { times | 4u8 } else { times })
+    out.push(lres_coin_digits(store, overrides, post_held, succeeded, had.0))
+    out.push_bytes(had.0.bytes)
+    out.push_bytes(had.1.bytes)
+    out.push_u64_le(had.2)
+    out.push_u64_le(has)
+}
+
+/// Core byte-for-byte `Results.after` per-transaction serializer shared by strict parallel workers
+/// and settled-store tests.
+priv fn lres_encode_tx_bytes(
+    store: Store,
+    overrides: [(Key, Account)],
+    post_held: [Held],
+    succeeded: bool,
+    pre: view LresTxPre,
+    post: [LresAccountStood],
+    seal: [u8; 64],
+    refusal: Option<Refusal>,
+    units: u64,
+    fee: u64,
+    traced: [u8],
+    log: [u8],
+    ends: [u32],
+) -> Vec<u8> {
+    let n = pre.keys.len()
+    if n == 0 || n > 255 || pre.stood.len() != n || post.len() != n {
+        return []
+    }
+    let why = std.bytes.Bytes.with_capacity(64)
+    if refusal is .Some(one) { rpc_push_refusal(mut why, one) }
+
+    let cap = 96 + why.len() + n * 16 + traced.len() + log.len() + ends.len() * 2
+    let out = Vec.with_capacity_u8(cap)
+    out.push_bytes(seal)
+    out.push(if refusal is .Some { 2u8 } else { 1u8 })
+    out.push(if traced.len() > 0 { 3u8 } else { 0u8 })
+    out.push_u16_le(why.len().to_u16())
+    out.push_bytes(why.view_of())
+    out.push_u64_le(units)
+    out.push_u64_le(fee)
+    out.push(n.to_u8())
+
+    let i: u64 = 0
+    while i < n {
+        out.push_u64_le(pre.stood[i].lamports)
+        i += 1
+    }
+
+    let chg_at = out.len()
+    out.push(0u8)
+    i = 0
+    while i < n {
+        if post[i].lamports != pre.stood[i].lamports {
+            out[chg_at] += 1u8
+            out.push(i.to_u8())
+            out.push_u64_le(post[i].lamports)
+        }
+        i += 1
+    }
+
+    let tok_at = out.len()
+    out.push(0u8)
+    i = 0
+    while i < n {
+        let had = pre.stood[i]
+        let has = post[i]
+        let matched_both = false
+        if had.purse is .Some(a) {
+            if has.purse is .Some(b) {
+                if a.0 == b.0 && a.1 == b.1 {
+                    lres_push_purse(mut out, store, overrides, post_held, succeeded, tok_at, i, 3u8, has.newer, a, b.2)
+                    matched_both = true
+                }
+            }
+            if !matched_both {
+                lres_push_purse(mut out, store, overrides, post_held, succeeded, tok_at, i, 1u8, had.newer, a, 0u64)
+            }
+        }
+        if !matched_both {
+            if has.purse is .Some(b) {
+                lres_push_purse(mut out, store, overrides, post_held, succeeded, tok_at, i, 2u8, has.newer, (b.0, b.1, 0u64), b.2)
+            }
+        }
+        i += 1
+    }
+
+    if traced.len() > 0 {
+        out.push_bytes(traced)
+    } else {
+        out.push_u32_le(0u32)
+    }
+
+    out.push_u16_le(ends.len().to_u16())
+    let from: u64 = 0
+    for end_u32 in ends {
+        let end = std.num.min(end_u32.to_u64(), log.len())
+        if end >= from {
+            let line_len = end - from
+            out.push_u16_le(line_len.to_u16())
+            out.push_bytes(log[from..end])
+        } else {
+            out.push_u16_le(0u16)
+        }
+        from = end + 1
+    }
+    out
+}
+
+/// Pure, lock-free per-transaction `BRES` v1 encoder designed to run inside parallel Sealevel
+/// worker threads (`execute_tx_strict_with_overrides`).
+///
+/// - When `refusal is .None` (succeeded): reads writable post-state from `post_held` and reuses
+///   `pre.stood[i]` for read-only accounts (immune to `skip_clone` optimization on read-only data).
+/// - When `refusal is .Some(_)` (failed or fees-only): overlays `rollback_writes` (fee payer +
+///   optional durable nonce) on top of `pre.stood`, matching exact Solana rollback semantics.
+/// - `fee` must be the total transaction fee (`base_fee + priority_fee`).
+/// - Returns empty `Vec<u8>` if `pre.keys.len() > 255`.
+pub fn lres_encode_strict_tx(
+    store: Store,
+    overrides: [(Key, Account)],
+    pre: view LresTxPre,
+    post_held: [Held],
+    rollback_writes: [(Key, Account)],
+    seal: [u8; 64],
+    refusal: Option<Refusal>,
+    units: u64,
+    fee: u64,
+    traced: [u8],
+    log: [u8],
+    ends: [u32],
+) -> Vec<u8> {
+    let n = pre.keys.len()
+    if n == 0 || n > 255 || pre.stood.len() != n {
+        return []
+    }
+    let succeeded = refusal is .None
+    let post: Vec<LresAccountStood> = Vec.with_capacity(n)
+    let i: u64 = 0
+    if succeeded {
+        let have_held = post_held.len() == n
+        while i < n {
+            if have_held && post_held[i].writable && pre.keys[i] != INSTRUCTIONS {
+                post.push(lres_held_stood(post_held[i]))
+            } else {
+                post.push(pre.stood[i])
+            }
+            i += 1
+        }
+    } else {
+        while i < n {
+            let rb = lres_find_acc(rollback_writes, pre.keys[i])
+            if rb != NO_PLACE {
+                post.push(lres_account_stood(rollback_writes[rb].1))
+            } else {
+                post.push(pre.stood[i])
+            }
+            i += 1
+        }
+    }
+    lres_encode_tx_bytes(store, overrides, post_held, succeeded, pre, post, seal, refusal, units, fee, traced, log, ends)
+}
+
+/// Convenience per-transaction encoder when post-tx account state has already been settled into `store`
+/// (e.g. sequential execution or direct parity verification against `Results.after`).
+pub fn lres_encode_settled_tx(
+    store: Store,
+    pre: view LresTxPre,
+    seal: [u8; 64],
+    refusal: Option<Refusal>,
+    units: u64,
+    fee: u64,
+    traced: [u8],
+    log: [u8],
+    ends: [u32],
+) -> Vec<u8> {
+    let n = pre.keys.len()
+    if n == 0 || n > 255 || pre.stood.len() != n {
+        return []
+    }
+    let post: Vec<LresAccountStood> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let k = pre.keys[i]
+        if k == INSTRUCTIONS {
+            post.push(lres_empty_stood())
+        } else {
+            let place = store.place(k)
+            if place != NO_PLACE {
+                post.push(lres_account_stood(store.kept[place].account))
+            } else {
+                post.push(lres_empty_stood())
+            }
+        }
+        i += 1
+    }
+    let empty_ov: Vec<(Key, Account)> = []
+    let empty_held: Vec<Held> = []
+    lres_encode_tx_bytes(store, empty_ov, empty_held, false, pre, post, seal, refusal, units, fee, traced, log, ends)
+}
+
+/// Assembles a complete `BRES` v1 block payload (without the 16-byte `[checked, wrong_from]` prefix)
+/// from per-transaction encoded entries in exact block order.
+/// `block_hash` is the block's `last_blockhash` (matching `Results.end(last, ...)` and `results.bin`).
+pub fn lres_assemble_block_bres(
+    slot: u64,
+    parent: u64,
+    block_hash: [u8; 32],
+    made_ms: u64,
+    tx_entries: [Vec<u8>],
+) -> Vec<u8> {
+    let count: u32 = 0u32
+    let body_bytes: u64 = 0u64
+    for entry in tx_entries {
+        if entry.len() > 0 {
+            count += 1u32
+            body_bytes += entry.len()
+        }
+    }
+    let out = Vec.with_capacity_u8(LRES_HEADER_LEN + body_bytes)
+    out.push_bytes(LRES_MARK)
+    out.push_u64_le(slot)
+    out.push_u64_le(parent)
+    out.push_bytes(block_hash)
+    out.push_u64_le(made_ms)
+    out.push_u32_le(count)
+    for entry in tx_entries {
+        if entry.len() > 0 {
+            out.push_bytes(entry)
+        }
+    }
+    out
+}
+
+/// Prepends the 16-byte `[last_finished_slot: u64 LE, wrong_from: u64 LE]` header to a `BRES` payload.
+pub fn lres_wrap_bres_page(last_finished_slot: u64, wrong_from: u64, bres_payload: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(LRES_PREFIX_LEN + bres_payload.len())
+    out.push_u64_le(last_finished_slot)
+    out.push_u64_le(wrong_from)
+    out.push_bytes(bres_payload)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 3. Idle-Gated 512 MB Ring Buffer (`LreResultsRing`)
+// ---------------------------------------------------------------------------
+
+priv struct LresRingEntry {
+    slot: u64
+    bres: Vec<u8>
+}
+
+/// Bounded in-memory ring of finished `BRES` v1 blocks with a 10-minute idle recording gate.
+pub struct LreResultsRing {
+    last_asked_ns: u64 = 0
+    max_bytes: u64 = LRES_DEFAULT_MAX_BYTES
+    kept_bytes: u64 = 0
+    entries: Vec<LresRingEntry> = []
+}
+
+pub fn LreResultsRing.new(max_bytes: u64 = LRES_DEFAULT_MAX_BYTES) -> LreResultsRing {
+    LreResultsRing {
+        last_asked_ns: 0u64,
+        max_bytes,
+        kept_bytes: 0u64,
+        entries: [],
+    }
+}
+
+/// True only while someone has queried `/market/results/` within the last 10 minutes.
+pub fn LreResultsRing.is_active(r: LreResultsRing, now_ns: u64) -> bool {
+    r.last_asked_ns > 0 && now_ns < r.last_asked_ns.saturating_add(LRES_ACTIVE_WINDOW_NS)
+}
+
+/// Records a fresh `/market/results/` request timestamp, activating recording for 10 minutes.
+pub fn LreResultsRing.touch(mut r: LreResultsRing, now_ns: u64) {
+    if now_ns > r.last_asked_ns {
+        r.last_asked_ns = now_ns
+    }
+}
+
+/// Clears all buffered blocks while preserving `last_asked_ns` and `max_bytes`.
+pub fn LreResultsRing.clear(mut r: LreResultsRing) {
+    r.entries.clear()
+    r.kept_bytes = 0u64
+}
+
+pub fn LreResultsRing.len(r: LreResultsRing) -> u64 {
+    r.entries.len()
+}
+
+pub fn LreResultsRing.kept_bytes(r: LreResultsRing) -> u64 {
+    r.kept_bytes
+}
+
+/// Appends one finished block's `BRES` v1 payload, evicting the oldest blocks whenever total
+/// retained bytes exceed `r.max_bytes` while always keeping at least the newest block.
+pub fn LreResultsRing.push(mut r: LreResultsRing, slot: u64, move bres_payload: Vec<u8>) {
+    let added = bres_payload.len()
+    if !r.entries.is_empty() && r.entries[r.entries.len() - 1].slot == slot {
+        let last_idx = r.entries.len() - 1
+        let prev_len = r.entries[last_idx].bres.len()
+        r.kept_bytes = r.kept_bytes.saturating_sub(prev_len).saturating_add(added)
+        r.entries[last_idx].bres = move bres_payload
+    } else {
+        r.kept_bytes = r.kept_bytes.saturating_add(added)
+        r.entries.push(LresRingEntry { slot, bres: move bres_payload })
+    }
+    while r.kept_bytes > r.max_bytes && r.entries.len() > 1 {
+        let .Some(old) = r.entries.try_remove(0) else { break }
+        r.kept_bytes = r.kept_bytes.saturating_sub(old.bres.len())
+    }
+}
+
+/// Returns the first finished block strictly behind `after_slot` (`block.slot > after_slot`),
+/// prefixed with `[last_finished_slot: u64 LE, 0u64 LE]`, or `.None` if none is available yet.
+pub fn LreResultsRing.page_after(r: LreResultsRing, after_slot: u64, last_finished_slot: u64) -> Option<Vec<u8>> {
+    let i: u64 = 0
+    while i < r.entries.len() {
+        if r.entries[i].slot > after_slot {
+            return .Some(lres_wrap_bres_page(last_finished_slot, 0u64, r.entries[i].bres))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parses `<slot>` out of `GET /market/results/<slot>` (ignoring optional `?query`).
+pub fn lres_parse_results_slot(path: [u8]) -> Option<u64> {
+    if !path.starts_with(RESULTS_PATH) { return .None }
+    let rest = path[RESULTS_PATH.len()..]
+    let end = std.bytes.find_byte(rest, 0, rest.len(), '?')
+    exp_parse_u64(rest[0..end])
+}
+
+// ---------------------------------------------------------------------------
+// 4. `POST /market/rpc/accounts` (`bankHashVerified: true`, Byte-for-Byte Parity)
+// ---------------------------------------------------------------------------
+
+priv fn lres_is_rpc_sep(b: u8) -> bool {
+    b == '\n' || b == '\r' || b == ',' || b == ' ' || b == '\t'
+}
+
+priv fn lres_push_unknown_rpc_account(mut out: std.bytes.Bytes, slot: u64) {
+    out.push_str("{\"slot\":")
+    out.push_u64(slot)
+    out.push_str(",\"known\":false,\"sure\":false,\"bankHashVerified\":true,\"stale\":false,\"changedSlot\":0,\"account\":null}")
+}
+
+priv fn lres_push_mirror_rpc_account(
+    mut out: std.bytes.Bytes,
+    slot: u64,
+    ent: view LreMirrorEntry,
+    rpc_data_max: u64,
+) {
+    let cs = ent.changed_slot ?? 0u64
+    out.push_str("{\"slot\":")
+    out.push_u64(slot)
+
+    let .Some(acc) = ent.account else {
+        out.push_str(",\"known\":true,\"sure\":true,\"bankHashVerified\":true,\"stale\":false,\"changedSlot\":")
+        out.push_u64(cs)
+        out.push_str(",\"account\":null}")
+        return
+    }
+    if acc.lamports == 0 {
+        out.push_str(",\"known\":true,\"sure\":true,\"bankHashVerified\":true,\"stale\":false,\"changedSlot\":")
+        out.push_u64(cs)
+        out.push_str(",\"account\":null}")
+        return
+    }
+
+    let est_b64 = (acc.data.len() + 2) / 3 * 4
+    let over_batch = out.len() + est_b64 + 512 > LRES_RPC_BATCH_RESPONSE_MAX
+    if acc.data.len() > rpc_data_max || over_batch {
+        out.push_str(",\"known\":true,\"sure\":false,\"bankHashVerified\":true,\"stale\":false,\"truncated\":true,\"changedSlot\":")
+        out.push_u64(cs)
+        out.push_str(",\"account\":null}")
+        return
+    }
+
+    out.push_str(",\"known\":true,\"sure\":true,\"bankHashVerified\":true,\"stale\":false,\"changedSlot\":")
+    out.push_u64(cs)
+    out.push_str(",\"account\":{\"lamports\":")
+    out.push_u64(acc.lamports)
+    out.push_str(",\"owner\":")
+    page_quoted(mut out, acc.owner.text())
+    out.push_str(",\"executable\":")
+    exp_push_bool(mut out, acc.executable)
+    out.push_str(",\"space\":")
+    out.push_u64(acc.data.len())
+    out.push_str(",\"dataBase64\":\"")
+    if acc.data.len() > 0 { out.push_str(std.enc.base64_str(acc.data, .Standard)) }
+    out.push_str("\"}}")
+}
+
+/// `POST /market/rpc/accounts`: serves up to 100 base58 addresses separated by `\n`, `\r`, `,`, `' '`,
+/// or `'\t'` from the replay HTTP server's finished-block `mirror`, producing output **byte-for-byte
+/// identical** to `page_rpc_accounts_batch_verified(..., bank_hash_verified = true)` in `svm/state_rpc.blood`.
+pub fn lres_page_rpc_accounts_verified(
+    slot: u64,
+    body: [u8],
+    mirror: view std.SecureMap<Key, LreMirrorEntry>,
+    rpc_data_max: u64 = LRES_RPC_DATA_MAX_DEFAULT,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4_096)
+    out.push_str("{\"slot\":")
+    out.push_u64(slot)
+    out.push_str(",\"bankHashVerified\":true,\"accounts\":[")
+
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < body.len() && count < LRES_RPC_ACCOUNTS_BATCH_MAX {
+        while i < body.len() && lres_is_rpc_sep(body[i]) { i += 1 }
+        if i >= body.len() { break }
+        let start = i
+        while i < body.len() && !lres_is_rpc_sep(body[i]) { i += 1 }
+        if count > 0 { out.push_byte(',') }
+        match page_key(body[start..i]) {
+            .Some(addr) => match mirror.get_view(addr) {
+                .Some(ent) => lres_push_mirror_rpc_account(mut out, slot, ent, rpc_data_max),
+                .None => lres_push_unknown_rpc_account(mut out, slot),
+            },
+            .None => lres_push_unknown_rpc_account(mut out, slot),
+        }
+        count += 1
+    }
+
+    out.push_str("]}")
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// 5. `results.bin` / `BRES` v1 Decoder & Byte-for-Byte Comparator
+// ---------------------------------------------------------------------------
+
+/// One decoded SPL Token / Token-2022 entry inside a `BRES` v1 transaction record.
+@derive(Copy, Eq)
+pub struct LresDecodedToken {
+    index: u8
+    flags: u8
+    decimals: u8
+    mint: Key
+    owner: Key
+    pre_amount: u64
+    post_amount: u64
+}
+
+/// One decoded inner CPI instruction inside a `BRES` v1 transaction record.
+@derive(Eq)
+pub struct LresDecodedInner {
+    top_ix: u8
+    depth: u8
+    program: u8
+    accounts: Vec<u8>
+    data: Vec<u8>
+}
+
+/// One decoded transaction record from a `BRES` v1 page.
+pub struct LresDecodedTx {
+    seal: [u8; 64]
+    status: u8
+    flags: u8
+    why: Vec<u8>
+    units: u64
+    fee: u64
+    pre_lamports: Vec<u64>
+    post_changes: Vec<(u8, u64)>
+    tokens: Vec<LresDecodedToken>
+    inner_calls: Vec<LresDecodedInner>
+    return_program: Option<Key>
+    return_data: Vec<u8>
+    traced_raw: Vec<u8>
+    logs: Vec<Vec<u8>>
+    raw_bytes: Vec<u8>
+}
+
+/// One decoded `/market/results/<slot>` page (`[checked_slot, wrong_from, BRES...]`).
+pub struct LresDecodedBlock {
+    checked_slot: u64
+    wrong_from: u64
+    slot: u64
+    parent: u64
+    hash: [u8; 32]
+    made_ms: u64
+    txs: Vec<LresDecodedTx>
+}
+
+/// Field-level difference reported when comparing one transaction in `ours` vs `engine` (`results.bin`).
+pub struct LresTxFieldDiff {
+    seal: [u8; 64]
+    ours_index: u64
+    engine_index: u64
+    /// True when the ONLY difference is `engine` emitting `NO_SUM` (`0xffff_ffff_ffff_ffff`)
+    /// where `ours` emits `0` (e.g. `Sysvar1nstructions` not stored in `svm live`'s `Store`).
+    no_sum_only: bool
+    fields: Vec<str>
+    detail: str
+}
+
+/// Block-level comparison result produced by `lres_compare_bres_blocks`.
+pub struct LresBlockDiff {
+    slot: u64
+    header_match: bool
+    header_detail: str
+    ours_tx_count: u64
+    engine_tx_count: u64
+    matched_txs: u64
+    exact_byte_matches: u64
+    no_sum_only_diffs: u64
+    missing_in_ours: u64
+    extra_in_ours: u64
+    diffs: Vec<LresTxFieldDiff>
+}
+
+pub fn LresBlockDiff.is_exact(d: view LresBlockDiff) -> bool {
+    d.header_match && d.missing_in_ours == 0 && d.diffs.is_empty()
+}
+
+pub fn LresBlockDiff.is_clean_ignoring_no_sum(d: view LresBlockDiff) -> bool {
+    d.header_match && d.missing_in_ours == 0 && d.diffs.len() == d.no_sum_only_diffs
+}
+
+priv fn lres_bytes32_at(slice: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        out[i] = slice[at + i]
+        i += 1
+    }
+    out
+}
+
+priv fn lres_bytes64_at(slice: [u8], at: u64) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    let i: u64 = 0
+    while i < 64 {
+        out[i] = slice[at + i]
+        i += 1
+    }
+    out
+}
+
+/// Decodes one complete `/market/results/<slot>` page (`[checked_slot: u64 LE, wrong_from: u64 LE, BRES...]`),
+/// matching both live HTTP replies and each length-prefixed record in `cases/488159554/results.bin`.
+pub fn lres_decode_bres_page(page: [u8]) -> Result<LresDecodedBlock, str> {
+    if page.len() < LRES_PREFIX_LEN + LRES_HEADER_LEN {
+        return .Err("BRES page too short (${page.len()} bytes)")
+    }
+    let r = std.bytes.Reader.new(page)
+    let .Some(checked_slot) = r.u64_le() else { return .Err("truncated checked_slot") }
+    let .Some(wrong_from) = r.u64_le() else { return .Err("truncated wrong_from") }
+    let .Some(mark) = r.take(5) else { return .Err("truncated BRES header mark") }
+    if !std.bytes.eq(mark, LRES_MARK) {
+        return .Err("bad BRES magic or version")
+    }
+    let .Some(slot) = r.u64_le() else { return .Err("truncated slot") }
+    let .Some(parent) = r.u64_le() else { return .Err("truncated parent") }
+    let .Some(hash_raw) = r.take(32) else { return .Err("truncated block hash") }
+    let hash = lres_bytes32_at(hash_raw, 0)
+    let .Some(made_ms) = r.u64_le() else { return .Err("truncated made_ms") }
+    let .Some(tx_count_u32) = r.u32_le() else { return .Err("truncated tx_count") }
+    let tx_count = tx_count_u32.to_u64()
+
+    let txs: Vec<LresDecodedTx> = Vec.with_capacity(tx_count)
+    let ti: u64 = 0
+    while ti < tx_count {
+        let tx_start = r.pos()
+        let .Some(seal_raw) = r.take(64) else { return .Err("tx $ti: truncated seal") }
+        let seal = lres_bytes64_at(seal_raw, 0)
+        let .Some(status) = r.u8() else { return .Err("tx $ti: truncated status") }
+        let .Some(flags) = r.u8() else { return .Err("tx $ti: truncated flags") }
+        let .Some(why_len_u16) = r.u16_le() else { return .Err("tx $ti: truncated why_len") }
+        let .Some(why_slice) = r.take(why_len_u16.to_u64()) else { return .Err("tx $ti: truncated why bytes") }
+        let why = why_slice.to_vec()
+        let .Some(units) = r.u64_le() else { return .Err("tx $ti: truncated units") }
+        let .Some(fee) = r.u64_le() else { return .Err("tx $ti: truncated fee") }
+
+        let .Some(nk_u8) = r.u8() else { return .Err("tx $ti: truncated num_keys") }
+        let nk = nk_u8.to_u64()
+        let pre_lamports: Vec<u64> = Vec.with_capacity(nk)
+        let ki: u64 = 0
+        while ki < nk {
+            let .Some(lam) = r.u64_le() else { return .Err("tx $ti: truncated pre_lamports[$ki]") }
+            pre_lamports.push(lam)
+            ki += 1
+        }
+
+        let .Some(nc_u8) = r.u8() else { return .Err("tx $ti: truncated num_changed_lamports") }
+        let nc = nc_u8.to_u64()
+        let post_changes: Vec<(u8, u64)> = Vec.with_capacity(nc)
+        let ci: u64 = 0
+        while ci < nc {
+            let .Some(idx) = r.u8() else { return .Err("tx $ti: truncated post_changes[$ci].idx") }
+            if idx.to_u64() >= nk { return .Err("tx $ti: post_changes[$ci].idx ($idx) >= num_keys ($nk)") }
+            let .Some(lam) = r.u64_le() else { return .Err("tx $ti: truncated post_changes[$ci].lamports") }
+            post_changes.push((idx, lam))
+            ci += 1
+        }
+
+        let .Some(nt_u8) = r.u8() else { return .Err("tx $ti: truncated num_token_entries") }
+        let nt = nt_u8.to_u64()
+        let tokens: Vec<LresDecodedToken> = Vec.with_capacity(nt)
+        let tok_i: u64 = 0
+        while tok_i < nt {
+            let .Some(t_idx) = r.u8() else { return .Err("tx $ti: truncated token[$tok_i].idx") }
+            if t_idx.to_u64() >= nk { return .Err("tx $ti: token[$tok_i].idx ($t_idx) >= num_keys ($nk)") }
+            let .Some(t_flags) = r.u8() else { return .Err("tx $ti: truncated token[$tok_i].flags") }
+            let .Some(t_dec) = r.u8() else { return .Err("tx $ti: truncated token[$tok_i].decimals") }
+            let .Some(mint_raw) = r.take(32) else { return .Err("tx $ti: truncated token[$tok_i].mint") }
+            let .Some(owner_raw) = r.take(32) else { return .Err("tx $ti: truncated token[$tok_i].owner") }
+            let .Some(pre_amt) = r.u64_le() else { return .Err("tx $ti: truncated token[$tok_i].pre_amount") }
+            let .Some(post_amt) = r.u64_le() else { return .Err("tx $ti: truncated token[$tok_i].post_amount") }
+            tokens.push(LresDecodedToken {
+                index: t_idx,
+                flags: t_flags,
+                decimals: t_dec,
+                mint: key_at(mint_raw, 0),
+                owner: key_at(owner_raw, 0),
+                pre_amount: pre_amt,
+                post_amount: post_amt,
+            })
+            tok_i += 1
+        }
+
+        let traced_start = r.pos()
+        let .Some(ic_u16) = r.u16_le() else { return .Err("tx $ti: truncated inner_count") }
+        let ic = ic_u16.to_u64()
+        let inner_calls: Vec<LresDecodedInner> = Vec.with_capacity(ic)
+        let ii: u64 = 0
+        while ii < ic {
+            let .Some(top_ix) = r.u8() else { return .Err("tx $ti: truncated inner[$ii].top_ix") }
+            let .Some(depth) = r.u8() else { return .Err("tx $ti: truncated inner[$ii].depth") }
+            let .Some(program) = r.u8() else { return .Err("tx $ti: truncated inner[$ii].program") }
+            let .Some(rc_u8) = r.u8() else { return .Err("tx $ti: truncated inner[$ii].roles_len") }
+            let .Some(accts_slice) = r.take(rc_u8.to_u64()) else { return .Err("tx $ti: truncated inner[$ii].roles") }
+            let .Some(dlen_u16) = r.u16_le() else { return .Err("tx $ti: truncated inner[$ii].data_len") }
+            let .Some(data_slice) = r.take(dlen_u16.to_u64()) else { return .Err("tx $ti: truncated inner[$ii].data") }
+            inner_calls.push(LresDecodedInner {
+                top_ix,
+                depth,
+                program,
+                accounts: accts_slice.to_vec(),
+                data: data_slice.to_vec(),
+            })
+            ii += 1
+        }
+        let .Some(ans_len_u16) = r.u16_le() else { return .Err("tx $ti: truncated return answer_len") }
+        let ans_len = ans_len_u16.to_u64()
+        let return_program: Option<Key> = .None
+        let return_data: Vec<u8> = []
+        if ans_len > 0 {
+            let .Some(ans_prog_raw) = r.take(32) else { return .Err("tx $ti: truncated return answerer") }
+            let .Some(ans_slice) = r.take(ans_len) else { return .Err("tx $ti: truncated return answer") }
+            return_program = .Some(key_at(ans_prog_raw, 0))
+            return_data = ans_slice.to_vec()
+        }
+        let traced_end = r.pos()
+        let traced_raw = page[traced_start..traced_end].to_vec()
+
+        let .Some(lc_u16) = r.u16_le() else { return .Err("tx $ti: truncated log_count") }
+        let lc = lc_u16.to_u64()
+        let logs: Vec<Vec<u8>> = Vec.with_capacity(lc)
+        let li: u64 = 0
+        while li < lc {
+            let .Some(ll_u16) = r.u16_le() else { return .Err("tx $ti: truncated log[$li].len") }
+            let .Some(l_slice) = r.take(ll_u16.to_u64()) else { return .Err("tx $ti: truncated log[$li].bytes") }
+            logs.push(l_slice.to_vec())
+            li += 1
+        }
+
+        let tx_end = r.pos()
+        txs.push(LresDecodedTx {
+            seal,
+            status,
+            flags,
+            why: move why,
+            units,
+            fee,
+            pre_lamports: move pre_lamports,
+            post_changes: move post_changes,
+            tokens: move tokens,
+            inner_calls: move inner_calls,
+            return_program,
+            return_data: move return_data,
+            traced_raw: move traced_raw,
+            logs: move logs,
+            raw_bytes: page[tx_start..tx_end].to_vec(),
+        })
+        ti += 1
+    }
+
+    if r.remaining() != 0 {
+        return .Err("trailing ${r.remaining()} bytes in BRES page for slot $slot")
+    }
+    .Ok(LresDecodedBlock {
+        checked_slot,
+        wrong_from,
+        slot,
+        parent,
+        hash,
+        made_ms,
+        txs: move txs,
+    })
+}
+
+/// Advances across one `u32 LE` length-prefixed record inside an in-memory `results.bin` slice,
+/// returning `.Ok(.Some((start, end)))` for the page payload slice.
+pub fn lres_next_results_bin_range(bytes: [u8], mut offset: u64) -> Result<Option<(u64, u64)>, str> {
+    if offset >= bytes.len() { return .Ok(.None) }
+    if bytes.len() - offset < 4 {
+        return .Err("truncated u32 record length at offset $offset")
+    }
+    let rec_len = std.bytes.load_u32_le(bytes, offset).to_u64()
+    if rec_len == 0 || rec_len > LRES_MAX_RECORD_BYTES {
+        return .Err("invalid record length $rec_len at offset $offset")
+    }
+    let start = offset + 4
+    if bytes.len() - start < rec_len {
+        return .Err("truncated record payload ($rec_len bytes) at offset $offset")
+    }
+    let end = start + rec_len
+    offset = end
+    .Ok(.Some((start, end)))
+}
+
+/// Streams up to `max_blocks` (`0` = all) length-prefixed `BRES` pages from a `results.bin` file
+/// without reading the entire file into RAM at once.
+pub fn lres_read_results_bin_file(path: str, max_blocks: u64 = 0) -> Result<Vec<Vec<u8>>, str> needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => move f,
+        .Err(err) => return .Err("open $path failed: ${err.kind}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let total_size = match (try std.sys.Fs.size(fd)) {
+        .Ok(sz) => sz,
+        .Err(err) => return .Err("stat $path failed: ${err.kind}"),
+    }
+    let pages: Vec<Vec<u8>> = []
+    let off: u64 = 0
+    while off < total_size && (max_blocks == 0 || pages.len() < max_blocks) {
+        if total_size - off < 4 {
+            return .Err("truncated u32 length header at offset $off in $path")
+        }
+        let hdr = match (try std.sys.Fs.read_exact_at(fd, off, 4)) {
+            .Ok(b) => move b,
+            .Err(err) => return .Err("read header at $off failed: ${err.kind}"),
+        }
+        let rec_len = std.bytes.load_u32_le(hdr, 0).to_u64()
+        if rec_len == 0 || rec_len > LRES_MAX_RECORD_BYTES || total_size - (off + 4) < rec_len {
+            return .Err("invalid or truncated record length $rec_len at offset $off in $path")
+        }
+        let page = match (try std.sys.Fs.read_exact_at(fd, off + 4, rec_len)) {
+            .Ok(b) => move b,
+            .Err(err) => return .Err("read record at $off ($rec_len bytes) failed: ${err.kind}"),
+        }
+        pages.push(move page)
+        off += 4 + rec_len
+    }
+    .Ok(move pages)
+}
+
+priv fn lres_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0x6c, 0x72, 0x65, 0x73, 0x5f, 0x63, 0x6d, 0x70, 0x5f, 0x62, 0x72, 0x65, 0x73, 0x5f, 0x76, 0x31])
+}
+
+priv fn lres_cmp_tx_fields(
+    ours: view LresDecodedTx,
+    eng: view LresDecodedTx,
+    ours_idx: u64,
+    eng_idx: u64,
+) -> LresTxFieldDiff {
+    let fields: Vec<str> = []
+    let parts: Vec<str> = []
+    let non_nosum_diff = false
+
+    if ours.status != eng.status {
+        fields.push("status")
+        parts.push("status ours=${ours.status} engine=${eng.status}")
+        non_nosum_diff = true
+    }
+    if ours.flags != eng.flags {
+        fields.push("flags")
+        parts.push("flags ours=${ours.flags} engine=${eng.flags}")
+        non_nosum_diff = true
+    }
+    if !std.bytes.eq(ours.why, eng.why) {
+        fields.push("why")
+        let ow = std.text.from_utf8_lossy(ours.why)
+        let ew = std.text.from_utf8_lossy(eng.why)
+        parts.push("why ours=$ow engine=$ew")
+        non_nosum_diff = true
+    }
+    if ours.units != eng.units {
+        fields.push("units")
+        parts.push("units ours=${ours.units} engine=${eng.units}")
+        non_nosum_diff = true
+    }
+    if ours.fee != eng.fee {
+        fields.push("fee")
+        parts.push("fee ours=${ours.fee} engine=${eng.fee}")
+        non_nosum_diff = true
+    }
+
+    let pre_diff = false
+    let pre_only_nosum = true
+    if ours.pre_lamports.len() != eng.pre_lamports.len() {
+        pre_diff = true
+        pre_only_nosum = false
+        parts.push("pre_lamports.len ours=${ours.pre_lamports.len()} engine=${eng.pre_lamports.len()}")
+    } else {
+        let ki: u64 = 0
+        while ki < ours.pre_lamports.len() {
+            if ours.pre_lamports[ki] != eng.pre_lamports[ki] {
+                if !pre_diff {
+                    parts.push("pre_lamports[$ki] ours=${ours.pre_lamports[ki]} engine=${eng.pre_lamports[ki]}")
+                }
+                pre_diff = true
+                if !(ours.pre_lamports[ki] == 0u64 && eng.pre_lamports[ki] == LRES_NO_SUM) {
+                    pre_only_nosum = false
+                }
+            }
+            ki += 1
+        }
+    }
+    if pre_diff {
+        fields.push("pre_lamports")
+        if !pre_only_nosum { non_nosum_diff = true }
+    }
+
+    let chg_diff = ours.post_changes.len() != eng.post_changes.len()
+    if !chg_diff {
+        let ci: u64 = 0
+        while ci < ours.post_changes.len() {
+            if ours.post_changes[ci].0 != eng.post_changes[ci].0 || ours.post_changes[ci].1 != eng.post_changes[ci].1 {
+                chg_diff = true
+                parts.push("post_changes[$ci] ours=(${ours.post_changes[ci].0},${ours.post_changes[ci].1}) engine=(${eng.post_changes[ci].0},${eng.post_changes[ci].1})")
+                break
+            }
+            ci += 1
+        }
+    } else {
+        parts.push("post_changes.len ours=${ours.post_changes.len()} engine=${eng.post_changes.len()}")
+    }
+    if chg_diff {
+        fields.push("post_changes")
+        non_nosum_diff = true
+    }
+
+    let tok_diff = ours.tokens.len() != eng.tokens.len()
+    if !tok_diff {
+        let ti: u64 = 0
+        while ti < ours.tokens.len() {
+            if ours.tokens[ti] != eng.tokens[ti] {
+                tok_diff = true
+                let ot = ours.tokens[ti]
+                let et = eng.tokens[ti]
+                parts.push("tokens[$ti] idx=(${ot.index},${et.index}) flags=(${ot.flags},${et.flags}) dec=(${ot.decimals},${et.decimals}) amt=(${ot.pre_amount}->${ot.post_amount} vs ${et.pre_amount}->${et.post_amount})")
+                break
+            }
+            ti += 1
+        }
+    } else {
+        parts.push("tokens.len ours=${ours.tokens.len()} engine=${eng.tokens.len()}")
+    }
+    if tok_diff {
+        fields.push("tokens")
+        non_nosum_diff = true
+    }
+
+    if !std.bytes.eq(ours.traced_raw, eng.traced_raw) {
+        fields.push("traced")
+        parts.push("traced ours_len=${ours.traced_raw.len()} engine_len=${eng.traced_raw.len()} inner=(${ours.inner_calls.len()},${eng.inner_calls.len()})")
+        non_nosum_diff = true
+    }
+
+    let log_diff = ours.logs.len() != eng.logs.len()
+    if !log_diff {
+        let li: u64 = 0
+        while li < ours.logs.len() {
+            if !std.bytes.eq(ours.logs[li], eng.logs[li]) {
+                log_diff = true
+                parts.push("logs[$li] differs")
+                break
+            }
+            li += 1
+        }
+    } else {
+        parts.push("logs.len ours=${ours.logs.len()} engine=${eng.logs.len()}")
+    }
+    if log_diff {
+        fields.push("logs")
+        non_nosum_diff = true
+    }
+
+    let detail_buf = std.bytes.Bytes.with_capacity(128)
+    let pi: u64 = 0
+    while pi < parts.len() {
+        if pi > 0 { detail_buf.push_str("; ") }
+        detail_buf.push_str(parts[pi])
+        pi += 1
+    }
+    let detail = std.bytes.Bytes.into_str(move detail_buf) ?? ""
+
+    LresTxFieldDiff {
+        seal: eng.seal,
+        ours_index: ours_idx,
+        engine_index: eng_idx,
+        no_sum_only: pre_diff && pre_only_nosum && !non_nosum_diff,
+        fields: move fields,
+        detail: move detail,
+    }
+}
+
+/// Compares our replay's `BRES` v1 page against an engine `results.bin` page transaction by transaction
+/// (matched by full 64-byte signature), verifying exact byte equality for every transaction present in
+/// `engine_page` and reporting exact field-level diffs whenever bytes differ.
+pub fn lres_compare_bres_blocks(ours_page: [u8], engine_page: [u8]) -> LresBlockDiff {
+    let ours = match lres_decode_bres_page(ours_page) {
+        .Ok(b) => move b,
+        .Err(why) => {
+            return LresBlockDiff {
+                slot: 0,
+                header_match: false,
+                header_detail: "ours decode failed: $why",
+                ours_tx_count: 0,
+                engine_tx_count: 0,
+                matched_txs: 0,
+                exact_byte_matches: 0,
+                no_sum_only_diffs: 0,
+                missing_in_ours: 0,
+                extra_in_ours: 0,
+                diffs: [],
+            }
+        },
+    }
+    let eng = match lres_decode_bres_page(engine_page) {
+        .Ok(b) => move b,
+        .Err(why) => {
+            return LresBlockDiff {
+                slot: ours.slot,
+                header_match: false,
+                header_detail: "engine decode failed: $why",
+                ours_tx_count: ours.txs.len(),
+                engine_tx_count: 0,
+                matched_txs: 0,
+                exact_byte_matches: 0,
+                no_sum_only_diffs: 0,
+                missing_in_ours: 0,
+                extra_in_ours: ours.txs.len(),
+                diffs: [],
+            }
+        },
+    }
+
+    let header_match = ours.slot == eng.slot
+        && ours.parent == eng.parent
+        && std.bytes.eq(ours.hash, eng.hash)
+        && ours.made_ms == eng.made_ms
+    let header_detail = if header_match {
+        ""
+    } else {
+        "slot=(${ours.slot},${eng.slot}) parent=(${ours.parent},${eng.parent}) hash_eq=${std.bytes.eq(ours.hash, eng.hash)} made_ms=(${ours.made_ms},${eng.made_ms})"
+    }
+
+    // Index `ours.txs` by first 32 bytes of 64-byte signature, storing bucket indices for collision safety.
+    let index_map: std.SecureMap<Key, Vec<u64>> = std.SecureMap.with_key_and_capacity(lres_sip_key(), ours.txs.len() + 16)
+    let oi: u64 = 0
+    while oi < ours.txs.len() {
+        let sk = exp_seal_key(ours.txs[oi].seal)
+        match index_map.get_cloned(sk) {
+            .Some(bucket) => {
+                let b = move bucket
+                b.push(oi)
+                index_map.insert(sk, move b)
+            },
+            .None => {
+                index_map.insert(sk, [oi])
+            },
+        }
+        oi += 1
+    }
+
+    let ours_used: Vec<bool> = Vec.filled<bool>(ours.txs.len(), false)
+    let matched_txs: u64 = 0
+    let exact_byte_matches: u64 = 0
+    let no_sum_only_diffs: u64 = 0
+    let missing_in_ours: u64 = 0
+    let diffs: Vec<LresTxFieldDiff> = []
+
+    let ei: u64 = 0
+    while ei < eng.txs.len() {
+        let etx: view LresDecodedTx = eng.txs[ei]
+        let sk = exp_seal_key(etx.seal)
+        let found_oi: u64 = NO_PLACE
+        if index_map.get_view(sk) is .Some(bucket) {
+            for cand in bucket {
+                if std.bytes.eq(ours.txs[cand].seal, etx.seal) {
+                    found_oi = cand
+                    break
+                }
+            }
+        }
+        if found_oi == NO_PLACE {
+            missing_in_ours += 1
+            diffs.push(LresTxFieldDiff {
+                seal: etx.seal,
+                ours_index: NO_PLACE,
+                engine_index: ei,
+                no_sum_only: false,
+                fields: ["missing_in_ours"],
+                detail: "tx present in engine results.bin (index $ei) but absent from ours",
+            })
+        } else {
+            ours_used[found_oi] = true
+            matched_txs += 1
+            let otx: view LresDecodedTx = ours.txs[found_oi]
+            if std.bytes.eq(otx.raw_bytes, etx.raw_bytes) {
+                exact_byte_matches += 1
+            } else {
+                let d = lres_cmp_tx_fields(otx, etx, found_oi, ei)
+                if d.no_sum_only { no_sum_only_diffs += 1 }
+                diffs.push(move d)
+            }
+        }
+        ei += 1
+    }
+
+    let extra_in_ours: u64 = 0
+    for used in ours_used {
+        if !used { extra_in_ours += 1 }
+    }
+
+    LresBlockDiff {
+        slot: eng.slot,
+        header_match,
+        header_detail,
+        ours_tx_count: ours.txs.len(),
+        engine_tx_count: eng.txs.len(),
+        matched_txs,
+        exact_byte_matches,
+        no_sum_only_diffs,
+        missing_in_ours,
+        extra_in_ours,
+        diffs: move diffs,
+    }
+}

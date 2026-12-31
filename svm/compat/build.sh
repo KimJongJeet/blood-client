@@ -11,7 +11,7 @@ SVM_DIR="$(cd "$HERE/.." && pwd)"
 WORK="${SVM_WORK:-$HOME/.cache/blood-svm-a10}"
 WS="$WORK/compat-ws"
 OUT_DIR="$WORK/compat-out"
-export PATH="$HOME/.blood/bin:$PATH"
+export PATH="${BLOOD_BIN:-$HOME/.blood/bin}:$PATH"
 export BLOOD_JOBS="${BLOOD_JOBS:-6}"
 
 RUN_TEST=0

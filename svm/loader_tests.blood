@@ -304,3 +304,717 @@ test "a program that is named after its own data in the slot of its deployment i
     b.enter(101, 1_700_000_001, pc_test_key(9, 101))
     assert lt_why(b.run(pc_test_draft(payer, [lt_call(prog)], pc_test_key(9, 101)))) == .Some(custom(42))
 }
+
+// ============================================================================
+// Comprehensive Agave 4.5.2 BPF Loaders v1/v2/v3/v4 & DelayVisibility Tests
+// ============================================================================
+
+priv fn ldr_t_store(slot: u64) -> Store {
+    let s = Store.new(std.crypto.SipKey.from_bytes([19; 16]))
+    s.slot = slot
+    s.put(RENT, Account { owner: SYSVAR, lamports: 1_000_000, data: encode_rent(RentSysvar.mainnet()), executable: false })
+    s.put(CLOCK, Account {
+        owner: SYSVAR,
+        lamports: 1_000_000,
+        data: encode_clock(ClockSysvar { slot, epoch_start_timestamp: 0, epoch: 0, leader_schedule_epoch: 1, unix_timestamp: 1_700_000_000 }),
+        executable: false,
+    })
+    s.read_sysvars()
+    s
+}
+
+priv fn ldr_t_held(key: Key, owner: Key, lamports: u64, move data: Vec<u8>, executable: bool, writable: bool) -> Held {
+    let len = data.len()
+    Held {
+        key, place: NO_PLACE, writable, owner, lamports, data: move data, executable, code: .Unread,
+        guess: false, was_owner: owner, was_lamports: lamports, was_length: len, was: .None, version: 0,
+    }
+}
+
+priv fn ldr_t_run(move held: Vec<Held>, cu: u64) -> Run {
+    Run {
+        held: move held, left: cu, heap: 32_768, stack: [], trace: [], surplus: (0, 0), growth: 0,
+        answer: [], answerer: SYSTEM, watched: [], events: [], nonce: SYSTEM, doubt: false,
+        generous: false, lack: .Nothing, logging: true, log: [], log_most: LOG_MOST, logged: 0, full: false,
+    }
+}
+
+priv fn ldr_t_frame(program_idx: u64, id: Key, specs: [(u64, bool, bool)]) -> Frame {
+    let roles: Vec<Role> = Vec.with_capacity<Role>(specs.len())
+    for i in 0..specs.len() {
+        let (index, signer, writable) = specs[i]
+        let first = i
+        for k in 0..i { if roles[k].index == index { first = k; break } }
+        roles.push(Role { index, signer, writable, first })
+    }
+    Frame { program: program_idx, id, roles: move roles, spots: [], old: false, place: 0 }
+}
+
+priv fn ldr_t_call_v3(mut r: Run, store: Store, frame: Frame, data: [u8], feats: LoaderFeatures) -> Option<Wrong> {
+    try { r.loader_v3(store, frame, data, feats)?; .None } catch { w => .Some(w) }
+}
+
+priv fn ldr_t_call_v4(mut r: Run, store: Store, frame: Frame, data: [u8], feats: LoaderFeatures) -> Option<Wrong> {
+    try { r.loader_v4(store, frame, data, feats)?; .None } catch { w => .Some(w) }
+}
+
+priv fn ldr_t_v3_write_ix(offset: u32, payload: [u8]) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_le(1)
+    d.push_u32_le(offset)
+    d.push_u64_le(payload.len())
+    d.push_bytes(payload)
+    d
+}
+
+priv fn ldr_t_v3_deploy_ix(max_data_len: u64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_le(2)
+    d.push_u64_le(max_data_len)
+    d
+}
+
+priv fn ldr_t_v3_extend_ix(disc: u32, more: u32) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_le(disc)
+    d.push_u32_le(more)
+    d
+}
+
+priv fn ldr_t_v4_set_len_ix(new_size: u32) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_le(2)
+    d.push_u32_le(new_size)
+    d
+}
+
+priv fn ldr_t_v4_write_ix(offset: u32, payload: [u8]) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_le(0)
+    d.push_u32_le(offset)
+    d.push_u64_le(payload.len())
+    d.push_bytes(payload)
+    d
+}
+
+priv fn ldr_t_v4_copy_ix(dst_off: u32, src_off: u32, len: u32) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_le(1)
+    d.push_u32_le(dst_off)
+    d.push_u32_le(src_off)
+    d.push_u32_le(len)
+    d
+}
+
+priv fn ldr_t_u32_ix(disc: u32) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u32_le(disc)
+    d
+}
+
+priv fn ldr_t_program_bytes(pd_key: Key) -> Vec<u8> {
+    let d = Vec.zeroed_u8(36)
+    d.put_u32_le(0, 2)
+    Vec.copy_from_slice(mut d, 4, pd_key.bytes, 0, 32)
+    d
+}
+
+priv fn ldr_t_v4_account_bytes(slot: u64, auth: Key, status: u64, elf: [u8]) -> Vec<u8> {
+    let d = Vec.zeroed_u8(48 + elf.len())
+    d.put_u64_le(0, slot)
+    Vec.copy_from_slice(mut d, 8, auth.bytes, 0, 32)
+    d.put_u64_le(40, status)
+    if elf.len() > 0 { Vec.copy_from_slice(mut d, 48, elf, 0, elf.len()) }
+    d
+}
+
+test "loader: feature decoding from IDs and mainnet defaults" {
+    let m = loader_features_mainnet()
+    assert m.enable_set_authority_checked
+    assert m.loader_v3_set_program_data_to_elf_length
+    assert m.loader_v3_minimum_extend_program_size
+    assert !m.loader_v3_allow_prefunded_programdata
+    assert !m.loader_v3_remove_extend_program
+    assert !m.unbound_loader_v3_instruction_data
+    assert m.disable_sbpf_v0_v1_v2_deployment
+    assert m.enable_sbpf_v1 && m.enable_sbpf_v2 && m.enable_sbpf_v3
+    assert m.remove_accounts_executable_flag_checks
+    assert !m.enable_loader_v4
+    assert !m.enable_extend_program_checked
+
+    let empty = loader_features_from_list([])
+    assert !empty.enable_set_authority_checked
+    assert !empty.loader_v3_set_program_data_to_elf_length
+    assert !empty.loader_v3_minimum_extend_program_size
+    assert !empty.loader_v3_allow_prefunded_programdata
+    assert !empty.loader_v3_remove_extend_program
+    assert !empty.unbound_loader_v3_instruction_data
+    assert !empty.disable_sbpf_v0_v1_v2_deployment
+    assert !empty.enable_sbpf_v1 && !empty.enable_sbpf_v2 && !empty.enable_sbpf_v3
+    assert !empty.remove_accounts_executable_flag_checks
+    assert !empty.enable_loader_v4
+    assert !empty.enable_extend_program_checked
+
+    let all = loader_features_from_list([
+        0x9f4323f726178849, 0x0aa7b29de47f96cb, 0xbe56a012b91e1808, 0x7b0bfb11986ce7bf,
+        0xc2d9bb293769154b, 0xac343a421f9cca30, 0xb0399cb49a7f7396, 0xefc2cb9c2b40f3ff,
+        0x408e6a8a269a6ad1, 0x0f1fc5fdd7907244, 0x7864cf278798ebd7, 0x22f4515111b41205,
+        0x5425f53cee4679cf,
+    ])
+    assert all.enable_set_authority_checked
+    assert all.loader_v3_set_program_data_to_elf_length
+    assert all.loader_v3_minimum_extend_program_size
+    assert all.loader_v3_allow_prefunded_programdata
+    assert all.loader_v3_remove_extend_program
+    assert all.unbound_loader_v3_instruction_data
+    assert all.disable_sbpf_v0_v1_v2_deployment
+    assert all.enable_sbpf_v1 && all.enable_sbpf_v2 && all.enable_sbpf_v3
+    assert all.remove_accounts_executable_flag_checks
+    assert all.enable_loader_v4
+    assert all.enable_extend_program_checked
+}
+
+test "loader: v1 and v2 charge exact CUs and fail UnsupportedProgramId" {
+    let store = ldr_t_store(100)
+    let r1 = ldr_t_run([ldr_t_held(FIRST_LOADER, NATIVE_LOADER, 1, [], true, false)], 5_000)
+    let f1 = ldr_t_frame(0, FIRST_LOADER, [])
+    let err1: Option<Wrong> = try { r1.loader_v1(store, f1, b"")?; .None } catch { w => .Some(w) }
+    assert err1 == .Some(UNSUPPORTED_PROGRAM) && r1.left == 5_000 - 1_140
+
+    let r1_low = ldr_t_run([ldr_t_held(FIRST_LOADER, NATIVE_LOADER, 1, [], true, false)], 1_139)
+    let err1_low: Option<Wrong> = try { r1_low.loader_v1(store, ldr_t_frame(0, FIRST_LOADER, []), b"")?; .None } catch { w => .Some(w) }
+    assert err1_low == .Some(NO_UNITS) && r1_low.left == 0
+
+    let r2 = ldr_t_run([ldr_t_held(SECOND_LOADER, NATIVE_LOADER, 1, [], true, false)], 5_000)
+    let f2 = ldr_t_frame(0, SECOND_LOADER, [])
+    let err2: Option<Wrong> = try { r2.loader_v2(store, f2, b"")?; .None } catch { w => .Some(w) }
+    assert err2 == .Some(UNSUPPORTED_PROGRAM) && r2.left == 5_000 - 570
+
+    let r2_low = ldr_t_run([ldr_t_held(SECOND_LOADER, NATIVE_LOADER, 1, [], true, false)], 569)
+    let err2_low: Option<Wrong> = try { r2_low.loader_v2(store, ldr_t_frame(0, SECOND_LOADER, []), b"")?; .None } catch { w => .Some(w) }
+    assert err2_low == .Some(NO_UNITS) && r2_low.left == 0
+}
+
+test "loader: v3 1232B packet cap, unbound feature, InitializeBuffer, and Write check order" {
+    let store = ldr_t_store(100)
+    let auth = pc_test_key(2, 1)
+    let buf_key = pc_test_key(2, 2)
+    let feats = loader_features_mainnet()
+
+    // 1. InitializeBuffer on already-initialized READONLY buffer checks state BEFORE writable -> AccountAlreadyInitialized (8)
+    let init_buf = lt_buffer(auth, [0u8; 64])
+    let r = ldr_t_run([
+        ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(buf_key, THIRD_LOADER, PC_TEST_SOL, move init_buf, false, false),
+        ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+    ], 10_000)
+    assert ldr_t_call_v3(mut r, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, false), (2, false, false)]), ldr_t_u32_ix(0), feats) == .Some(Wrong { number: 8, code: 0 })
+    assert r.left == 10_000 - 2_370
+
+    // 2. InitializeBuffer on invalid discriminant -> INVALID_ACCOUNT
+    let bad_disc = Vec.zeroed_u8(64)
+    bad_disc.put_u32_le(0, 99)
+    let r_bad = ldr_t_run([
+        ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(buf_key, THIRD_LOADER, PC_TEST_SOL, move bad_disc, false, true),
+        ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+    ], 10_000)
+    assert ldr_t_call_v3(mut r_bad, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, true), (2, false, false)]), ldr_t_u32_ix(0), feats) == .Some(INVALID_ACCOUNT)
+
+    // 3. InitializeBuffer on uninitialized short account (< 37B) -> DATA_TOO_SMALL; on valid -> ok
+    let r_short = ldr_t_run([
+        ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(buf_key, THIRD_LOADER, PC_TEST_SOL, Vec.zeroed_u8(20), false, true),
+        ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+    ], 10_000)
+    assert ldr_t_call_v3(mut r_short, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, true), (2, false, false)]), ldr_t_u32_ix(0), feats) == .Some(DATA_TOO_SMALL)
+
+    let r_ok = ldr_t_run([
+        ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(buf_key, THIRD_LOADER, PC_TEST_SOL, Vec.zeroed_u8(37 + 1500), false, true),
+        ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+    ], 50_000)
+    assert ldr_t_call_v3(mut r_ok, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, true), (2, false, false)]), ldr_t_u32_ix(0), feats) is .None
+    assert std.bytes.load_u32_le(r_ok.held[1].data, 0) == 1 && r_ok.held[1].data[4] == 1 && key_at(r_ok.held[1].data, 5) == auth
+
+    // 4. Write 1232B cap: 16 + 1217 = 1233B rejected when unbound=false, accepted when unbound=true
+    let big_payload = Vec.filled<u8>(1217, 0xab)
+    let big_write = ldr_t_v3_write_ix(0, big_payload)
+    assert ldr_t_call_v3(mut r_ok, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, true), (2, true, false)]), big_write, feats) == .Some(INVALID_INSTRUCTION)
+    let unbound_feats = LoaderFeatures { unbound_loader_v3_instruction_data: true, ..feats }
+    assert ldr_t_call_v3(mut r_ok, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, true), (2, true, false)]), big_write, unbound_feats) is .None
+    assert r_ok.held[1].data[37] == 0xab && r_ok.held[1].data[37 + 1216] == 0xab
+
+    // 5. Write checks signer BEFORE writable -> MISSING_SIGNATURE even if buffer is read-only
+    assert ldr_t_call_v3(mut r_ok, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, false), (2, false, false)]), ldr_t_v3_write_ix(0, b"hi"), feats) == .Some(MISSING_SIGNATURE)
+    // With valid signer on read-only buffer -> READONLY_DATA
+    assert ldr_t_call_v3(mut r_ok, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, false), (2, true, false)]), ldr_t_v3_write_ix(0, b"hi"), feats) == .Some(READONLY_DATA)
+
+    // 6. Non-Write instruction padded beyond 1232B rejected unless unbound=true
+    let padded = Vec.zeroed_u8(1233)
+    padded.put_u32_le(0, 0)
+    assert ldr_t_call_v3(mut r_ok, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, true), (2, false, false)]), padded, feats) == .Some(INVALID_INSTRUCTION)
+}
+
+test "loader: v3 DeployWithMaxDataLen sBPF v0 toggle, bad Program disc, and prefunded ProgramData" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("fixtures/lenient.bin")?
+        let v0_elf = file.view_range(4, 4 + std.bytes.load_u32_le(file, 0).to_u64()).to_vec()
+        let v3_elf = lt_elf(7, 256)
+
+        let store = ldr_t_store(100)
+        let payer = pc_test_key(3, 1)
+        let prog = pc_test_key(3, 2)
+        let pd = loader_programdata_address(prog) ?? SYSTEM
+        let buf = pc_test_key(3, 3)
+        let auth = pc_test_key(3, 4)
+
+        // 1. Invalid discriminant in Program account -> INVALID_ACCOUNT (NOT AlreadyInitialized!)
+        let bad_prog = Vec.zeroed_u8(36)
+        bad_prog.put_u32_le(0, 77)
+        let r_bad = ldr_t_run([
+            ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+            ldr_t_held(payer, SYSTEM, 10 * PC_TEST_SOL, [], false, true),
+            ldr_t_held(pd, SYSTEM, 0, [], false, true),
+            ldr_t_held(prog, THIRD_LOADER, PC_TEST_SOL, move bad_prog, false, true),
+            ldr_t_held(buf, THIRD_LOADER, PC_TEST_SOL, lt_buffer(auth, v3_elf), false, true),
+            ldr_t_held(RENT, SYSVAR, 1, [], false, false),
+            ldr_t_held(CLOCK, SYSVAR, 1, [], false, false),
+            ldr_t_held(SYSTEM, NATIVE_LOADER, 1, [], true, false),
+            ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+        ], 50_000)
+        let deploy_roles = [(1u64, true, true), (2, false, true), (3, false, true), (4, false, true), (5, false, false), (6, false, false), (7, false, false), (8, true, false)]
+        assert ldr_t_call_v3(mut r_bad, store, ldr_t_frame(0, THIRD_LOADER, deploy_roles), ldr_t_v3_deploy_ix(v3_elf.len()), loader_features_mainnet()) == .Some(INVALID_ACCOUNT)
+
+        // 2. Deploying sBPF v0 fails when disable_sbpf_v0_v1_v2_deployment=true, succeeds when false
+        let feats_v0_ok = LoaderFeatures { disable_sbpf_v0_v1_v2_deployment: false, ..loader_features_mainnet() }
+        let r_v0_fail = ldr_t_run([
+            ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+            ldr_t_held(payer, SYSTEM, 10 * PC_TEST_SOL, [], false, true),
+            ldr_t_held(pd, SYSTEM, 0, [], false, true),
+            ldr_t_held(prog, THIRD_LOADER, PC_TEST_SOL, Vec.zeroed_u8(36), false, true),
+            ldr_t_held(buf, THIRD_LOADER, PC_TEST_SOL, lt_buffer(auth, v0_elf), false, true),
+            ldr_t_held(RENT, SYSVAR, 1, [], false, false),
+            ldr_t_held(CLOCK, SYSVAR, 1, [], false, false),
+            ldr_t_held(SYSTEM, NATIVE_LOADER, 1, [], true, false),
+            ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+        ], 50_000)
+        assert ldr_t_call_v3(mut r_v0_fail, store, ldr_t_frame(0, THIRD_LOADER, deploy_roles), ldr_t_v3_deploy_ix(v0_elf.len()), loader_features_mainnet()) == .Some(INVALID_ACCOUNT)
+
+        let r_v0_ok = ldr_t_run([
+            ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+            ldr_t_held(payer, SYSTEM, 10 * PC_TEST_SOL, [], false, true),
+            ldr_t_held(pd, SYSTEM, 0, [], false, true),
+            ldr_t_held(prog, THIRD_LOADER, PC_TEST_SOL, Vec.zeroed_u8(36), false, true),
+            ldr_t_held(buf, THIRD_LOADER, PC_TEST_SOL, lt_buffer(auth, v0_elf), false, true),
+            ldr_t_held(RENT, SYSVAR, 1, [], false, false),
+            ldr_t_held(CLOCK, SYSVAR, 1, [], false, false),
+            ldr_t_held(SYSTEM, NATIVE_LOADER, 1, [], true, false),
+            ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+        ], 50_000)
+        assert ldr_t_call_v3(mut r_v0_ok, store, ldr_t_frame(0, THIRD_LOADER, deploy_roles), ldr_t_v3_deploy_ix(v0_elf.len()), feats_v0_ok) is .None
+        assert r_v0_ok.held[3].executable && std.bytes.load_u32_le(r_v0_ok.held[2].data, 0) == 3
+
+        // 3. Prefunded ProgramData: fails CreateAccount without feature, succeeds with loader_v3_allow_prefunded_programdata=true
+        let r_pf_off = ldr_t_run([
+            ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+            ldr_t_held(payer, SYSTEM, 10 * PC_TEST_SOL, [], false, true),
+            ldr_t_held(pd, SYSTEM, 500_000, [], false, true),
+            ldr_t_held(prog, THIRD_LOADER, PC_TEST_SOL, Vec.zeroed_u8(36), false, true),
+            ldr_t_held(buf, THIRD_LOADER, PC_TEST_SOL, lt_buffer(auth, v3_elf), false, true),
+            ldr_t_held(RENT, SYSVAR, 1, [], false, false),
+            ldr_t_held(CLOCK, SYSVAR, 1, [], false, false),
+            ldr_t_held(SYSTEM, NATIVE_LOADER, 1, [], true, false),
+            ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+        ], 50_000)
+        assert ldr_t_call_v3(mut r_pf_off, store, ldr_t_frame(0, THIRD_LOADER, deploy_roles), ldr_t_v3_deploy_ix(v3_elf.len()), loader_features_mainnet()) == .Some(custom(0))
+
+        let feats_pf = LoaderFeatures { loader_v3_allow_prefunded_programdata: true, ..loader_features_mainnet() }
+        let r_pf_on = ldr_t_run([
+            ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+            ldr_t_held(payer, SYSTEM, 10 * PC_TEST_SOL, [], false, true),
+            ldr_t_held(pd, SYSTEM, 500_000, [], false, true),
+            ldr_t_held(prog, THIRD_LOADER, PC_TEST_SOL, Vec.zeroed_u8(36), false, true),
+            ldr_t_held(buf, THIRD_LOADER, PC_TEST_SOL, lt_buffer(auth, v3_elf), false, true),
+            ldr_t_held(RENT, SYSVAR, 1, [], false, false),
+            ldr_t_held(CLOCK, SYSVAR, 1, [], false, false),
+            ldr_t_held(SYSTEM, NATIVE_LOADER, 1, [], true, false),
+            ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+        ], 50_000)
+        assert ldr_t_call_v3(mut r_pf_on, store, ldr_t_frame(0, THIRD_LOADER, deploy_roles), ldr_t_v3_deploy_ix(v3_elf.len()), feats_pf) is .None
+        assert r_pf_on.held[2].owner == THIRD_LOADER && r_pf_on.held[2].lamports == store.rent(45 + v3_elf.len())
+        assert r_pf_on.held[3].executable
+    }
+}
+
+test "loader: v3 Upgrade pre-SIMD-0433 fixed size with zeroed slack vs post-SIMD-0433 resize" {
+    let store = ldr_t_store(100)
+    let auth = pc_test_key(4, 1)
+    let prog = pc_test_key(4, 2)
+    let pd = loader_programdata_address(prog) ?? SYSTEM
+    let buf = pc_test_key(4, 3)
+    let spill = pc_test_key(4, 4)
+
+    let old_elf = lt_elf(1, 500)
+    let small_elf = lt_elf(2, 220)
+    let big_elf = lt_elf(3, 700)
+    let upg_roles = [(1u64, false, true), (2, false, true), (3, false, true), (4, false, true), (5, false, false), (6, false, false), (7, true, false)]
+
+    // Pre-SIMD-0433: upgrading to a larger ELF than existing ProgramData -> DATA_TOO_SMALL
+    let pre_feats = LoaderFeatures { loader_v3_set_program_data_to_elf_length: false, ..loader_features_mainnet() }
+    let r_too_big = ldr_t_run([
+        ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(pd, THIRD_LOADER, PC_TEST_SOL, loader_home(10, auth, old_elf, 45 + 500), false, true),
+        ldr_t_held(prog, THIRD_LOADER, PC_TEST_SOL, ldr_t_program_bytes(pd), true, true),
+        ldr_t_held(buf, THIRD_LOADER, PC_TEST_SOL, lt_buffer(auth, big_elf), false, true),
+        ldr_t_held(spill, SYSTEM, 0, [], false, true),
+        ldr_t_held(RENT, SYSVAR, 1, [], false, false),
+        ldr_t_held(CLOCK, SYSVAR, 1, [], false, false),
+        ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+    ], 50_000)
+    assert ldr_t_call_v3(mut r_too_big, store, ldr_t_frame(0, THIRD_LOADER, upg_roles), ldr_t_u32_ix(3), pre_feats) == .Some(DATA_TOO_SMALL)
+
+    // Pre-SIMD-0433: upgrading to a smaller ELF preserves existing length (545) and zeroes slack [45+220..545]
+    let dirty_pd = loader_home(10, auth, old_elf, 45 + 500)
+    for k in 45 + 220..545 { dirty_pd[k] = 0xee }
+    let r_pre = ldr_t_run([
+        ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(pd, THIRD_LOADER, PC_TEST_SOL, move dirty_pd, false, true),
+        ldr_t_held(prog, THIRD_LOADER, PC_TEST_SOL, ldr_t_program_bytes(pd), true, true),
+        ldr_t_held(buf, THIRD_LOADER, PC_TEST_SOL, lt_buffer(auth, small_elf), false, true),
+        ldr_t_held(spill, SYSTEM, 0, [], false, true),
+        ldr_t_held(RENT, SYSVAR, 1, [], false, false),
+        ldr_t_held(CLOCK, SYSVAR, 1, [], false, false),
+        ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+    ], 50_000)
+    assert ldr_t_call_v3(mut r_pre, store, ldr_t_frame(0, THIRD_LOADER, upg_roles), ldr_t_u32_ix(3), pre_feats) is .None
+    assert r_pre.held[1].data.len() == 545
+    assert r_pre.held[1].lamports == store.rent(545)
+    for k in 45 + 220..545 { assert r_pre.held[1].data[k] == 0 }
+
+    // Post-SIMD-0433: resizes ProgramData directly to 45 + 700 = 745
+    let r_post = ldr_t_run([
+        ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(pd, THIRD_LOADER, PC_TEST_SOL, loader_home(10, auth, old_elf, 45 + 500), false, true),
+        ldr_t_held(prog, THIRD_LOADER, PC_TEST_SOL, ldr_t_program_bytes(pd), true, true),
+        ldr_t_held(buf, THIRD_LOADER, PC_TEST_SOL, lt_buffer(auth, big_elf), false, true),
+        ldr_t_held(spill, SYSTEM, 0, [], false, true),
+        ldr_t_held(RENT, SYSVAR, 1, [], false, false),
+        ldr_t_held(CLOCK, SYSVAR, 1, [], false, false),
+        ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+    ], 50_000)
+    assert ldr_t_call_v3(mut r_post, store, ldr_t_frame(0, THIRD_LOADER, upg_roles), ldr_t_u32_ix(3), loader_features_mainnet()) is .None
+    assert r_post.held[1].data.len() == 45 + 700 && r_post.held[1].lamports == store.rent(45 + 700)
+}
+
+test "loader: v3 SetAuthority preserves trailing bytes on None, checks sBPF version, and gates SetAuthorityChecked" {
+    let store = ldr_t_store(100)
+    let auth = pc_test_key(5, 1)
+    let new_auth = pc_test_key(5, 2)
+    let pd = pc_test_key(5, 3)
+    let buf = pc_test_key(5, 4)
+
+    // 1. SetAuthority(None) on ProgramData flips ONLY byte 12 -> 0 and leaves bytes [13..45] intact (Agave wincode parity)
+    let v3_elf = lt_elf(1, 200)
+    let pd_data = loader_home(10, auth, v3_elf, 45 + 200)
+    let r = ldr_t_run([
+        ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(pd, THIRD_LOADER, PC_TEST_SOL, move pd_data, false, true),
+        ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+        ldr_t_held(new_auth, SYSTEM, PC_TEST_SOL, [], false, false),
+    ], 50_000)
+    assert ldr_t_call_v3(mut r, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, true), (2, true, false)]), ldr_t_u32_ix(4), loader_features_mainnet()) is .None
+    assert r.held[1].data[12] == 0u8
+    // Critical: trailing pubkey bytes [13..45] MUST remain equal to `auth.bytes` (NOT zeroed)!
+    assert key_at(r.held[1].data, 13) == auth
+
+    // 2. SetAuthorityChecked gated by enable_set_authority_checked
+    let pd_data2 = loader_home(10, auth, v3_elf, 45 + 200)
+    let r2 = ldr_t_run([
+        ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(pd, THIRD_LOADER, PC_TEST_SOL, move pd_data2, false, true),
+        ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+        ldr_t_held(new_auth, SYSTEM, PC_TEST_SOL, [], false, false),
+    ], 50_000)
+    let no_checked = LoaderFeatures { enable_set_authority_checked: false, ..loader_features_mainnet() }
+    assert ldr_t_call_v3(mut r2, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, true), (2, true, false), (3, true, false)]), ldr_t_u32_ix(7), no_checked) == .Some(INVALID_INSTRUCTION)
+    // Missing new authority signature -> MISSING_SIGNATURE
+    assert ldr_t_call_v3(mut r2, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, true), (2, true, false), (3, false, false)]), ldr_t_u32_ix(7), loader_features_mainnet()) == .Some(MISSING_SIGNATURE)
+    // Both sign -> succeeds
+    assert ldr_t_call_v3(mut r2, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, true), (2, true, false), (3, true, false)]), ldr_t_u32_ix(7), loader_features_mainnet()) is .None
+    assert key_at(r2.held[1].data, 13) == new_auth
+
+    // 3. Buffer SetAuthority(None) fails IncorrectAuthority (42) BEFORE checking immutable/signer
+    let immut_buf = Vec.zeroed_u8(64)
+    immut_buf.put_u32_le(0, 1)
+    immut_buf[4] = 0u8
+    let r3 = ldr_t_run([
+        ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(buf, THIRD_LOADER, PC_TEST_SOL, move immut_buf, false, true),
+        ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+    ], 50_000)
+    assert ldr_t_call_v3(mut r3, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, true), (2, false, false)]), ldr_t_u32_ix(4), loader_features_mainnet()) == .Some(Wrong { number: 42, code: 0 })
+}
+
+test "loader: v3 Close exact Agave check order, SIMD-0162 no executable check, and error codes" {
+    let store = ldr_t_store(100)
+    let auth = pc_test_key(6, 1)
+    let wrong_auth = pc_test_key(6, 2)
+    let recip = pc_test_key(6, 3)
+    let prog = pc_test_key(6, 4)
+    let pd = loader_programdata_address(prog) ?? SYSTEM
+
+    let close_roles = [(1u64, false, true), (2, false, true), (3, true, false), (4, false, true)]
+    let feats = loader_features_mainnet()
+
+    // 1. Read-only Program [3] returns INVALID_ARGUMENT BEFORE checking authority [2]!
+    let r1 = ldr_t_run([
+        ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(pd, THIRD_LOADER, PC_TEST_SOL, loader_home(10, auth, lt_elf(1, 200), 245), false, true),
+        ldr_t_held(recip, SYSTEM, 0, [], false, true),
+        ldr_t_held(wrong_auth, SYSTEM, 0, [], false, false),
+        ldr_t_held(prog, THIRD_LOADER, PC_TEST_SOL, ldr_t_program_bytes(pd), true, false),
+    ], 50_000)
+    assert ldr_t_call_v3(mut r1, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, true), (2, false, true), (3, true, false), (4, false, false)]), ldr_t_u32_ix(5), feats) == .Some(INVALID_ARGUMENT)
+
+    // 2. Non-loader owner on Program [3] returns IncorrectProgramId (6) BEFORE checking authority!
+    let r2 = ldr_t_run([
+        ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(pd, THIRD_LOADER, PC_TEST_SOL, loader_home(10, auth, lt_elf(1, 200), 245), false, true),
+        ldr_t_held(recip, SYSTEM, 0, [], false, true),
+        ldr_t_held(wrong_auth, SYSTEM, 0, [], false, false),
+        ldr_t_held(prog, SYSTEM, PC_TEST_SOL, ldr_t_program_bytes(pd), true, true),
+    ], 50_000)
+    assert ldr_t_call_v3(mut r2, store, ldr_t_frame(0, THIRD_LOADER, close_roles), ldr_t_u32_ix(5), feats) == .Some(Wrong { number: 6, code: 0 })
+
+    // 3. Same slot (clock.slot == pd.slot) returns INVALID_ARGUMENT
+    let r3 = ldr_t_run([
+        ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(pd, THIRD_LOADER, PC_TEST_SOL, loader_home(100, auth, lt_elf(1, 200), 245), false, true),
+        ldr_t_held(recip, SYSTEM, 0, [], false, true),
+        ldr_t_held(auth, SYSTEM, 0, [], false, false),
+        ldr_t_held(prog, THIRD_LOADER, PC_TEST_SOL, ldr_t_program_bytes(pd), true, true),
+    ], 50_000)
+    assert ldr_t_call_v3(mut r3, store, ldr_t_frame(0, THIRD_LOADER, close_roles), ldr_t_u32_ix(5), feats) == .Some(INVALID_ARGUMENT)
+
+    // 4. SIMD-0162: Program with executable=false CLOSES cleanly when remove_accounts_executable_flag_checks=true!
+    let r4 = ldr_t_run([
+        ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(pd, THIRD_LOADER, PC_TEST_SOL, loader_home(10, auth, lt_elf(1, 200), 245), false, true),
+        ldr_t_held(recip, SYSTEM, 123, [], false, true),
+        ldr_t_held(auth, SYSTEM, 0, [], false, false),
+        ldr_t_held(prog, THIRD_LOADER, PC_TEST_SOL, ldr_t_program_bytes(pd), false, true),
+    ], 50_000)
+    assert ldr_t_call_v3(mut r4, store, ldr_t_frame(0, THIRD_LOADER, close_roles), ldr_t_u32_ix(5), feats) is .None
+    assert r4.held[1].lamports == 0 && r4.held[1].data.len() == 4 && std.bytes.load_u32_le(r4.held[1].data, 0) == 0
+    assert r4.held[2].lamports == 123 + PC_TEST_SOL
+
+    // 5. Same account as recipient -> INVALID_ARGUMENT
+    assert ldr_t_call_v3(mut r4, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, true), (1, false, true)]), ldr_t_u32_ix(5), feats) == .Some(INVALID_ARGUMENT)
+}
+
+test "loader: v3 ExtendProgram SIMD-0431/0685 toggles, v0 allowed on extend, and ExtendProgramChecked" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("fixtures/lenient.bin")?
+        let v0_elf = file.view_range(4, 4 + std.bytes.load_u32_le(file, 0).to_u64()).to_vec()
+        let store = ldr_t_store(100)
+        let auth = pc_test_key(7, 1)
+        let payer = pc_test_key(7, 2)
+        let prog = pc_test_key(7, 3)
+        let pd = loader_programdata_address(prog) ?? SYSTEM
+
+        // 1. SIMD-0685 remove_extend_program disables ExtendProgram (6)
+        let rm_feats = LoaderFeatures { loader_v3_remove_extend_program: true, ..loader_features_mainnet() }
+        let r1 = ldr_t_run([
+            ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+            ldr_t_held(pd, THIRD_LOADER, 10 * PC_TEST_SOL, loader_home(10, auth, v0_elf, 45 + v0_elf.len()), false, true),
+            ldr_t_held(prog, THIRD_LOADER, PC_TEST_SOL, ldr_t_program_bytes(pd), true, true),
+            ldr_t_held(SYSTEM, NATIVE_LOADER, 1, [], true, false),
+            ldr_t_held(payer, SYSTEM, 10 * PC_TEST_SOL, [], false, true),
+        ], 50_000)
+        let ext_roles = [(1u64, false, true), (2, false, true), (3, false, false), (4, true, true)]
+        assert ldr_t_call_v3(mut r1, store, ldr_t_frame(0, THIRD_LOADER, ext_roles), ldr_t_v3_extend_ix(6, 10_240), rm_feats) == .Some(INVALID_INSTRUCTION)
+
+        // 2. Extending v0 ELF succeeds even when disable_sbpf_v0_v1_v2_deployment=true, and pre-SIMD-0431 allows 512B
+        let pre_431 = LoaderFeatures { loader_v3_minimum_extend_program_size: false, ..loader_features_mainnet() }
+        assert ldr_t_call_v3(mut r1, store, ldr_t_frame(0, THIRD_LOADER, ext_roles), ldr_t_v3_extend_ix(6, 512), loader_features_mainnet()) == .Some(INVALID_ARGUMENT)
+        assert ldr_t_call_v3(mut r1, store, ldr_t_frame(0, THIRD_LOADER, ext_roles), ldr_t_v3_extend_ix(6, 512), pre_431) is .None
+        assert r1.held[1].data.len() == 45 + v0_elf.len() + 512
+
+        // 3. ExtendProgramChecked (9) gated by enable_extend_program_checked and verifies authority
+        let r2 = ldr_t_run([
+            ldr_t_held(THIRD_LOADER, NATIVE_LOADER, 1, [], true, false),
+            ldr_t_held(pd, THIRD_LOADER, 10 * PC_TEST_SOL, loader_home(10, auth, lt_elf(1, 200), 245), false, true),
+            ldr_t_held(prog, THIRD_LOADER, PC_TEST_SOL, ldr_t_program_bytes(pd), true, true),
+            ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+            ldr_t_held(SYSTEM, NATIVE_LOADER, 1, [], true, false),
+            ldr_t_held(payer, SYSTEM, 10 * PC_TEST_SOL, [], false, true),
+        ], 50_000)
+        let ext_chk_roles = [(1u64, false, true), (2, false, true), (3, true, false), (4, false, false), (5, true, true)]
+        assert ldr_t_call_v3(mut r2, store, ldr_t_frame(0, THIRD_LOADER, ext_chk_roles), ldr_t_v3_extend_ix(9, 10_240), loader_features_mainnet()) == .Some(INVALID_INSTRUCTION)
+        let chk_feats = LoaderFeatures { enable_extend_program_checked: true, ..loader_features_mainnet() }
+        // Unsigned authority -> MISSING_SIGNATURE
+        assert ldr_t_call_v3(mut r2, store, ldr_t_frame(0, THIRD_LOADER, [(1, false, true), (2, false, true), (3, false, false), (4, false, false), (5, true, true)]), ldr_t_v3_extend_ix(9, 10_240), chk_feats) == .Some(MISSING_SIGNATURE)
+        // Signed authority -> succeeds
+        assert ldr_t_call_v3(mut r2, store, ldr_t_frame(0, THIRD_LOADER, ext_chk_roles), ldr_t_v3_extend_ix(9, 10_240), chk_feats) is .None
+        assert r2.held[1].data.len() == 245 + 10_240
+    }
+}
+
+test "loader: v4 disabled charges 0 CU and enabled executes full lifecycle" {
+    let store = ldr_t_store(100)
+    let auth = pc_test_key(10, 1)
+    let new_auth = pc_test_key(10, 2)
+    let recip = pc_test_key(10, 3)
+    let prog = pc_test_key(10, 4)
+    let src_prog = pc_test_key(10, 5)
+    let elf = lt_elf(9, 256)
+
+    // 1. When enable_loader_v4=false: 0 CUs consumed, UNSUPPORTED_PROGRAM (matches all 7 instr/bpf-loader-v4 fixtures!)
+    let r_off = ldr_t_run([
+        ldr_t_held(FOURTH_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(prog, FOURTH_LOADER, PC_TEST_SOL, [], false, true),
+        ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+    ], 15_000)
+    assert ldr_t_call_v4(mut r_off, store, ldr_t_frame(0, FOURTH_LOADER, [(1, false, true), (2, true, false)]), ldr_t_v4_set_len_ix(256), loader_features_mainnet()) == .Some(UNSUPPORTED_PROGRAM)
+    assert r_off.left == 15_000
+
+    // 2. When enable_loader_v4=true: 2000 CU per call + complete lifecycle
+    let v4_feats = LoaderFeatures { enable_loader_v4: true, ..loader_features_mainnet() }
+    let r = ldr_t_run([
+        ldr_t_held(FOURTH_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(prog, FOURTH_LOADER, PC_TEST_SOL, [], false, true),
+        ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+        ldr_t_held(recip, SYSTEM, 0, [], false, true),
+        ldr_t_held(src_prog, SECOND_LOADER, PC_TEST_SOL, elf.clone(), true, false),
+        ldr_t_held(new_auth, SYSTEM, PC_TEST_SOL, [], false, false),
+    ], 100_000)
+
+    // SetProgramLength(256) initializes 48B header + marks executable + refunds surplus to recip
+    let req_rent = store.rent(48 + 256)
+    assert ldr_t_call_v4(mut r, store, ldr_t_frame(0, FOURTH_LOADER, [(1, false, true), (2, true, false), (3, false, true)]), ldr_t_v4_set_len_ix(256), v4_feats) is .None
+    assert r.left == 100_000 - 2_000
+    assert r.held[1].data.len() == 48 + 256 && r.held[1].executable
+    assert r.held[1].lamports == req_rent && r.held[3].lamports == PC_TEST_SOL - req_rent
+    assert std.bytes.load_u64_le(r.held[1].data, 0) == 0 && key_at(r.held[1].data, 8) == auth && std.bytes.load_u64_le(r.held[1].data, 40) == 0
+
+    // Write first 64 bytes, Copy remaining 192 bytes from v2 source program
+    assert ldr_t_call_v4(mut r, store, ldr_t_frame(0, FOURTH_LOADER, [(1, false, true), (2, true, false)]), ldr_t_v4_write_ix(0, elf[0..64]), v4_feats) is .None
+    assert ldr_t_call_v4(mut r, store, ldr_t_frame(0, FOURTH_LOADER, [(1, false, true), (2, true, false), (4, false, false)]), ldr_t_v4_copy_ix(64, 64, 192), v4_feats) is .None
+    assert std.bytes.eq(r.held[1].data.view_of()[48..], elf)
+
+    // Deploy at slot 100
+    assert ldr_t_call_v4(mut r, store, ldr_t_frame(0, FOURTH_LOADER, [(1, false, true), (2, true, false)]), ldr_t_u32_ix(3), v4_feats) is .None
+    assert std.bytes.load_u64_le(r.held[1].data, 0) == 100 && std.bytes.load_u64_le(r.held[1].data, 40) == 1
+
+    // Retract in same slot (100) blocked by 1-slot cooldown -> INVALID_ARGUMENT
+    assert ldr_t_call_v4(mut r, store, ldr_t_frame(0, FOURTH_LOADER, [(1, false, true), (2, true, false)]), ldr_t_u32_ix(4), v4_feats) == .Some(INVALID_ARGUMENT)
+
+    // Retract at slot 101 succeeds -> status = Retracted (0)
+    let store101 = ldr_t_store(101)
+    assert ldr_t_call_v4(mut r, store101, ldr_t_frame(0, FOURTH_LOADER, [(1, false, true), (2, true, false)]), ldr_t_u32_ix(4), v4_feats) is .None
+    assert std.bytes.load_u64_le(r.held[1].data, 40) == 0
+
+    // TransferAuthority: same key fails INVALID_ARGUMENT; new_auth succeeds
+    assert ldr_t_call_v4(mut r, store101, ldr_t_frame(0, FOURTH_LOADER, [(1, false, true), (2, true, false), (2, true, false)]), ldr_t_u32_ix(5), v4_feats) == .Some(INVALID_ARGUMENT)
+    assert ldr_t_call_v4(mut r, store101, ldr_t_frame(0, FOURTH_LOADER, [(1, false, true), (2, true, false), (5, true, false)]), ldr_t_u32_ix(5), v4_feats) is .None
+    assert key_at(r.held[1].data, 8) == new_auth
+
+    // Redeploy at slot 101 under new_auth, then self-Finalize
+    assert ldr_t_call_v4(mut r, store101, ldr_t_frame(0, FOURTH_LOADER, [(1, false, true), (5, true, false)]), ldr_t_u32_ix(3), v4_feats) is .None
+    assert ldr_t_call_v4(mut r, store101, ldr_t_frame(0, FOURTH_LOADER, [(1, false, true), (5, true, false), (1, false, true)]), ldr_t_u32_ix(6), v4_feats) is .None
+    assert std.bytes.load_u64_le(r.held[1].data, 40) == 2 && key_at(r.held[1].data, 8) == prog
+
+    // Any mutation after Finalize fails Immutable (41)
+    let store102 = ldr_t_store(102)
+    assert ldr_t_call_v4(mut r, store102, ldr_t_frame(0, FOURTH_LOADER, [(1, false, true), (1, true, true)]), ldr_t_u32_ix(4), v4_feats) == .Some(Wrong { number: 41, code: 0 })
+
+    // SetProgramLength(0) closes a retracted v4 program and requires recipient
+    let r_close = ldr_t_run([
+        ldr_t_held(FOURTH_LOADER, NATIVE_LOADER, 1, [], true, false),
+        ldr_t_held(prog, FOURTH_LOADER, PC_TEST_SOL, ldr_t_v4_account_bytes(10, auth, 0, elf), true, true),
+        ldr_t_held(auth, SYSTEM, PC_TEST_SOL, [], false, false),
+        ldr_t_held(recip, SYSTEM, 50, [], false, true),
+    ], 20_000)
+    assert ldr_t_call_v4(mut r_close, store102, ldr_t_frame(0, FOURTH_LOADER, [(1, false, true), (2, true, false)]), ldr_t_v4_set_len_ix(0), v4_feats) == .Some(INVALID_ARGUMENT)
+    assert ldr_t_call_v4(mut r_close, store102, ldr_t_frame(0, FOURTH_LOADER, [(1, false, true), (2, true, false), (3, false, true)]), ldr_t_v4_set_len_ix(0), v4_feats) is .None
+    assert r_close.held[1].data.len() == 0 && r_close.held[1].lamports == 0 && r_close.held[3].lamports == 50 + PC_TEST_SOL
+}
+
+priv fn ldr_t_resolve_err(res: Result<(Vec<u8>, bool), Wrong>) -> Option<Wrong> {
+    match res { .Ok(_) => .None, .Err(w) => .Some(w) }
+}
+
+test "loader: DelayVisibility (loader_is_delayed) and loader_resolve_program_elf across v1/v2/v3/v4" {
+    let auth = pc_test_key(11, 1)
+    let elf = lt_elf(5, 200)
+    let feats = loader_features_mainnet()
+    let pre_162 = LoaderFeatures { remove_accounts_executable_flag_checks: false, ..feats }
+
+    // 1. loader_is_delayed boundary checks
+    let pd100 = loader_home(100, auth, elf, 45 + 200)
+    assert loader_is_delayed(pd100, 100)
+    assert loader_is_delayed(pd100, 99)
+    assert !loader_is_delayed(pd100, 101)
+    let pd0 = loader_home(0, auth, elf, 45 + 200)
+    assert loader_is_delayed(pd0, 0)
+    assert !loader_is_delayed(pd0, 1)
+    assert !loader_is_delayed(b"short", 100)
+
+    // 2. loader_resolve_program_elf for v1, v2, v3 (store + live held + delay + closed), v4 (retracted/deployed/finalized)
+    let p1 = pc_test_key(11, 2)
+    let p2 = pc_test_key(11, 3)
+    let p3 = pc_test_key(11, 4)
+    let pd3 = loader_programdata_address(p3) ?? SYSTEM
+    let p4_dep = pc_test_key(11, 5)
+    let p4_ret = pc_test_key(11, 6)
+    let p4_fin = pc_test_key(11, 7)
+
+    let store = ldr_t_store(100)
+    store.put(pd3, Account { owner: THIRD_LOADER, lamports: PC_TEST_SOL, data: loader_home(100, auth, elf, 45 + 200), executable: false })
+
+    let held: Vec<Held> = [
+        ldr_t_held(p1, FIRST_LOADER, PC_TEST_SOL, elf.clone(), true, false),
+        ldr_t_held(p2, SECOND_LOADER, PC_TEST_SOL, elf.clone(), false, false),
+        ldr_t_held(p3, THIRD_LOADER, PC_TEST_SOL, ldr_t_program_bytes(pd3), true, false),
+        ldr_t_held(p4_dep, FOURTH_LOADER, PC_TEST_SOL, ldr_t_v4_account_bytes(100, auth, 1, elf), true, false),
+        ldr_t_held(p4_ret, FOURTH_LOADER, PC_TEST_SOL, ldr_t_v4_account_bytes(50, auth, 0, elf), true, false),
+        ldr_t_held(p4_fin, FOURTH_LOADER, PC_TEST_SOL, ldr_t_v4_account_bytes(90, p4_fin, 2, elf), true, false),
+    ]
+
+    // v1 -> (elf, true)
+    match loader_resolve_program_elf(store, held, 0, 100, feats) {
+        .Ok((bytes, old)) => assert old && std.bytes.eq(bytes, elf),
+        .Err(_) => assert false,
+    }
+    // v2 with executable=false: succeeds post-SIMD-0162, fails AccountNotExecutable (21) pre-SIMD-0162
+    match loader_resolve_program_elf(store, held, 1, 100, feats) {
+        .Ok((bytes, old)) => assert !old && std.bytes.eq(bytes, elf),
+        .Err(_) => assert false,
+    }
+    assert ldr_t_resolve_err(loader_resolve_program_elf(store, held, 1, 100, pre_162)) == .Some(Wrong { number: 21, code: 0 })
+
+    // v3 delayed at slot 100, visible at slot 101
+    assert ldr_t_resolve_err(loader_resolve_program_elf(store, held, 2, 100, feats)) == .Some(UNSUPPORTED_PROGRAM)
+    assert ldr_t_resolve_err(loader_resolve_program_elf(store, held, 2, 100, pre_162)) == .Some(INVALID_ACCOUNT)
+    match loader_resolve_program_elf(store, held, 2, 101, feats) {
+        .Ok((bytes, old)) => assert !old && std.bytes.eq(bytes, elf),
+        .Err(_) => assert false,
+    }
+
+    // v4 Deployed: delayed at slot 100, visible at slot 101; Retracted always rejected; Finalized visible at 100 (>90)
+    assert ldr_t_resolve_err(loader_resolve_program_elf(store, held, 3, 100, feats)) == .Some(UNSUPPORTED_PROGRAM)
+    match loader_resolve_program_elf(store, held, 3, 101, feats) {
+        .Ok((bytes, old)) => assert !old && std.bytes.eq(bytes, elf),
+        .Err(_) => assert false,
+    }
+    assert ldr_t_resolve_err(loader_resolve_program_elf(store, held, 4, 101, feats)) == .Some(UNSUPPORTED_PROGRAM)
+    match loader_resolve_program_elf(store, held, 5, 100, feats) {
+        .Ok((bytes, old)) => assert !old && std.bytes.eq(bytes, elf),
+        .Err(_) => assert false,
+    }
+
+    // In-tx closed ProgramData in `held` overrides older valid ProgramData in `store`
+    held.push(ldr_t_held(pd3, THIRD_LOADER, 0, Vec.zeroed_u8(4), false, true))
+    assert ldr_t_resolve_err(loader_resolve_program_elf(store, held, 2, 101, feats)) == .Some(UNSUPPORTED_PROGRAM)
+}
