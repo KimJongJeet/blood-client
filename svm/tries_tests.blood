@@ -116,6 +116,19 @@ test "what else a transaction that nobody can run may have moved stays in doubt,
     assert l.bank.store.sure(who(2)) && l.bank.store.balance(who(2)) == 21 * SOL && l.bank.store.vague(who(1)) && l.bank.store.firm(who(1))
 }
 
+test "nothing but the lamports of a tip account is ever in doubt, whoever has named it" {
+    let (f, l) = after_the_one()?
+    // Whoever makes the next blocks has the tip program do something with it, and with an account of which nobody knows how it stands.
+    f.others.put(TIP_OWNER, Account { owner: SECOND_LOADER, lamports: SOL, data: trace_build_v3_elf([word(0xb7, 0, 0, 0, 0), LEAVE]), executable: true })
+    f.open.push(spec_t_tx_with_sig(who(3), [Step { program: TIP_OWNER, accounts: [(TIP_JAR, false, true), (ITS_MULTISIG, false, true)], data: [] }], who(99), 7))
+    f.costs(who(3), 0)
+    f.tipped(who(1), who(2), SOL, 2)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 103 && l.fill.shaky == 1 && l.fill.fine == 2 && l.bank.store.firm(TIP_JAR) && l.bank.store.vague(TIP_JAR)
+    for i in 1u8..3 { assert l.bank.store.sure(who(i)) && l.bank.store.balance(who(i)) == f.has(103, who(i)) }
+}
+
 /// Moves coins from one token account to another one.
 priv fn moving(from: Key, to: Key, owner: Key, amount: u64) -> Step {
     let data: Vec<u8> = [3]

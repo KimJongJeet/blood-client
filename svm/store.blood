@@ -209,6 +209,9 @@ pub fn Store.cast_doubt(mut s: Store, key: Key, signer: bool, keys: [Key], passe
     let (owner, lamports, size) = (s.kept[place].account.owner, s.kept[place].account.lamports, s.kept[place].account.data.len())
     // Every other transaction names the mint of SOL, some as if they wrote to it. Nobody can.
     if key == WRAPPED { return }
+    // Nothing but the lamports of a tip account ever changes. Whoever makes the next blocks names all eight of them at once, and nearly everybody pays into
+    // one: if more than that were in doubt after a single transaction of his, everybody would be within a few blocks.
+    if relay_of(key) == RELAY_JITO { s.blur(place); return }
     // A program, or the settings of one: whoever trades names them, and next to nobody can change them.
     if s.kept[place].used == FOREVER && size > 0 && owner != TOKEN && owner != TOKEN_2022 && s.kept[place].changed <= s.settled { return }
     // If it has another owner or other data after it went through here, it may still be what it was on the chain.
