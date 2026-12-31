@@ -538,10 +538,10 @@ export function WalletXRayDrawer(): React.JSX.Element {
                     </p>
                   </div>
 
-                  {/* 2. Realized PnL */}
+                  {/* 2. PnL: what was sold and what is still held, against what was paid */}
                   <div className="min-w-0 bg-[#050505] px-3 py-2.5">
                     <dt className="truncate text-[12px] font-medium uppercase tracking-[0.04em] text-white/45">
-                      Realized PnL
+                      PnL
                     </dt>
                     <dd className={`mt-1 truncate font-mono text-[14px] font-semibold tabular-nums ${pnlTone}`}>
                       {hasSwapActivity ? formatSignedDollars(pnlUsd) : "-"}
