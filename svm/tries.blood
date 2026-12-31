@@ -7,7 +7,8 @@
 ///
 /// So a transaction that names one is tried before it runs, as if there were other lamports in those accounts: once with half of what we think they have,
 /// and if it fails like that, also with a lot more. If it ends the same way each time and leaves the same behind, then its end counts, and only whose
-/// lamports came out differently is in doubt about those as well.
+/// lamports came out differently is in doubt about those as well. Whoever has the same after it, whatever he had before, is in doubt no longer: whoever
+/// makes the next blocks empties the tip accounts first of all.
 ///
 /// The same goes for the accounts that validators vote with. What votes change there nobody knows here, and bots name such accounts all the time without
 /// anybody reading them. They are tried with other data.
@@ -116,11 +117,17 @@ fn Bank.tries(mut b: Bank, raw: [u8], other: [(Key, u64)]) -> Option<Tried> {
 
 /// How the transaction ends if the accounts of `loose` have half of what we think. If it fails like that, it has to fail in the same way if they have a lot
 /// more: otherwise nobody knows how it ended.
+///
+/// An account that is there has what its data costs, or it would be gone, and programs count on that. The tip accounts have no more than that after every
+/// time that somebody has emptied them. One of which we think that it has no more is tried with more than that at once.
 fn Bank.tries_both(mut b: Bank, raw: [u8], loose: [(Key, u64)]) -> Option<Tried> {
     let (less_of, more_of): (Vec<(Key, u64)>, Vec<(Key, u64)>) = ([], [])
+    let rent = b.store.rent_sysvar()
     for one in loose {
-        less_of.push((one.0, one.1 / 2))
-        more_of.push((one.0, one.1.saturating_mul(4).saturating_add(TRY_MORE)))
+        let least = rent.minimum_balance(b.store.kept[b.store.place(one.0)].account.data.len())
+        let more = one.1.saturating_mul(4).saturating_add(TRY_MORE)
+        less_of.push((one.0, if one.1 > least { std.num.max(one.1 / 2, least) } else { more }))
+        more_of.push((one.0, more))
     }
     let low = b.tries(raw, less_of)?
     if low.refusal is .Some {
@@ -130,8 +137,9 @@ fn Bank.tries_both(mut b: Bank, raw: [u8], loose: [(Key, u64)]) -> Option<Tried>
     .Some(move low)
 }
 
-/// Whether it ended like that when it really ran, and left the same behind. Whose lamports came out differently comes into `hung`.
-fn Tried.like(p: Tried, o: Outcome, store: Store, mut hung: Vec<Key>) -> bool {
+/// Whether it ended like that when it really ran, and left the same behind. Whose lamports came out differently comes into `hung`, and who has the same
+/// again into `even`.
+fn Tried.like(p: Tried, o: Outcome, store: Store, mut hung: Vec<Key>, mut even: Vec<Key>) -> bool {
     if p.refusal != o.refusal { return false }
     for one in p.stands {
         let place = store.place(one.key)
@@ -140,7 +148,7 @@ fn Tried.like(p: Tried, o: Outcome, store: Store, mut hung: Vec<Key>) -> bool {
         if (is.lamports == 0) != (one.lamports == 0) { return false }
         if is.lamports == 0 { continue }
         if is.owner != one.owner || !is.data.view_of().eq(one.data) { return false }
-        if is.lamports != one.lamports { hung.push(one.key) }
+        if is.lamports != one.lamports { hung.push(one.key) } else { even.push(one.key) }
     }
     true
 }

@@ -161,6 +161,12 @@ test "nobody forgets such a transaction while the server is away, or when the en
     let (f, l, place) = provide { std.sys.Host } { bought_in_doubt()? }
     f.at = 103
     l.fill.newest = 104
+    // The clerk has no room for the question.
+    let .Some(none) = l.side_next() else { assert false; return }
+    l.side_unsent()
+    assert none.seals.len() == 4 && l.fill.open.len() == 1 && l.fill.asking is .None && l.fill.side.is_empty()
+    l.fill.side_pause = 0
+    l.fill.open_ns = 0
     let .Some(first) = l.side_next() else { assert false; return }
     assert first.seals.len() == 4 && first.seals[0] == [150; 64] && l.fill.open.is_empty()
     // The server says nothing.

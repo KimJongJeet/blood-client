@@ -187,6 +187,39 @@ test "whoever gets a part of what is in doubt is in doubt about his lamports as 
     assert l.fill.tried == 1 && l.fill.hung == 1 && l.fill.shaky == 1 && !l.bank.store.firm(who(21))
 }
 
+/// Leaves the first account with what an account without data costs and gives the rest to the second one. Fails if there is less than that.
+priv fn empties() -> Vec<u64> {
+    [
+        word(0x79, 6, 1, 80, 0), word(0xbf, 7, 6, 0, 0), word(0x17, 7, 0, 0, 890_880), word(0xb7, 0, 0, 0, 77), word(0xad, 6, 7, 6, 0),
+        word(0xb7, 8, 0, 0, 890_880), word(0x7b, 1, 8, 80, 0), word(0x79, 8, 1, 10_416, 0), word(0x0f, 8, 7, 0, 0), word(0x7b, 1, 8, 10_416, 0),
+        word(0xb7, 0, 0, 0, 0), LEAVE,
+    ]
+}
+
+test "an account that somebody empties is in doubt no longer, and nobody thinks that it had less than its data cost" {
+    for left in [10 * SOL, 1_000_000u64, 890_880] {
+        let (f, l) = with_program(empties())?
+        // This one is only given something, so whatever it had stays in doubt.
+        f.hides(who(1), who(4), 5)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        let place = l.bank.store.place(who(20))
+        l.bank.store.kept[place].account.lamports = left
+        f.open.push(spec_t_tx_with_sig(who(3), [
+            Step { program: who(70), accounts: [(who(20), false, true), (who(21), false, true)], data: [] }, sending(who(3), who(4), 5_000_000),
+        ], who(99), 3))
+        f.costs(who(3), 5_000_000)
+        f.moves(who(4), 5_000_000, 0)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        assert l.fill.tried == 1 && l.fill.hung == 0 && l.fill.fine == 1 && l.fill.shaky + l.fill.shaky_failed == 0
+        assert l.bank.store.sure(who(20)) && l.bank.store.balance(who(20)) == 890_880
+        // Nobody knows how much was there.
+        assert l.bank.store.vague(who(21)) && l.bank.store.firm(who(21)) && l.bank.store.balance(who(21)) == SOL + left - 890_880
+        assert l.bank.store.vague(who(4)) && l.bank.store.sure(who(3)) && l.bank.store.balance(who(3)) == f.has(103, who(3))
+    }
+}
+
 test "a wallet that was given away is more than poorer" {
     for away in [false, true] {
         let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL)])

@@ -1106,7 +1106,7 @@ priv fn Live.aside(mut l: Live, move keys: Vec<Key>, until: u64, move coins: Vec
 }
 
 /// That clerk did not take the last question.
-priv fn Live.side_unsent(mut l: Live) {
+fn Live.side_unsent(mut l: Live) {
     if l.fill.side.try_pop() is .Some(errand) { l.side_lost(errand) }
 }
 
@@ -1399,9 +1399,13 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     if sure && !known { l.told_odd(keys, seal, o) }
     if known && loose.len() > 0 {
         l.fill.tried += 1
-        let hung: Vec<Key> = []
-        known = if tried is .Some(p) { p.like(o, l.bank.store, mut hung) } else { false }
-        if known { for one in hung { l.bank.store.blur(l.bank.store.place(one)) } } else { l.fill.hung += 1; sure = false }
+        let (hung, even): (Vec<Key>, Vec<Key>) = ([], [])
+        known = if tried is .Some(p) { p.like(o, l.bank.store, mut hung, mut even) } else { false }
+        if known {
+            for one in hung { l.bank.store.blur(l.bank.store.place(one)) }
+            // Not whoever was only given something: he had the same each time.
+            for one in loose { if holds(even, one.0) { l.bank.store.even(one.0) } }
+        } else { l.fill.hung += 1; sure = false }
     }
     // The fees of a block go to whoever has made it. As long as we do not know who that is, such a wallet has more than we know of. So where a transfer finds
     // too little, nobody is told that it has failed for certain.

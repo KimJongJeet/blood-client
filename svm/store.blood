@@ -198,6 +198,9 @@ fn Store.blur(mut s: Store, place: u64) {
     s.kept[place].vague = true
 }
 
+/// A transaction has left it with so many lamports, whatever it had before.
+fn Store.even(mut s: Store, key: Key) { if s.place(key) != NO_PLACE { s.kept[s.place(key)].vague = false } }
+
 /// A transaction may have written to the account, and nobody knows how it ended. `keys` is what it names, `signer` whether it has the account's word for
 /// more than to pay, and `passed` whether it went through here. Data changes only through the program that the account belongs to.
 pub fn Store.cast_doubt(mut s: Store, key: Key, signer: bool, keys: [Key], passed: bool) {
