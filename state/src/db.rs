@@ -125,6 +125,8 @@ const EPOCH_STAKES_KEY_PREFIX: &[u8; 4] = b"estk";
 const EPOCH_VOTE_STAKES_KEY_PREFIX: &[u8; 4] = b"evsk";
 const EPOCH_SCHEDULE_KEY_PREFIX: &[u8; 4] = b"esch";
 const EPOCH_BLS_KEY_PREFIX: &[u8; 4] = b"ebls";
+/// The root of the stored BLS set of an epoch, if a snapshot manifest brought it.
+const EPOCH_FROZEN_BLS_KEY_PREFIX: &[u8; 4] = b"eblf";
 const EPOCH_STORAGE_VERSION: u8 = 1;
 
 const META_SNAPSHOT_READY: &[u8] = b"snapshot_ready";
@@ -4619,14 +4621,49 @@ impl StateDb {
         self.stake_vote_mirrored.load(Ordering::Acquire)
     }
 
-    /// Persists the SIMD-0357 stake-ranked `EpochBlsSet` for `epoch` into `CF_EPOCH_STAKES`.
+    /// Persists the SIMD-0357 stake-ranked `EpochBlsSet` for `epoch` into `CF_EPOCH_STAKES`, unless the chain's own one is there.
     pub fn put_epoch_bls_validators(
         &self,
         epoch: u64,
         set: &crate::manifest::EpochBlsSet,
     ) -> Result<()> {
+        if self.get_frozen_epoch_bls_set(epoch)?.is_some() {
+            return Ok(());
+        }
         let cf = self.cf(CF_EPOCH_STAKES)?;
         let key = epoch_tagged_key(EPOCH_BLS_KEY_PREFIX, epoch);
+        self.db.put_cf(&cf, key, Self::epoch_bls_record(set))?;
+        Ok(())
+    }
+
+    /// Persists the set that the chain froze for `epoch`, out of the `epoch_stakes` of a snapshot manifest. The chain counts the
+    /// votes of an epoch with the BLS keys that the vote accounts had one epoch earlier, so this one stands above any set that is
+    /// made of the vote accounts of today.
+    pub fn put_frozen_epoch_bls_set(
+        &self,
+        epoch: u64,
+        set: &crate::manifest::EpochBlsSet,
+    ) -> Result<()> {
+        let cf = self.cf(CF_EPOCH_STAKES)?;
+        let mut batch = WriteBatch::default();
+        batch.put_cf(&cf, epoch_tagged_key(EPOCH_BLS_KEY_PREFIX, epoch), Self::epoch_bls_record(set));
+        batch.put_cf(&cf, epoch_tagged_key(EPOCH_FROZEN_BLS_KEY_PREFIX, epoch), set.epoch_validator_set_root);
+        self.db.write(batch)?;
+        Ok(())
+    }
+
+    /// The set that the chain froze for `epoch`, if a snapshot manifest has brought it and it still stands there.
+    pub fn get_frozen_epoch_bls_set(&self, epoch: u64) -> Result<Option<crate::manifest::EpochBlsSet>> {
+        let cf = self.cf(CF_EPOCH_STAKES)?;
+        let Some(root) = self.db.get_cf(&cf, epoch_tagged_key(EPOCH_FROZEN_BLS_KEY_PREFIX, epoch))? else {
+            return Ok(None);
+        };
+        // An older version knows nothing of the root and writes over the set alone.
+        let set = self.get_epoch_bls_validators(epoch)?;
+        Ok(set.filter(|set| !set.validators.is_empty() && set.epoch_validator_set_root[..] == root[..]))
+    }
+
+    fn epoch_bls_record(set: &crate::manifest::EpochBlsSet) -> Vec<u8> {
         let mut buf = Vec::with_capacity(
             1 + 8 + 8 + 4 + 32 + 4 + set.validators.len() * crate::manifest::BBLS_RECORD_LEN,
         );
@@ -4642,8 +4679,7 @@ impl StateDb {
             buf.extend_from_slice(&v.stake.to_le_bytes());
             buf.extend_from_slice(&v.bls_pubkey);
         }
-        self.db.put_cf(&cf, key, buf)?;
-        Ok(())
+        buf
     }
 
     /// Reads the cached `EpochBlsSet` for `epoch` from `CF_EPOCH_STAKES`, if present.
@@ -4721,7 +4757,21 @@ impl StateDb {
     /// if empty), extracts `VoteStateV4` compressed 48-byte BLS pubkeys and stakes, builds the
     /// SIMD-0357 stake-ranked `EpochBlsSet` with `epoch_validator_set_root`, and persists it via
     /// [`Self::put_epoch_bls_set`].
+    ///
+    /// Only for an epoch of which no snapshot manifest has told the keys yet. A validator may change its key at any time, but the
+    /// chain goes on counting its votes under the frozen one: with one wrong key out of 642, most proofs of finality fail.
     pub fn scan_vote_accounts_for_bls(&self, epoch: u64) -> Result<crate::manifest::EpochBlsSet> {
+        if let Some(frozen) = self.get_frozen_epoch_bls_set(epoch)? {
+            return Ok(frozen);
+        }
+        // A set from before the frozen ones were marked. If it is made of the frozen stakes, a manifest has most likely written it.
+        if let Some(kept) = self.get_epoch_bls_set(epoch)?.filter(|set| !set.validators.is_empty()) {
+            let stakes: HashSet<_> = self.get_epoch_vote_stakes(epoch)?.unwrap_or_default().into_iter().collect();
+            if kept.validators.iter().all(|v| stakes.contains(&(v.vote_pubkey, v.node_pubkey, v.stake))) {
+                return Ok(kept);
+            }
+        }
+
         let mut vote_accounts: Vec<([u8; 32], StoredAccount)> = Vec::new();
 
         // 1. Primary scan: Vote program accounts indexed in `CF_PROGRAM_ACCOUNTS`.

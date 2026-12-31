@@ -2094,7 +2094,7 @@ pub(crate) fn persist_manifest(db: &StateDb, slot: u64, manifest: &[u8]) -> Resu
                 }
                 if !ep.vote_account_stakes.is_empty() {
                     let bls = collect_epoch_bls_validators(ep.epoch, &ep.vote_account_stakes);
-                    db.put_epoch_bls_validators(ep.epoch, &bls)
+                    db.put_frozen_epoch_bls_set(ep.epoch, &bls)
                         .context("failed persisting manifest BLS keys")?;
                 }
                 if !ep.vote_stakes.is_empty() || !ep.node_stakes.is_empty() {

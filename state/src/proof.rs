@@ -2282,8 +2282,10 @@ impl EpochValidators {
             let mut rows = set.validators.iter().map(|v| (v.vote_pubkey, v.node_pubkey, v.stake));
             rows.all(|row| frozen.contains(&row))
         };
-        let bls = active
+        let bls = db
+            .get_frozen_epoch_bls_set(epoch)?
             .into_iter()
+            .chain(active)
             .chain(db.get_epoch_bls_validators(epoch)?)
             .find(|set| set.epoch == epoch && is_made_of_these(set));
         Ok(Some(Self { stakes, bls }))

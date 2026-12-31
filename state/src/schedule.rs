@@ -1850,7 +1850,7 @@ fn load_or_compute_epoch_schedule(
     let bls_set = if !vote_stakes_for_bls.is_empty() {
         let derived = collect_epoch_bls_from_vote_accounts(epoch, &vote_stakes_for_bls, &votes);
         let _ = db.put_epoch_bls_validators(epoch, &derived);
-        Some(derived)
+        Some(db.get_frozen_epoch_bls_set(epoch).ok().flatten().unwrap_or(derived))
     } else {
         db.get_epoch_bls_validators(epoch).ok().flatten()
     };
@@ -2029,7 +2029,7 @@ fn persist_manifest_epoch_entries(
 
         let bls_set = if !vote_account_stakes.is_empty() {
             let set = collect_epoch_bls_validators(epoch, &vote_account_stakes);
-            db.put_epoch_bls_validators(epoch, &set)?;
+            db.put_frozen_epoch_bls_set(epoch, &set)?;
             Some(set)
         } else {
             None
@@ -2323,6 +2323,15 @@ pub async fn scan_and_push_vote_accounts_bls(
     Ok(Some(bls_set))
 }
 
+/// Whether the BLS set in use has to be looked up anew: there is none for `epoch`, or the chain froze another one.
+fn bls_set_is_out_of_date(epoch: u64, active: Option<&EpochBlsSet>, frozen: Option<&EpochBlsSet>) -> bool {
+    active.is_none_or(|s| {
+        s.epoch != epoch
+            || s.validators.is_empty()
+            || frozen.is_some_and(|f| f.epoch_validator_set_root != s.epoch_validator_set_root)
+    })
+}
+
 /// Boot-time and periodic epoch-transition mainnet `Vote1111...` BLS scanner task.
 ///
 /// Runs immediately on startup (and re-scans on every epoch transition or while the active
@@ -2383,10 +2392,15 @@ pub async fn run_bls_scanner_loop(
         };
 
         let active_bls = manager.active_bls_set();
+        // Every layer brings the keys that the chain froze. If they differ from the ones in use, they take their place at once.
+        let db_frozen = Arc::clone(&db);
+        let frozen = tokio::task::spawn_blocking(move || db_frozen.get_frozen_epoch_bls_set(current_epoch))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
         let need_scan = last_scanned_epoch != Some(current_epoch)
-            || active_bls
-                .as_ref()
-                .is_none_or(|s| s.epoch != current_epoch || s.validators.is_empty());
+            || bls_set_is_out_of_date(current_epoch, active_bls.as_ref(), frozen.as_ref());
 
         if need_scan {
             match scan_and_push_vote_accounts_bls(
@@ -4320,5 +4334,102 @@ mod tests {
         assert_eq!(pushed_epoch, epoch);
         assert_eq!(pushed_vals.len(), 1);
         assert_eq!(pushed_vals[0].vote_pubkey, vote_pk);
+    }
+
+    /// Mainnet, epoch 1130: the vote account 4YykTGwg94GgHZEPSsQfbaMaEE9HHAHqSuXT65L6C6wf had changed its BLS key, and the chain went
+    /// on counting its votes under the older one. With the newer one 201 of 255 recorded certificates failed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_key_that_the_chain_froze_stands_above_the_one_of_today() {
+        use axum::extract::State as AxumState;
+        use axum::routing::post;
+        use std::sync::Mutex;
+
+        const EPOCH: u64 = 1130;
+        const STAKE: u64 = 199_731_041_859_633;
+        let vote: [u8; 32] =
+            bs58::decode("4YykTGwg94GgHZEPSsQfbaMaEE9HHAHqSuXT65L6C6wf").into_vec().unwrap().try_into().unwrap();
+        let key = |hex: &str| -> [u8; 48] {
+            std::array::from_fn(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+        };
+        let older = key("b0f82eddc9d738978169a491f8b18ba4f3d8ee7728bb41254d7c3d09232c0bbeed4ee6235d456b800ba33139206edf09");
+        let newer = key("94fa66ae7cf1bbe1796ad4584258088ff6283fa1100d22f94813926286cc9a4ef0b0c72bdc800998b78f88301acc5fc8");
+        let node = [7u8; 32];
+        let slot = EPOCH * DEFAULT_SLOTS_PER_EPOCH + 10;
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let mut data = vec![0u8; 256];
+        data[0..4].copy_from_slice(&3u32.to_le_bytes());
+        data[4..36].copy_from_slice(&node);
+        data[144] = 1;
+        data[145..193].copy_from_slice(&newer);
+        db.put_accounts_batch(&[(vote, stored(slot, 1_000_000, VOTE_PROGRAM_ID, data))]).unwrap();
+        db.put_epoch_vote_stakes(EPOCH, &[(vote, node, STAKE)]).unwrap();
+        db.set_snapshot_ready(slot).unwrap();
+        let of = |set: &EpochBlsSet| (set.validators[0].stake, set.validators[0].bls_pubkey);
+
+        let frames: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let router = axum::Router::new()
+            .route(
+                "/internal/votor-epoch",
+                post(|AxumState(frames): AxumState<Arc<Mutex<Vec<Vec<u8>>>>>, body: Bytes| async move {
+                    frames.lock().unwrap().push(body.to_vec());
+                }),
+            )
+            .with_state(Arc::clone(&frames));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = Client::new();
+        let url = format!("http://{addr}/internal/votor-epoch");
+        let manager = Arc::new(ScheduleManager::new());
+        let pushed = || decode_last(&frames.lock().unwrap());
+        fn decode_last(frames: &[Vec<u8>]) -> [u8; 48] {
+            crate::manifest::decode_bbls_frame(frames.last().unwrap()).unwrap().1[0].bls_pubkey
+        }
+
+        // No manifest has told the keys of this epoch: the vote accounts of today are all there is.
+        let first = scan_and_push_vote_accounts_bls(&db, &manager, &client, &url, "key", EPOCH).await.unwrap().unwrap();
+        assert_eq!(of(&first), (STAKE, newer));
+        assert_eq!(pushed(), newer);
+
+        // The next layer brings the frozen ones. The loop hands them to the node, without a start of anything.
+        let frozen = collect_epoch_bls_validators(
+            EPOCH,
+            &[crate::manifest::VoteAccountStake { vote_pubkey: vote, node_pubkey: node, stake: STAKE, bls_pubkey: Some(older) }],
+        );
+        assert!(!bls_set_is_out_of_date(EPOCH, manager.active_bls_set().as_ref(), None));
+        db.put_frozen_epoch_bls_set(EPOCH, &frozen).unwrap();
+        assert!(bls_set_is_out_of_date(EPOCH, manager.active_bls_set().as_ref(), Some(&frozen)));
+        assert!(!bls_set_is_out_of_date(EPOCH, Some(&frozen), Some(&frozen)));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let quiet = Arc::new(AtomicBool::new(false));
+        let handle = tokio::spawn(run_bls_scanner_loop(
+            Arc::clone(&db),
+            Arc::clone(&manager),
+            format!("http://{addr}"),
+            "key".into(),
+            quiet,
+            Arc::clone(&shutdown),
+        ));
+        for _ in 0..200 {
+            if pushed() == older {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        shutdown.store(true, Ordering::Release);
+        let _ = handle.await;
+        assert_eq!(pushed(), older);
+        assert_eq!(manager.active_bls_set(), Some(frozen.clone()));
+
+        // Neither another look at the accounts of today nor what was made of them takes its place, and the questions get the same one.
+        db.put_epoch_bls_set(EPOCH, &first).unwrap();
+        assert_eq!(db.scan_vote_accounts_for_bls(EPOCH).unwrap(), frozen);
+        assert_eq!(db.get_epoch_bls_set(EPOCH).unwrap(), Some(frozen.clone()));
+        let known = crate::proof::EpochValidators::read(&db, EPOCH, Some(first)).unwrap().unwrap();
+        assert_eq!(known.bls_root(), Some(frozen.epoch_validator_set_root));
+        assert_eq!(known.bls, Some(frozen));
+        srv.abort();
     }
 }
