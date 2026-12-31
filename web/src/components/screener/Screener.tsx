@@ -275,7 +275,7 @@ export function Screener() {
       <div className="mt-3 flex flex-wrap items-center justify-between gap-x-8 gap-y-3 text-[13.5px] text-white/50">
         <p>
           {ours
-            ? "New coins, age, 2m block pulse and live counts: Blood-first from our P2P node with fallback on cold paths. Quick buy takes 0% Blood fee."
+            ? "New coins, age, 2m block pulse and live counts come from the blocks our own node reads. Quick buy takes 0% Blood fee."
             : tab === "trending"
               ? "Every active coin on Solana. Quick buy takes 0% Blood fee."
               : "Your starred coins, saved locally in this browser."}

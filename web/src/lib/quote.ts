@@ -347,6 +347,16 @@ export async function payFor(coin: PumpCoin): Promise<{ mint: string; fee: numbe
   return some ? { mint: SOL_MINT, fee: null } : { mint: pair, fee: feeOf(coin) };
 }
 
+/** The same for a coin that pump.fun does not have. It is null for SOL. */
+export async function payElsewhere(mint: string): Promise<string | null> {
+  const { venues, against } = await venuesOf(mint, SOL_MINT);
+  if (venues.length || against) return against;
+  const pair = (await launchCurveOf(mint))?.quote.mint ?? SOL_MINT;
+  if (MONEY.includes(pair)) return pair;
+  const [other, coin] = await Promise.all([venuesOf(pair, SOL_MINT), pumpCoin(pair)]);
+  return other.venues.length || reaches(coin, SOL_MINT, false) ? null : pair;
+}
+
 /** A token that a coin of pump.fun stands on. A swap can change over there, between two of its halves. */
 export interface Gate {
   at: PumpCoin["quote"];
@@ -374,12 +384,14 @@ export function gatesFor(from: Token, to: Token, sold: PumpCoin | null, bought: 
   return [...gates.values()];
 }
 
-/** Why there is no price, in a sentence. `sold` and `bought` are what pump.fun has on the two sides. */
-async function refusal(from: Token, to: Token, sold: PumpCoin | null, bought: PumpCoin | null, { venues, against }: Elsewhere): Promise<string> {
+/** Why there is no price, in a sentence. `sold` and `bought` are what pump.fun has on the two sides, and `curve` is the one of
+ *  another launchpad that a side is still on. */
+async function refusal(from: Token, to: Token, sold: PumpCoin | null, bought: PumpCoin | null, { venues, against }: Elsewhere, curve: LaunchCurve | null, reached: boolean): Promise<string> {
   const buys = bought !== null && (bought.quote.mint === from.mint || sold?.quote.mint !== to.mint);
   const [coin, token, other] = buys ? [bought, to, from] : [sold, from, to];
   const scarce = `There is not enough ${to.symbol} here for that many ${from.symbol}.`;
-  if (venues.length) return scarce;
+  if (venues.length || against === from.mint || against === to.mint || (curve && reached)) return scarce;
+  if (curve) return curve.mint === to.mint ? `${to.symbol} can only be bought with ${await nameOf(curve.quote.mint)}.` : `${from.symbol} can only be sold for ${await nameOf(curve.quote.mint)}.`;
   if (against && (!coin || coin.at === "away")) return MONEY.includes(from.mint) ? `${to.symbol} can only be bought with ${await nameOf(against)}.` : `${from.symbol} can only be sold for ${await nameOf(against)}.`;
   if (!coin || coin.at === "away") return `There is no pool for ${from.symbol} and ${to.symbol} here yet.`;
   const way = wayTo(coin, other.mint) ?? [];
@@ -509,18 +521,31 @@ export async function quote(known: PoolView[] | null, from: Token, to: Token, am
     has.bought ? null : launchCurveOf(to.mint, signal).then((curve) => (has.boughtCurve = curve)),
   ]);
   signal.throwIfAborted();
+  // A curve that stands on another coin is reached over that coin.
+  const stands = [has.soldCurve, has.boughtCurve].map((curve) => (curve && ![from.mint, to.mint, ...MONEY].includes(curve.quote.mint) ? curve.quote : null));
+  const over = await Promise.allSettled(
+    stands.map(async (at, i) => {
+      if (!at) return true;
+      const [{ venues }, between] = await Promise.all([venuesOf((i ? from : to).mint, at.mint, signal), pumpCoin(at.mint, signal), nameOf(at.mint)]);
+      has.gates.push({ at, between, [i ? "firstVenues" : "secondVenues"]: venues });
+      return venues.length > 0 || reaches(between, (i ? from : to).mint, long);
+    }),
+  );
+  signal.throwIfAborted();
   const onCurve = has.soldCurve || has.boughtCurve ? best() : null;
   if (onCurve) return onCurve;
   // Too small for one is too small for all of them, whoever did not answer.
   if (isTooSmall()) throw new Said("The amount is too small.");
 
   // Whoever did not answer may well have had a price.
-  for (const one of [...answers, ...curves]) if (one.status === "rejected") throw one.reason;
+  for (const one of [...answers, ...curves, ...over]) if (one.status === "rejected") throw one.reason;
   const pair = [from.mint, to.mint];
   if (!known || pools.some(({ old, a, b }) => old && pair.includes(a.mint) && pair.includes(b.mint))) throw new Unsaid(SILENT);
   // Each of the two can be had for SOL, but one stands on so many coins that there is no room for the other half beside it.
   const inSol = [has.sold && wayTo(has.sold, SOL_MINT), has.bought && wayTo(has.bought, SOL_MINT)];
   const both = bridges[0]?.mint === SOL_MINT && inSol.every((way, i) => way || has.venues[1 + i]?.venues.length);
   if (both && inSol.some((way) => way && way.length > 1 && !canGo(way, long))) throw new Said(`Swap ${from.symbol} for SOL first.`);
-  throw new Said(await refusal(from, to, has.sold, has.bought, has.venues[0]!));
+  const far = over.findIndex((one) => one.status === "fulfilled" && !one.value);
+  const curve = [has.soldCurve, has.boughtCurve][far] ?? has.boughtCurve ?? has.soldCurve;
+  throw new Said(await refusal(from, to, has.sold, has.bought, has.venues[0]!, curve, far < 0));
 }

@@ -142,7 +142,7 @@ export function ZkClient() {
     <Proof
       title="Newest transactions"
       heads={[["Transaction"], ["Block"], ["Ago", "text-right"]]}
-      columns="grid-cols-[minmax(0,1fr)_6.1rem_3.1rem] sm:grid-cols-[minmax(0,1fr)_7rem_6rem]"
+      columns="grid-cols-[minmax(0,1fr)_6.6rem_3.6rem] sm:grid-cols-[minmax(0,1fr)_7rem_6rem]"
       rows={ROWS}
       lines={changes.slice(0, ROWS + 1).map(({ signature, slot, blockTime }) => ({
         key: signature,

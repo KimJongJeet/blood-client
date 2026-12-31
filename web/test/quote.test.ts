@@ -6,6 +6,7 @@ import { PublicKey } from "@solana/web3.js";
 import { TOKEN } from "../src/lib/amm.ts";
 import { buildSwapOrders, MAX_TX_BYTES, measureOrder } from "../src/lib/carry.ts";
 import { Said, Unsaid } from "../src/lib/ask.ts";
+import type { LaunchCurve } from "../src/lib/launch-curves.ts";
 import type { PumpCoin } from "../src/lib/pump.ts";
 import { readCoin } from "../src/lib/pump-read.ts";
 import {
@@ -20,6 +21,7 @@ import {
   fromVenues,
   priceIn,
   launchedOn,
+  payElsewhere,
   pumpCoin,
   quote,
   quoteDirect,
@@ -56,7 +58,7 @@ const pairKey = (a: Token | string, b: Token | string) => [typeof a === "string"
 /** What the site answers for a coin: the coin, or a status with a sentence. */
 let answers: Record<string, PumpCoin | [number, string]>;
 /** What the route of the launch curves says instead of a clear no. */
-let curves: Record<string, [number, string]>;
+let curves: Record<string, LaunchCurve | [number, string]>;
 /** What Raydium and Meteora have, whatever the pair is, unless overridden in `venuesByPair`. */
 let elsewhere: Elsewhere | [number, string];
 let venuesByPair: Record<string, Elsewhere | [number, string]>;
@@ -72,8 +74,8 @@ beforeEach(() => {
       return Array.isArray(reply) ? Response.json({ error: reply[1] }, { status: reply[0] }) : Response.json(reply);
     }
     if (what === "launch-curve") {
-      const [status, error] = curves[mint] ?? [404, "This is no LaunchLab or DBC curve."];
-      return Response.json({ error }, { status });
+      const reply = curves[mint] ?? [404, "This is no LaunchLab or DBC curve."];
+      return Array.isArray(reply) ? Response.json({ error: reply[1] }, { status: reply[0] }) : Response.json({ curve: reply });
     }
     if (what === "tokens") return Response.json({ token: named("a pool in another coin", "ODD") });
     const answer = answers[mint] ?? [404, "This is no coin of pump.fun."];
@@ -616,4 +618,41 @@ test("oversized 2-hop swap automatically falls back to two sequential orders, ea
   const heavy2 = { ...fromVenues([cpmm2], BRIDGE_USDC, TRUMP, heavy1.least, 25)!, venue: { at: cpmm2, forward: true, turns: 60 } };
   const heavyOrders = await buildSwapOrders(USER.toBase58(), combineHop(BRIDGE_USDC, heavy1, heavy2));
   assert.equal(heavyOrders.length, 2, "2-hop exceeding 1,400,000 CU must fall back to 2 sequential orders");
+});
+
+test("a curve of LaunchLab that stands on another coin is reached over that coin", async () => {
+  const NEW = token("NewXbCJ5Fq8Dkjt3ChuTM8eZzRPqzTWEfPhQqaStr4n", "NEW");
+  const curveIn = (at: Token): LaunchCurve => ({
+    kind: "launchlab",
+    address: "curve",
+    mint: NEW.mint,
+    decimals: NEW.decimals,
+    newer: false,
+    tax: null,
+    quote: { mint: at.mint, decimals: at.decimals, newer: false, tax: null },
+    baseVault: "",
+    quoteVault: "",
+    launchlab: { config: "", platform: "", creator: "", curveType: 0, virtualBase: "1073025605596382", virtualQuote: "30000852951", realBase: "100000000000000", realQuote: "3000000000", totalBaseSell: "793100000000000", totalFundRaising: "85000000000", protocolFeeRate: 2_500, platformFeeRate: 10_000, creatorFeeRate: 0 },
+    dbc: null,
+  });
+  curves[NEW.mint] = curveIn(STRANGE);
+  // Nobody has the coin it stands on for SOL.
+  await assert.rejects(swap(SOL, NEW, 10n ** 8n), { message: "NEW can only be bought with ODD." });
+  await assert.rejects(swap(NEW, SOL, 10n ** 10n), { message: "NEW can only be sold for ODD." });
+  assert.equal(await payElsewhere(NEW.mint), STRANGE.mint);
+  assert.deepEqual((await swap(STRANGE, NEW, 10n ** 8n)).way, ["Raydium LaunchLab curve"]);
+
+  venuesByPair[pairKey(SOL, STRANGE)] = { venues: [venue("cpmm", SOL, 10n ** 13n, STRANGE, 10n ** 13n)], against: null };
+  const there = await swap(SOL, NEW, 10n ** 8n);
+  const back = await swap(NEW, SOL, there.out);
+  assert.deepEqual([there.way, back.way].map((way) => way.map((step) => step.replace(STRANGE.symbol, "it"))), [["Raydium pool to it", "Raydium LaunchLab curve"], ["Raydium LaunchLab curve to it", "Raydium pool"]]);
+  assert.ok(back.out < 10n ** 8n && back.out > 9n * 10n ** 7n, String(back.out));
+  assert.equal(await payElsewhere(NEW.mint), null);
+
+  curves[NEW.mint] = curveIn(SOL);
+  await assert.rejects(swap(NEW, SOL, 10n ** 16n), { message: "There is not enough SOL here for that many NEW." });
+  assert.equal(await payElsewhere(NEW.mint), SOL_MINT);
+  // A pool that was emptied.
+  venuesByPair[pairKey(SOL, STRANGE)] = { venues: [], against: SOL_MINT };
+  await assert.rejects(swap(SOL, STRANGE, 10n ** 8n), { message: "There is not enough ODD here for that many SOL." });
 });

@@ -66,7 +66,7 @@ export const Changes = ({ all }: { all: ExplorerBalanceDelta[] }) => (
         const say = (n: number) => (one.mint ? amount(Math.abs(n)) : sol(Math.abs(n)));
         return (
           <li key={i} className="flex min-h-[63px] flex-wrap items-center gap-x-6 gap-y-1 py-2">
-            <Link href={`/explorer/address/${who}`} prefetch={false} title={who} className="min-w-0 flex-1 truncate font-mono text-[16px] transition-colors hover:text-accent">{short(who, 8)}</Link>
+            <Link href={`/explorer/address/${who}`} prefetch={false} title={who} className="min-w-0 flex-1 truncate font-mono text-[16px] transition-colors hover:text-accent"><span className="sm:hidden">{short(who, 5)}</span><span className="max-sm:hidden">{short(who, 8)}</span></Link>
             <span className="tabular-nums text-white/60 max-sm:hidden">{say(one.before)} to {say(one.after)}</span>
             <span className={`figures min-w-[130px] text-right text-[19px] ${one.delta > 0 ? "text-up" : "text-down"}`}>{one.delta > 0 ? "+" : "-"}{say(one.delta)} {unit}</span>
           </li>

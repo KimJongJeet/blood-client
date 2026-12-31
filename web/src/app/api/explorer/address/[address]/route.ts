@@ -8,6 +8,8 @@ import {
   programLabel,
 } from "@/lib/explorer-read";
 import { KNOWN_FUNDERS } from "@/lib/forensics-read";
+import { readPage } from "@/lib/holders-page";
+import { FIRST_VIEW } from "@/lib/holders-read";
 import { readMarket, readState } from "@/lib/node";
 import { isTooMuch } from "@/lib/pace";
 import { ADDRESS, refuse, shared } from "@/lib/rpc";
@@ -109,9 +111,13 @@ export async function GET(
   const byState = tokens !== null || signatures !== null || read?.source === "blood-state";
   const dataSource = !byState ? "blood-svm" : svm ? "mixed" : "blood-state";
   const about = svm ?? untold(address);
+  // Our books know the holders of a coin only if they saw it from its first trade on. Of any other its accounts are counted.
+  const coin = about.mintInfo;
+  const mintInfo = coin && !coin.whole ? { ...coin, holders: await readPage(address, FIRST_VIEW.holders, 0).then((page) => page?.count ?? null, () => null) } : coin;
   const payload: ExplorerAddressData = {
     ...about,
     ...(svm ? asHeld(svm, tokens) : {}),
+    mintInfo,
     kind: account?.executable ? "program" : about.kind,
     account,
     solBalance: read ? (account?.lamports ?? 0) / LAMPORTS_PER_SOL : null,

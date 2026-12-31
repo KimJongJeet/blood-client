@@ -11,7 +11,7 @@ import type { Market } from "@/lib/market";
 import { formatTipSol, JITO_TIP_PRESETS } from "@/lib/mev-shield";
 import { usePools } from "@/lib/pools";
 import type { WalletPosition } from "@/lib/position";
-import { afterMiss, type Asked, feeWords, launchedOn, payFor, pumpCoin, quote, venuesOf } from "@/lib/quote";
+import { afterMiss, type Asked, feeWords, launchedOn, payElsewhere, payFor, pumpCoin, quote } from "@/lib/quote";
 import { brief, dollars, fromUnits, nice, percent, SOL_MINT, type Token, toNumber, toUnits, USDC_MINT } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
 import {
@@ -189,7 +189,7 @@ const placeOf = (step: string) => step.split(" to ")[0];
 async function payerOf(mint: string): Promise<{ payer: Token; fee: number | null }> {
   if (mint === SOL_MINT) return { payer: USDC_TOKEN, fee: null };
   const coin = await pumpCoin(mint).then((one) => (one?.at === "away" ? null : one), () => null);
-  const { mint: other, fee } = coin ? await payFor(coin) : { mint: (await venuesOf(mint, SOL_MINT).catch(() => null))?.against, fee: null };
+  const { mint: other, fee } = coin ? await payFor(coin) : { mint: await payElsewhere(mint).catch(() => null), fee: null };
   return { payer: (other && other !== SOL_MINT && (await findToken(other))) || SOL_TOKEN, fee };
 }
 

@@ -27,7 +27,7 @@ export function Strips({ label, strips, unit = "bytes", caption }: { label: stri
                   className={`grid min-w-[3px] place-items-center overflow-hidden text-[16px] font-semibold ${i === 0 ? "rounded-l-[9px]" : ""} ${i === strip.pieces.length - 1 ? "rounded-r-[9px]" : ""}`}
                   style={{ flex: `${bytes} 1 0px`, background: TONES[tone].fill, color: TONES[tone].ink }}
                 >
-                  {bytes / longest > 0.09 && count(bytes)}
+                  {bytes / longest > 0.09 && <span className={bytes / longest > 0.2 ? "" : "max-sm:hidden"}>{count(bytes)}</span>}
                 </span>
               ))}
             </div>
