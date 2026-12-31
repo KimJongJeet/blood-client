@@ -414,7 +414,7 @@ pub fn Market.add(mut m: Market, move c: Coin) {
     let (mint, curve, pool) = (c.mint, c.curve, c.pool)
     c.asked = m.now
     m.warm_quote(c.quote)
-    if c.quote != WRAPPED && c.quote != USDC && !m.index.contains(c.quote) && m.quotes.len() < 100 { m.quotes.push(c.quote) }
+    if c.quote != WRAPPED && !is_dollar(c.quote) && !m.index.contains(c.quote) && m.quotes.len() < 100 { m.quotes.push(c.quote) }
     let place = m.coins.len()
     if place < m.coins_max || m.cold.takes() { m.coins.push(move c) } else {
         place = 0
@@ -723,14 +723,17 @@ fn coin_same(a: f64, b: f64) -> bool { (a - b).abs() <= std.f64.max(a.abs(), b.a
 /// Forgets what a SOL cost when that was said too long ago.
 pub fn Market.forget_sol(mut m: Market) { if m.sol > 0.0 && m.sol_at + SOL_FRESH <= m.now { m.sol = 0.0 } }
 
+/// Whether one of it is a dollar.
+pub fn is_dollar(mint: Key) -> bool { mint == USDC || mint == USDT }
+
 /// What a coin that others trade against costs in dollars, 0 if we do not know it.
 pub fn Market.rate(m: Market, quote: Key) -> f64 {
     if quote == WRAPPED { return m.sol }
-    if quote == USDC { return 1.0 }
+    if is_dollar(quote) { return 1.0 }
     let .Some(place) = m.index.get_cloned(quote) else { return 0.0 }
     if m.is_old(place) { return 0.0 }
     let other = m.coins[place].quote
-    m.coins[place].price * (if other == WRAPPED { m.sol } else if other == USDC { 1.0 } else { 0.0 })
+    m.coins[place].price * (if other == WRAPPED { m.sol } else if is_dollar(other) { 1.0 } else { 0.0 })
 }
 
 /// A trade as the programs tell it, in the smallest units; `inside` and `coins_inside` are what the curve or the pool has afterwards, `imagined` is money
@@ -1024,7 +1027,7 @@ pub fn Market.record_venue_trade(mut m: Market, store: Store, at: u64, buy: bool
             }
             let c = Coin {
                 mint, name: words.0, symbol: words.1, uri: words.2, maker: SYSTEM, made: 0, slot: 0,
-                quote, small: m.venues.pools[at].base_small, quote_small: m.venues.pools[at].quote_small, supply, curve: SYSTEM, for_sale: 0, unsold: 0,
+                quote: if quote == USDT { USDC } else { quote }, small: m.venues.pools[at].base_small, quote_small: m.venues.pools[at].quote_small, supply, curve: SYSTEM, for_sale: 0, unsold: 0,
                 pool: .None, bonded: 0, mayhem: false, price: told, inside: money,
                 seconds: [], minutes: [], hours: [], wallets: [], who: std.SecureMap.with_key(m.secret),
                 holders: 0, trades: [], transfers: [], traded: 0, heard: m.now, whole: false, imagined: 0,

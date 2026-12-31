@@ -45,7 +45,7 @@ pub const BM_COIN_TRANSFERS: u64 = 2_048
 pub const BM_COIN_SECONDS: u64 = 7_200
 pub const BM_COIN_MINUTES: u64 = 10_080
 pub const BM_COIN_HOURS: u64 = 8_760
-pub const BM_VENUES_FULL: u64 = 40_000
+pub const BM_VENUES_FULL: u64 = 100_000
 /// 700,000 come in a day, at 84 bytes in the file and about twice that in memory.
 pub const BM_FUNDERS_FULL: u64 = 10_000_000
 

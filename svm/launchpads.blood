@@ -505,7 +505,7 @@ pub fn Market.page_pads(m: Market, store: Store) -> Vec<u8> {
 
 /// What a coin is paid with. If we do not follow that one itself, its own account says how it is called.
 priv fn Market.pair_name(m: Market, store: Store, quote: Key) -> str {
-    if quote != WRAPPED && quote != USDC && m.find(quote) is .None && store.account(quote) is .Some(a) {
+    if quote != WRAPPED && !is_dollar(quote) && m.find(quote) is .None && store.account(quote) is .Some(a) {
         if store.words_of(quote, a) is .Some(words) { if words.1.len() > 0 { return words.1 } }
     }
     m.quote_symbol(quote)

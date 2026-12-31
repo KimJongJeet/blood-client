@@ -671,15 +671,7 @@ pub fn Market.exp_record_step_tx(
                 if lam.is_finite() && lam > 0.0 { trade_money_raw = lam.to_u64() }
             }
             if fallback_prog == SYSTEM {
-                fallback_prog = if vp.kind == VENUE_RAYDIUM_V4 {
-                    RAYDIUM_V4
-                } else if vp.kind == VENUE_RAYDIUM_CPMM {
-                    RAYDIUM_CPMM
-                } else if vp.kind == VENUE_METEORA_DAMM {
-                    METEORA_DAMM
-                } else {
-                    SYSTEM
-                }
+                fallback_prog = venue_program(vp.kind)
             }
             break
         }

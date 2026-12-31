@@ -802,6 +802,7 @@ priv struct PoolRow {
 fn Market.quote_symbol(m: Market, quote: Key) -> str {
     if quote == WRAPPED { return "SOL" }
     if quote == USDC { return "USDC" }
+    if quote == USDT { return "USDT" }
     if quote == PUMP_TOKEN { return "PUMP" }
     if m.find(quote) is .Some(place) {
         if m.coins[place].symbol.len() > 0 { return m.coins[place].symbol.clone() }

@@ -858,7 +858,7 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
             // The market may know from before how much the wallet had.
             before = .Some((h.0, h.1, l.market.amount_of(h.0, h.1)))
         }
-        if venue_pool_deps(is.owner, is.data).len() > 0 { pools.push(one) }
+        if is_venue_pool(is.owner, is.data) { pools.push(one) }
         l.bank.store.put_at(one, move is, from)
         if l.bank.store.home(l.bank.store.place(one)) is .Some(home) { homes.push(home) }
         if errand.aim == .Start { l.bank.store.pin(one) }
@@ -886,7 +886,7 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
     }
     for pool in pools {
         if l.fill.phase != .Run { continue }
-        if l.bank.store.account(pool) is .Some(a) { for dep in venue_pool_deps(a.owner, a.data) { if dep != SYSTEM { l.later(dep) } } }
+        if l.bank.store.account(pool) is .Some(a) { for dep in venue_pool_deps(pool, a.owner, a.data) { if dep != SYSTEM { l.later(dep) } } }
         l.market.sync_venue_pool(l.bank.store, pool)
     }
     if l.fill.phase != .Run { return }

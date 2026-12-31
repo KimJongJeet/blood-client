@@ -50,7 +50,7 @@ test "Scale profiles and env override parsing keep standard low-RAM defaults and
     assert std_s.exp_addr_sigs_max == 32 && bm.exp_addr_sigs_max == 256
     assert std_s.coins_max == 12_000 && bm.coins_max == 250_000
     assert std_s.funders_max == 400_000 && bm.funders_max == 10_000_000
-    assert std_s.venues_max == 8_000 && bm.venues_max == 40_000
+    assert std_s.venues_max == 8_000 && bm.venues_max == 100_000
     assert std_s.fees_slots_max == 150 && bm.fees_slots_max == 1_500
     assert std_s.fees_accounts_max == 256 && bm.fees_accounts_max == 4_096
     assert std_s.rpc_lacks_most == 256 && bm.rpc_lacks_most == 2_048

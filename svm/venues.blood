@@ -1,4 +1,4 @@
-/// Live multi-DEX pool indexing for Raydium AMM v4, Raydium CPMM, and Meteora DAMM v2.
+/// Live multi-DEX pool indexing for Raydium AMM v4, CPMM and CLMM, Meteora DAMM v2 and DLMM, and Orca.
 ///
 /// Pool state and reserves are read directly from accounts in `Store` after transactions execute,
 /// and trade direction/volume are derived from `Holding` vault balance changes.
@@ -7,11 +7,22 @@ namespace svm
 pub const RAYDIUM_V4: Key = key("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8")
 pub const RAYDIUM_CPMM: Key = key("CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C")
 pub const METEORA_DAMM: Key = key("cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG")
+pub const RAYDIUM_CLMM: Key = key("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK")
+pub const ORCA: Key = key("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc")
+pub const METEORA_DLMM: Key = key("LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo")
 pub const PUMP_TOKEN: Key = key("pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn")
+pub const USDT: Key = key("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB")
 
 pub const VENUE_RAYDIUM_V4: u8 = 1
 pub const VENUE_RAYDIUM_CPMM: u8 = 2
 pub const VENUE_METEORA_DAMM: u8 = 3
+/// From here on the money of a pool lies in stretches of prices, chosen by those who have put it there.
+pub const VENUE_RAYDIUM_CLMM: u8 = 4
+pub const VENUE_ORCA: u8 = 5
+pub const VENUE_METEORA_DLMM: u8 = 6
+
+/// The program of each kind of pool, the first one of kind 1.
+pub const VENUE_PROGRAMS: [Key; 6] = [RAYDIUM_V4, RAYDIUM_CPMM, METEORA_DAMM, RAYDIUM_CLMM, ORCA, METEORA_DLMM]
 
 /// Maximum number of external AMM pools retained in memory, and hourly buckets kept per pool (25h for 24h rolling window + prior anchor).
 pub const VENUES_FULL: u64 = 8_000
@@ -134,7 +145,13 @@ pub fn Venues.learn_vaults(mut v: Venues, at: u64) {
     v.by_vault.insert(v.pools[at].vault_quote, at)
 }
 
-pub fn is_venue_program(k: Key) -> bool { k == RAYDIUM_V4 || k == RAYDIUM_CPMM || k == METEORA_DAMM }
+pub fn is_venue_program(k: Key) -> bool {
+    for one in VENUE_PROGRAMS { if k == one { return true } }
+    false
+}
+
+/// The program that pools of this kind belong to.
+pub fn venue_program(kind: u8) -> Key { if kind >= 1 && kind.to_u64() <= VENUE_PROGRAMS.len() { VENUE_PROGRAMS[kind.to_u64() - 1] } else { SYSTEM } }
 
 pub fn venue_dex_name(kind: u8) -> str {
     if kind == VENUE_RAYDIUM_V4 {
@@ -143,6 +160,12 @@ pub fn venue_dex_name(kind: u8) -> str {
         "Raydium CPMM"
     } else if kind == VENUE_METEORA_DAMM {
         "Meteora DAMM v2"
+    } else if kind == VENUE_RAYDIUM_CLMM {
+        "Raydium CLMM"
+    } else if kind == VENUE_ORCA {
+        "Orca"
+    } else if kind == VENUE_METEORA_DLMM {
+        "Meteora DLMM"
     } else {
         "AMM"
     }
@@ -362,14 +385,14 @@ priv fn sat_add_u64(a: u64, b: u64) -> u64 {
 }
 
 priv fn quote_rank(mint: Key) -> u8 {
-    if mint == WRAPPED { 3 } else if mint == USDC { 2 } else if mint == PUMP_TOKEN { 1 } else { 0 }
+    if mint == WRAPPED { 4 } else if mint == USDC { 3 } else if mint == USDT { 2 } else if mint == PUMP_TOKEN { 1 } else { 0 }
 }
 
 /// Identifies `(base_is_a, base, quote)` for a pool's two mints. Returns `.None` for unsupported pairs.
 priv fn venue_pair(mint_a: Key, mint_b: Key) -> Option<(bool, Key, Key)> {
     if mint_a == mint_b || mint_a == SYSTEM || mint_b == SYSTEM { return .None }
-    if mint_a == WRAPPED && mint_b == USDC { return .Some((true, WRAPPED, USDC)) }
-    if mint_a == USDC && mint_b == WRAPPED { return .Some((false, WRAPPED, USDC)) }
+    if mint_a == WRAPPED && is_dollar(mint_b) { return .Some((true, WRAPPED, mint_b)) }
+    if is_dollar(mint_a) && mint_b == WRAPPED { return .Some((false, WRAPPED, mint_a)) }
     let ra = quote_rank(mint_a)
     let rb = quote_rank(mint_b)
     if ra == 0 && rb == 0 { return .None }
@@ -398,8 +421,9 @@ priv fn store_vault_balance(store: Store, vault: Key, expected_mint: Key) -> Opt
     .Some(h.2)
 }
 
-/// Parses a Raydium AMM v4 (752B), Raydium CPMM (637B), or Meteora DAMM v2 (1112B) pool account in `store`.
-priv fn read_venue_pool(store: Store, pool_key: Key, slot: u64, now: u64) -> Option<VenueSample> {
+/// Reads the pool in the account `pool_key`, if it is one of a kind that we know. `near` are the accounts that a transaction has named with it: what else
+/// belongs to the pool is looked for among them first.
+priv fn read_venue_pool(store: Store, pool_key: Key, slot: u64, now: u64, near: [Key]) -> Option<VenueSample> {
     let place = store.place(pool_key)
     if place == NO_PLACE { return .None }
     let a: view Account = store.kept[place].account
@@ -413,6 +437,9 @@ priv fn read_venue_pool(store: Store, pool_key: Key, slot: u64, now: u64) -> Opt
     if a.owner == METEORA_DAMM && d.len() == 1112 {
         return read_meteora_damm(store, pool_key, d, slot, now)
     }
+    if a.owner == RAYDIUM_CLMM && d.len() == 1544 { return read_raydium_clmm(store, pool_key, d, now) }
+    if a.owner == ORCA && d.len() == 653 { return read_orca(store, pool_key, d) }
+    if a.owner == METEORA_DLMM && d.len() == 904 { return read_meteora_dlmm(store, pool_key, d, slot, now, near) }
     .None
 }
 
@@ -548,8 +575,142 @@ priv fn read_meteora_damm(store: Store, pool_key: Key, d: [u8], slot: u64, now: 
     })
 }
 
+priv const TWO_64: f64 = 18_446_744_073_709_551_616.0
+
+priv fn load_u128(d: [u8], at: u64) -> f64 { std.bytes.load_u64_le(d, at).to_f64() + std.bytes.load_u64_le(d, at + 8).to_f64() * TWO_64 }
+
+priv fn raised(one: f64, times: u64) -> f64 {
+    let (out, by, left) = (1.0f64, one, times)
+    while left > 0 {
+        if left & 1 == 1 { out = out * by }
+        by = by * by
+        left = left >> 1
+    }
+    out
+}
+
+/// A pool whose money lies in stretches of prices, but not yet how much of it lies at the price of now. `each` is what the first coin costs in the second
+/// one, both in their smallest units. `owed` lies in the vaults and is not the pool's any more.
+priv fn read_stretched(
+    store: Store, pool_key: Key, kind: u8, mints: (Key, Key), vaults: (Key, Key), digits: (u64, u64), owed: (u64, u64), each: f64, made: u64,
+) -> Option<VenueSample> {
+    if !each.is_finite() || each <= 0.0 { return .None }
+    let (base_is_first, base, quote) = venue_pair(mints.0, mints.1)?
+    let one = store_vault_balance(store, vaults.0, mints.0)?.saturating_sub(owed.0)
+    let two = store_vault_balance(store, vaults.1, mints.1)?.saturating_sub(owed.1)
+    if one == 0 && two == 0 { return .None }
+    let (small_one, small_two) = (venue_small(store, mints.0, digits.0)?, venue_small(store, mints.1, digits.1)?)
+    let (vault_base, vault_quote, base_small, quote_small, raw_base, raw_quote, raw_price) = if base_is_first {
+        (vaults.0, vaults.1, small_one, small_two, one, two, each)
+    } else {
+        (vaults.1, vaults.0, small_two, small_one, two, one, 1.0 / each)
+    }
+    let price = raw_price * base_small / quote_small
+    if !price.is_finite() || price <= 0.0 { return .None }
+    .Some(VenueSample {
+        address: pool_key, kind, base, quote, vault_base, vault_quote, base_small, quote_small,
+        base_reserve: raw_base.to_f64() / base_small, quote_reserve: raw_quote.to_f64() / quote_small, deep: 0.0, price, made,
+    })
+}
+
+/// A pool with coins for every price that is as hard to move as this one would hold `raw` of the money. It is never deeper than what really lies in it.
+priv fn VenueSample.lies(mut s: VenueSample, raw: f64) { s.deep = if raw.is_finite() && raw > 0.0 { std.f64.min(s.quote_reserve, raw / s.quote_small) } else { 0.0 } }
+
+priv fn read_raydium_clmm(store: Store, pool_key: Key, d: [u8], now: u64) -> Option<VenueSample> {
+    let opens = std.bytes.load_u64_le(d, 1080)
+    // Bit 4 of the status: nobody can swap.
+    if d[389] & 16 != 0 || now > 0 && now < opens { return .None }
+    let mints = (key_at(d, 73), key_at(d, 105))
+    let owed = (
+        sat_add_u64(std.bytes.load_u64_le(d, 309), std.bytes.load_u64_le(d, 1064)),
+        sat_add_u64(std.bytes.load_u64_le(d, 317), std.bytes.load_u64_le(d, 1072)),
+    )
+    let root = load_u128(d, 253) / TWO_64
+    let s = read_stretched(
+        store, pool_key, VENUE_RAYDIUM_CLMM, mints, (key_at(d, 137), key_at(d, 169)), (d[233].to_u64(), d[234].to_u64()), owed, root * root, venue_open_time(opens),
+    )?
+    let liquidity = load_u128(d, 237)
+    s.lies(if s.quote == mints.1 { liquidity * root } else { liquidity / root })
+    .Some(move s)
+}
+
+priv fn read_orca(store: Store, pool_key: Key, d: [u8]) -> Option<VenueSample> {
+    let mints = (key_at(d, 101), key_at(d, 181))
+    let owed = (std.bytes.load_u64_le(d, 85), std.bytes.load_u64_le(d, 93))
+    let root = load_u128(d, 65) / TWO_64
+    let s = read_stretched(store, pool_key, VENUE_ORCA, mints, (key_at(d, 133), key_at(d, 213)), (0, 0), owed, root * root, 0)?
+    let liquidity = load_u128(d, 49)
+    s.lies(if s.quote == mints.1 { liquidity * root } else { liquidity / root })
+    .Some(move s)
+}
+
+/// Meteora's DLMM keeps the money in bins, each of which has one price, a step higher than the one before. 70 of them lie in one account.
+const BINS: u64 = 70
+const BINS_SIZE: u64 = 10_136
+const BIN_SIZE: u64 = 144
+priv const FIRST_BIN: u64 = 56
+
+/// The bin where the price of a DLMM pool is, counted from the first one of its account, and which account that is.
+priv fn bin_of(d: [u8]) -> (u64, i64) {
+    let id = std.bytes.load_u32_le(d, 76).to_i32().to_i64()
+    let many = BINS.to_i64()
+    let index = if id >= 0 { id / many } else { (id + 1) / many - 1 }
+    ((id - index * many).to_u64(), index)
+}
+
+/// Where the bins of a DLMM pool lie, among them the one of its price.
+fn bins_of(pool: Key, d: [u8]) -> Key {
+    let words = std.bytes.of_str("bin_array")
+    words.push_bytes(pool.bytes)
+    words.push_u64_le(bin_of(d).1.to_u64())
+    derived(words, METEORA_DLMM)
+}
+
+priv fn read_meteora_dlmm(store: Store, pool_key: Key, d: [u8], slot: u64, now: u64, near: [Key]) -> Option<VenueSample> {
+    let opens = std.bytes.load_u64_le(d, 816)
+    let point = if d[86] == 0 { slot } else { now }
+    let step = std.bytes.load_u16_le(d, 80).to_f64() / 10_000.0
+    if d[82] != 0 || step <= 0.0 || point > 0 && point < opens { return .None }
+    let id = std.bytes.load_u32_le(d, 76).to_i32().to_i64()
+    let each = if id >= 0 { raised(1.0 + step, id.to_u64()) } else { 1.0 / raised(1.0 + step, (0 - id).to_u64()) }
+    let mints = (key_at(d, 88), key_at(d, 120))
+    let owed = (std.bytes.load_u64_le(d, 216), std.bytes.load_u64_le(d, 224))
+    let made = if d[86] == 0 { 0 } else { venue_open_time(opens) }
+    let s = read_stretched(store, pool_key, VENUE_METEORA_DLMM, mints, (key_at(d, 152), key_at(d, 184)), (0, 0), owed, each, made)?
+    let (at, index) = bin_of(d)
+    let place = NO_PLACE
+    for one in near {
+        let there = store.place(one)
+        if there == NO_PLACE { continue }
+        let a: view Account = store.kept[there].account
+        if a.owner == METEORA_DLMM && a.data.len() == BINS_SIZE && key_at(a.data, 24) == pool_key && std.bytes.load_u64_le(a.data, 8) == index.to_u64() { place = there; break }
+    }
+    if place == NO_PLACE { place = store.place(bins_of(pool_key, d)) }
+    // Whoever does not know the bins cannot say how much lies there.
+    if place == NO_PLACE || store.kept[place].account.data.len() != BINS_SIZE { s.deep = -1.0; return .Some(move s) }
+    let bins: [u8] = store.kept[place].account.data
+    // One bin more or less says little. It counts what lies within one percent, as far as this account goes, and at least the bin of the price itself.
+    let reach = (0.01 / step).to_u64()
+    let (low, high) = (at.saturating_sub(reach), std.num.min(at + reach, BINS - 1))
+    let sum: f64 = 0.0
+    for bin in low..high + 1 {
+        let from = FIRST_BIN + bin * BIN_SIZE
+        sum += std.bytes.load_u64_le(bins, from).to_f64() * each + std.bytes.load_u64_le(bins, from + 8).to_f64()
+    }
+    let mean = sum / (high + 1 - low).to_f64()
+    s.lies(2.0 * (if s.quote == mints.1 { mean } else { mean / each }) / step)
+    .Some(move s)
+}
+
+/// Whether an account is a pool of a kind that we know.
+pub fn is_venue_pool(owner: Key, data: [u8]) -> bool {
+    let many = data.len()
+    owner == RAYDIUM_V4 && many == 752 || owner == RAYDIUM_CPMM && many == 637 || owner == METEORA_DAMM && many == 1112 || owner == RAYDIUM_CLMM && many == 1544
+        || owner == ORCA && many == 653 || owner == METEORA_DLMM && many == 904
+}
+
 /// Returns the vault, mint, and config accounts required to execute swaps against a newly loaded venue pool.
-pub fn venue_pool_deps(owner: Key, data: [u8]) -> Vec<Key> {
+pub fn venue_pool_deps(pool: Key, owner: Key, data: [u8]) -> Vec<Key> {
     if owner == RAYDIUM_V4 && data.len() == 752 {
         return [key_at(data, 336), key_at(data, 368), key_at(data, 400), key_at(data, 432)]
     }
@@ -558,6 +719,13 @@ pub fn venue_pool_deps(owner: Key, data: [u8]) -> Vec<Key> {
     }
     if owner == METEORA_DAMM && data.len() == 1112 {
         return [key_at(data, 232), key_at(data, 264), key_at(data, 168), key_at(data, 200)]
+    }
+    if owner == RAYDIUM_CLMM && data.len() == 1544 {
+        return [key_at(data, 137), key_at(data, 169), key_at(data, 73), key_at(data, 105), key_at(data, 9), key_at(data, 201)]
+    }
+    if owner == ORCA && data.len() == 653 { return [key_at(data, 133), key_at(data, 213), key_at(data, 101), key_at(data, 181)] }
+    if owner == METEORA_DLMM && data.len() == 904 {
+        return [key_at(data, 152), key_at(data, 184), key_at(data, 88), key_at(data, 120), bins_of(pool, data)]
     }
     []
 }
@@ -593,6 +761,20 @@ priv fn find_vault_swap(holdings: [Holding], vault_base: Key, vault_quote: Key) 
     }
 }
 
+/// Whether somebody has traded at the price of a pool whose money lies in stretches: what he has paid for a coin is what it cost before or after, or something
+/// between, give or take the fees. Whoever moves his money to other prices moves both vaults too.
+priv fn at_price(was: f64, is: f64, paid: f64, coins: f64) -> bool {
+    let each = paid / coins
+    let (low, high) = if was > 0.0 { (std.f64.min(was, is), std.f64.max(was, is)) } else { (is, is) }
+    each >= low * 0.8 && each <= high * 1.25
+}
+
+/// How deep the pool is that `s` was read from. If its bins are not there, it is as deep as before.
+priv fn Venues.deep_of(v: Venues, s: VenueSample) -> f64 {
+    if s.deep >= 0.0 { return s.deep }
+    if v.by_pool.get_cloned(s.address) is .Some(at) { v.pools[at].deep } else { 0.0 }
+}
+
 /// Who has traded in a pool that does not say so: of all whose coins have changed that way whoever has signed, and among those the one with the most. If what
 /// this pool gave went into another one, it is whoever paid for the transaction.
 priv fn Market.find_venue_trader(m: Market, store: Store, holdings: [Holding], base: Key, vault_base: Key, buy: bool, keys: [Key]) -> Key {
@@ -614,15 +796,16 @@ priv fn Market.find_venue_trader(m: Market, store: Store, holdings: [Holding], b
 /// Refreshes a single venue pool's price and liquidity from `store` without recording a trade.
 pub fn Market.sync_venue_pool(mut m: Market, store: Store, pool_key: Key) {
     if m.now == 0 || m.spots.contains(pool_key) || m.in_pad_pool(store, pool_key, [], [], [0; 64], ORIGIN_EMPTY) { return }
-    let .Some(sample) = read_venue_pool(store, pool_key, m.slot, m.now) else { m.empty_venue(store, pool_key); return }
+    let .Some(sample) = read_venue_pool(store, pool_key, m.slot, m.now, []) else { m.empty_venue(store, pool_key); return }
     let liq_usd = venue_usd(sample.base_reserve, sample.quote_reserve, sample.price, m.rate(sample.quote))
+    let deep = m.venues.deep_of(sample)
     // Whether the price of a coin comes from it that is in doubt, and how the pool stood as far as we knew.
     let led = m.led_by(pool_key)
     let (since, was): (u64, f64) = if led == NO_PLACE { (0, 0.0) } else { (m.coins[led].open_at, m.coins[led].price) }
     let (base_had, quote_had): (f64, f64) = if m.venues.find_pool(pool_key) is .Some(at) { (m.venues.pools[at].base_reserve, m.venues.pools[at].quote_reserve) } else { (0.0, 0.0) }
     let place = m.venues.upsert(
         sample.address, sample.kind, sample.base, sample.quote, sample.vault_base, sample.vault_quote,
-        sample.base_small, sample.quote_small, sample.made, m.now, sample.price, liq_usd, sample.base_reserve, sample.quote_reserve, sample.deep,
+        sample.base_small, sample.quote_small, sample.made, m.now, sample.price, liq_usd, sample.base_reserve, sample.quote_reserve, deep,
     )
     m.met_venue(store, place)
     m.follow(store, place)
@@ -641,7 +824,7 @@ pub fn Market.meet_venues(mut m: Market, store: Store) {
     for plain in [true, false] {
         for at in 0..m.venues.pools.len() {
             let quote = m.venues.pools[at].quote
-            if (quote == WRAPPED || quote == USDC) != plain { continue }
+            if (quote == WRAPPED || is_dollar(quote)) != plain { continue }
             let pool = m.venues.pools[at].address
             if store.knows(pool) && store.knows(m.venues.pools[at].vault_base) && store.knows(m.venues.pools[at].vault_quote) { m.sync_venue_pool(store, pool) }
         }
@@ -663,7 +846,7 @@ priv fn Market.empty_venue(mut m: Market, store: Store, pool: Key) {
     m.follow(store, at)
 }
 
-/// Inspects any Raydium v4, Raydium CPMM, or Meteora DAMM v2 pools touched by a passing transaction,
+/// Inspects the pools of all kinds that we know which a passing transaction has touched,
 /// updating pool liquidity/price/24h stats and recording live coin trades & candles.
 fn Market.hear_venues(mut m: Market, store: Store, keys: [Key], holdings: [Holding], seal: [u8; 64]) {
     m.hear_venues_origin(store, keys, holdings, seal, ORIGIN_EMPTY)
@@ -673,7 +856,7 @@ fn Market.hear_venues(mut m: Market, store: Store, keys: [Key], holdings: [Holdi
 pub fn Market.hear_venues_origin(mut m: Market, store: Store, keys: [Key], holdings: [Holding], seal: [u8; 64], origin: TradeOrigin) {
     for k in keys {
         if m.in_pad_pool(store, k, keys, holdings, seal, origin) { continue }
-        let .Some(sample) = read_venue_pool(store, k, m.slot, m.now) else { m.empty_venue(store, k); continue }
+        let .Some(sample) = read_venue_pool(store, k, m.slot, m.now, keys) else { m.empty_venue(store, k); continue }
         if m.venues.find_pool(sample.address) is .Some(known) {
             // It ran on a pool as that stood before a gap: neither the price nor the sum is the chain's. Its accounts are read again.
             let lost = [sample.address, sample.vault_base, sample.vault_quote]
@@ -690,19 +873,21 @@ pub fn Market.hear_venues_origin(mut m: Market, store: Store, keys: [Key], holdi
             .Some(old_idx) => m.venues.pools[old_idx].price,
             .None => 0.0,
         }
+        let deep = m.venues.deep_of(sample)
         let vplace = m.venues.upsert(
             sample.address, sample.kind, sample.base, sample.quote, sample.vault_base, sample.vault_quote,
-            sample.base_small, sample.quote_small, sample.made, m.now, sample.price, liq_usd, sample.base_reserve, sample.quote_reserve, sample.deep,
+            sample.base_small, sample.quote_small, sample.made, m.now, sample.price, liq_usd, sample.base_reserve, sample.quote_reserve, deep,
         )
         m.met_venue(store, vplace)
         let .Some((buy, base_delta, quote_delta)) = find_vault_swap(holdings, sample.vault_base, sample.vault_quote) else { m.follow(store, vplace); continue }
         let quote_whole = quote_delta.to_f64() / sample.quote_small
         let base_whole = base_delta.to_f64() / sample.base_small
+        if sample.kind >= VENUE_RAYDIUM_CLMM && !at_price(was_price, sample.price, quote_whole, base_whole) { m.follow(store, vplace); continue }
         let trade_usd = if rate > 0.0 { quote_whole * rate } else { 0.0 }
         m.venues.pools[vplace].record_hour(m.now, was_price, sample.price, trade_usd)
         m.notes.pools.push((sample.address, m.now, trade_usd))
-        // Track SOL/USDC as a venue pool only; skip creating a meme-coin entry for wrapped SOL or USDC.
-        if sample.base == WRAPPED || sample.base == USDC { continue }
+        // SOL against dollars is a pool like the others, but neither is a coin of its own here.
+        if sample.base == WRAPPED || is_dollar(sample.base) { continue }
         let who = m.find_venue_trader(store, holdings, sample.base, sample.vault_base, buy, keys)
         m.record_venue_trade(store, vplace, buy, who, base_whole, quote_whole, seal, origin)
     }

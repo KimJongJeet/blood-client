@@ -1,0 +1,207 @@
+namespace svm
+
+// Pools whose money lies in stretches of prices: Raydium's CLMM, Orca's Whirlpools and Meteora's DLMM.
+
+/// Puts a number of 128 bits, 64 of them behind the point.
+priv fn put_root(mut data: Vec<u8>, at: u64, x: f64) {
+    let whole = x.to_u64()
+    data.put_u64_le(at, ((x - whole.to_f64()) * TWO_64).to_u64())
+    data.put_u64_le(at + 8, whole)
+}
+
+priv fn put_keys(mut data: Vec<u8>, all: [(u64, Key)]) { for one in all { Vec.copy_from_slice(mut data, one.0, one.1.bytes, 0, 32) } }
+
+/// A pool of Raydium's CLMM: the first mint, the second one, where they lie, the root of the price, how hard it is to move, whether one can swap, since when.
+priv fn put_clmm(mut store: Store, pool: Key, mints: (Key, Key), vaults: (Key, Key), digits: (u8, u8), root: f64, liquidity: u64, status: u8, opens: u64) {
+    let data = Vec.zeroed_u8(1544)
+    put_keys(mut data, [(9, who(1)), (73, mints.0), (105, mints.1), (137, vaults.0), (169, vaults.1)])
+    data[233] = digits.0
+    data[234] = digits.1
+    data.put_u64_le(237, liquidity)
+    put_root(mut data, 253, root)
+    data[389] = status
+    data.put_u64_le(1080, opens)
+    store.put(pool, Account { owner: RAYDIUM_CLMM, lamports: 11_637_120, data: move data, executable: false })
+}
+
+priv fn put_whirlpool(mut store: Store, pool: Key, mints: (Key, Key), vaults: (Key, Key), root: f64, liquidity: u64) {
+    let data = Vec.zeroed_u8(653)
+    put_keys(mut data, [(101, mints.0), (133, vaults.0), (181, mints.1), (213, vaults.1)])
+    data.put_u64_le(49, liquidity)
+    put_root(mut data, 65, root)
+    store.put(pool, Account { owner: ORCA, lamports: 5_435_760, data: move data, executable: false })
+}
+
+priv fn put_dlmm(mut store: Store, pool: Key, mints: (Key, Key), vaults: (Key, Key), id: i64, step: u16, status: u8) {
+    let data = Vec.zeroed_u8(904)
+    put_keys(mut data, [(88, mints.0), (120, mints.1), (152, vaults.0), (184, vaults.1)])
+    patch_u32_le(mut data, 76, id.to_i32().to_u32())
+    data[80] = (step & 255).to_u8()
+    data[81] = (step >> 8).to_u8()
+    data[82] = status
+    store.put(pool, Account { owner: METEORA_DLMM, lamports: 7_182_720, data: move data, executable: false })
+}
+
+/// The bins of a DLMM pool around its price: each of them has `x` and `y`.
+priv fn put_bins(mut store: Store, at: Key, pool: Key, index: i64, x: u64, y: u64) {
+    let data = Vec.zeroed_u8(BINS_SIZE)
+    data.put_u64_le(8, index.to_u64())
+    put_keys(mut data, [(24, pool)])
+    for bin in 0..BINS { data.put_u64_le(56 + bin * BIN_SIZE, x); data.put_u64_le(64 + bin * BIN_SIZE, y) }
+    store.put(at, Account { owner: METEORA_DLMM, lamports: 71_437_440, data: move data, executable: false })
+}
+
+priv fn moved(account: Key, mint: Key, before: u64, after: u64) -> Holding { Holding { account, mint, owner: who(1), before, after } }
+
+test "a pool of Raydium's CLMM tells its price and how much lies there, and only who pays that price has traded" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    let (mint, pool, coins, money, trader) = (who(50), who(51), who(52), who(53), signer(0))
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000, 6)
+    put_spl_vault(mut l.bank.store, coins, mint, pool, 10_000_000_000)
+    put_spl_vault(mut l.bank.store, money, WRAPPED, pool, 50_000_000_000)
+    // Four of the smallest units of SOL for one of the coin: 0.004 SOL. It is as hard to move as a pool with 30 SOL in it, though 50 lie there.
+    put_clmm(mut l.bank.store, pool, (mint, WRAPPED), (coins, money), (6, 9), 2.0, 15_000_000_000, 0, 0)
+    let keys = [trader, RAYDIUM_CLMM, pool, coins, money]
+    l.market.hear_venues(l.bank.store, keys, [moved(coins, mint, 11_000_000_000, 10_000_000_000), moved(money, WRAPPED, 46_000_000_000, 50_000_000_000)], [11; 64])
+
+    let at = l.market.venues.find_pool(pool) ?? NO_PLACE
+    assert at != NO_PLACE
+    assert l.market.venues.pools[at].kind == VENUE_RAYDIUM_CLMM && l.market.venues.pools[at].base == mint && l.market.venues.pools[at].quote == WRAPPED
+    assert near(l.market.venues.pools[at].price, 0.004) && near(l.market.venues.pools[at].deep, 30.0)
+    assert near(l.market.venue_liq_usd(l.market.venues.pools[at]), 9_000.0)
+    assert l.market.venues.pools[at].stats_24h(l.market.now).trades == 1
+    let place = l.market.find(mint) ?? NO_PLACE
+    assert place != NO_PLACE && l.market.coins[place].traded == 1 && near(l.market.coins[place].price, 0.004)
+    assert paged(l, "/market/pools/${mint.text()}").contains("\"${pool.text()}\",\"Raydium CLMM\",\"SOL\",9000.0,400.0,1,")
+
+    // Money put in, taken out, or moved to other prices is no trade, whatever way the two vaults go.
+    let others: Vec<(u64, u64, u64, u64)> = [
+        (10_000_000_000, 12_500_000_000, 50_000_000_000, 60_000_000_000),
+        (12_500_000_000, 10_000_000_000, 60_000_000_000, 50_000_000_000),
+        (10_000_000_000, 10_000_000_000, 40_000_000_000, 50_000_000_000),
+        (9_000_000_000, 10_000_000_000, 57_000_000_000, 50_000_000_000),
+    ]
+    for o in others { l.market.hear_venues(l.bank.store, keys, [moved(coins, mint, o.0, o.1), moved(money, WRAPPED, o.2, o.3)], [12; 64]) }
+    assert l.market.venues.pools[at].stats_24h(l.market.now).trades == 1 && l.market.coins[place].traded == 1
+
+    // Hardly anything lies at the price: the pool makes none. Then nobody can swap any more, and then not yet.
+    put_clmm(mut l.bank.store, pool, (mint, WRAPPED), (coins, money), (6, 9), 2.0, 1, 0, 0)
+    l.market.sync_venue_pool(l.bank.store, pool)
+    assert l.market.venues.pools[at].deep < 0.000_001
+    for one in [(16u8, 0u64), (0u8, l.market.now + 60)] {
+        put_clmm(mut l.bank.store, pool, (mint, WRAPPED), (coins, money), (6, 9), 2.0, 15_000_000_000, 0, 0)
+        l.market.sync_venue_pool(l.bank.store, pool)
+        assert near(l.market.venues.pools[at].deep, 30.0)
+        put_clmm(mut l.bank.store, pool, (mint, WRAPPED), (coins, money), (6, 9), 2.0, 15_000_000_000, one.0, one.1)
+        l.market.sync_venue_pool(l.bank.store, pool)
+        assert l.market.venues.pools[at].deep == 0.0
+    }
+}
+
+test "a pool of Orca may have the money first, tells no decimals, and Tether is a dollar" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    let (mint, pool, coins, money, trader) = (who(60), who(61), who(62), who(63), signer(0))
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 9)
+    put_spl_mint(mut l.bank.store, USDT, 1_000_000_000_000, 6)
+    put_spl_vault(mut l.bank.store, money, USDT, pool, 20_000_000_000)
+    put_spl_vault(mut l.bank.store, coins, mint, pool, 40_000_000_000_000)
+    // 2,000 of the smallest units of the coin for one of the money: half a dollar each. As hard to move as with $5,000 in it.
+    let root = 2_000.0f64.sqrt()
+    put_whirlpool(mut l.bank.store, pool, (USDT, mint), (money, coins), root, (5_000_000_000.0 * root).to_u64())
+    l.market.hear_venues(l.bank.store, [trader, ORCA, pool, coins, money], [moved(money, USDT, 20_500_000_000, 20_000_000_000), moved(coins, mint, 39_000_000_000_000, 40_000_000_000_000)], [13; 64])
+    let at = l.market.venues.find_pool(pool) ?? NO_PLACE
+    assert at != NO_PLACE && l.market.venues.pools[at].kind == VENUE_ORCA && l.market.venues.pools[at].base == mint && l.market.venues.pools[at].quote == USDT
+    assert near(l.market.venues.pools[at].price, 0.5) && near(l.market.venues.pools[at].deep, 5_000.0) && l.market.venues.pools[at].stats_24h(l.market.now).trades == 1
+    assert paged(l, "/market/pools/${mint.text()}").contains("\"${pool.text()}\",\"Orca\",\"USDT\",40000.0,500.0,1,")
+    let place = l.market.find(mint) ?? NO_PLACE
+    assert place != NO_PLACE && near(l.market.coins[place].price * l.market.rate(l.market.coins[place].quote), 0.5)
+
+    // SOL against dollars is a pool, but SOL is no coin of its own, and neither is a dollar.
+    let (plain, sol, dollars) = (who(64), who(65), who(66))
+    put_spl_vault(mut l.bank.store, sol, WRAPPED, plain, 1_000_000_000_000)
+    put_spl_vault(mut l.bank.store, dollars, USDT, plain, 100_000_000_000)
+    put_whirlpool(mut l.bank.store, plain, (WRAPPED, USDT), (sol, dollars), 0.1f64.sqrt(), 500_000_000_000)
+    l.market.hear_venues(l.bank.store, [trader, ORCA, plain, sol, dollars], [moved(sol, WRAPPED, 1_010_000_000_000, 1_000_000_000_000), moved(dollars, USDT, 99_000_000_000, 100_000_000_000)], [14; 64])
+    assert l.market.venues.find_pool(plain) is .Some(_) && l.market.find(WRAPPED) is .None && l.market.find(USDT) is .None
+    assert paged(l, "/market/pools/${WRAPPED.text()}").contains("\"${plain.text()}\",\"Orca\",\"USDT\",")
+}
+
+test "a pool of Meteora's DLMM is as deep as the bins at its price are full" {
+    for one in [(0i64, 0u64, 0i64), (69i64, 69u64, 0i64), (70i64, 0u64, 1i64), (0i64 - 1, 69u64, 0i64 - 1), (0i64 - 70, 0u64, 0i64 - 1), (0i64 - 71, 69u64, 0i64 - 2)] {
+        let data = Vec.zeroed_u8(904)
+        patch_u32_le(mut data, 76, one.0.to_i32().to_u32())
+        let (bin, index) = bin_of(data)
+        assert bin == one.1 && index == one.2
+    }
+    let l = calm_live()
+    l.market.sol = 100.0
+    let (mint, pool, coins, money, trader) = (who(70), who(71), who(72), who(73), signer(0))
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000, 6)
+    put_spl_vault(mut l.bank.store, coins, mint, pool, 1_000_000_000_000)
+    put_spl_vault(mut l.bank.store, money, WRAPPED, pool, 90_000_000_000)
+    // A step is one percent. 30 steps below one unit for one unit.
+    put_dlmm(mut l.bank.store, pool, (mint, WRAPPED), (coins, money), 0i64 - 30, 100, 0)
+    let price = 1.0 / raised(1.01, 30) / 1_000.0
+    let (trade, keys) = ([moved(coins, mint, 1_001_000_000_000, 1_000_000_000_000), moved(money, WRAPPED, 90_000_000_000 - 741_922_917, 90_000_000_000)], [trader, METEORA_DLMM, pool, coins, money, who(74)])
+    l.market.hear_venues(l.bank.store, keys, trade, [15; 64])
+    let at = l.market.venues.find_pool(pool) ?? NO_PLACE
+    assert at != NO_PLACE && l.market.venues.pools[at].kind == VENUE_METEORA_DLMM && near(l.market.venues.pools[at].price, price)
+    // Nobody knows the bins yet, so it makes no price, but whoever has bought has bought.
+    assert l.market.venues.pools[at].deep == 0.0 && l.market.venues.pools[at].stats_24h(l.market.now).trades == 1
+
+    // Every bin has 0.2 SOL: a pool without bins that is as hard to move would have 40. The bins of another pool say nothing.
+    put_bins(mut l.bank.store, who(74), who(75), 0i64 - 1, 0, 7_000_000_000)
+    l.market.hear_venues(l.bank.store, keys, [], [16; 64])
+    assert l.market.venues.pools[at].deep == 0.0
+    put_bins(mut l.bank.store, who(74), pool, 0i64 - 1, 0, 200_000_000)
+    l.market.hear_venues(l.bank.store, keys, [], [16; 64])
+    assert near(l.market.venues.pools[at].deep, 40.0)
+    // It is never deeper than what lies in it. The bins lie where the program has put them, too.
+    let .Some(is) = l.bank.store.account(pool) else { assert false; return }
+    put_bins(mut l.bank.store, bins_of(pool, is.data), pool, 0i64 - 1, 0, 900_000_000)
+    l.market.sync_venue_pool(l.bank.store, pool)
+    assert near(l.market.venues.pools[at].deep, 90.0)
+    // Its price has gone to bins that we do not have: it stays as deep as it was. Then nobody can swap any more.
+    put_dlmm(mut l.bank.store, pool, (mint, WRAPPED), (coins, money), 5, 100, 0)
+    l.market.sync_venue_pool(l.bank.store, pool)
+    assert near(l.market.venues.pools[at].deep, 90.0) && near(l.market.venues.pools[at].price, raised(1.01, 5) / 1_000.0)
+    put_dlmm(mut l.bank.store, pool, (mint, WRAPPED), (coins, money), 5, 100, 1)
+    l.market.sync_venue_pool(l.bank.store, pool)
+    assert l.market.venues.pools[at].deep == 0.0
+}
+
+/// The first bytes of four pools of TRUMP on mainnet, as our node gave them on December 31, 2026, with what the coin cost in them in dollars. The last one is
+/// paid with SOL, at $60.20, and has that first.
+priv const TRUMP_POOLS: [(Key, Key, u64, f64, str); 4] = [
+    (key("3C5YE97HADPDxZehYq9Cis8AXr9aNyrUsczKzE1nDbW9"), METEORA_DLMM, 904, 0.74912, "IQsxYrVlsQ0QJx4AWAKIE0CcAAAwVwUAVlX//6qqAADoAwAAAAAAACBOAAAAAAAA3f7//wAAAADoczVrAAAAAAAAAAAAAAAA/goAAN/+//8KAAABECcAAFZbeLrsW9b/BmMzGOog5/Y5jS8ygOj3+MOATiiOeKeNxvp6877brTo9ZfNqq8l0MbG75MLS9uDkfKYCA0UvXWG1Gp0hHVYdRherODgpBNN1UezvGkpeaGygbfpf/BhzF/aAv1YgWYSsdHYzByzXnLXu3W8tOsXTDPFHxVg2V9Lc4QDoAAAAAAAzGckBAAAAAAAAAAAAAAAAAAAAAAA="),
+    (key("5WrgXzWiz93g4L5XBmr3ggMybW5gfL7drNAKoQMgpDHc"), ORCA, 653, 0.74884, "P5XRDOGAYwkT5EH4ORPKaLBjT7Al/eqohzfoQRDRJV41ezN33e4czf8QAAYEQAYUBRi8OhhMAAAAAAAAAAAAAACAT+V0LwiI3QAAAAAAAAAAs/T//50oEwAAAAAAP9IIAAAAAABWW3i67FvW/wZjMxjqIOf2OY0vMoDo9/jDgE4ojninjUXLPKtZmNoa0hUALu5qDagOKqV9TabZJzScUNDwgPuoJfbRKBtpHxcAAAAAAAAAAMb6evO+2606PWXzaqvJdDGxu+TC0vbg5HymAgNFL11hINMhcp3aBYjx9EruMkk8f8bsOq1izAWRSJiCp3VJq7M="),
+    (key("CRoTdDUM3NJGbuvB7Vr9rhmRxnSswMjnTLC1ANjhwsdq"), RAYDIUM_CLMM, 1544, 0.7494, "9+3j9dfD3kb/vwMkKhXOGC0+xLadlmOwEYhmCdTRCky/7YydGycrB2nwsFQPpVGboxO9AutV20DPVDKfLKg2qvJOtdwjCT8DE1ZbeLrsW9b/BmMzGOog5/Y5jS8ygOj3+MOATiiOeKeNxvp6877brTo9ZfNqq8l0MbG75MLS9uDkfKYCA0UvXWESp5RyOf67i/6F/QQboDJJ3Yb/kALDeTDBt53OhsiR13boVOk9GYTS/2nhkGPi+W+rjXUDBSXB4jUCIRZaKxrdd42Pdk2uE/5Kk+VXz22o9Y81cYyUWTt1a8zLA5x37I8GBgoAvlVbuzwAAAAAAAAAAAAAAFV58fxVPZ3dAAAAAAAAAAA="),
+    (key("GQsPr4RJk9AZkkfWHud7v4MtotcxhaYzZHdsPCg9vNvW"), RAYDIUM_CLMM, 1544, 0.77316, "9+3j9dfD3kb/wnOkEPOaHXiIxRyjpUZScnkl1SZi/L29VIDs7GyT1T+StivdrD7ipOI8T0xV0B0nFjqkriSC5rmhamLpjcjGJAabiFf+q4GE+2h/Y0YYwDXaxDncGus7VZig8AAAAAABVlt4uuxb1v8GYzMY6iDn9jmNLzKA6Pf4w4BOKI54p41h6fkncfsZqjSsQBLg0OykmyNAzlI4HT1ueCoU+cIzRCDvSZYnuaSRDWuop4/oP19hR7mg6zFx1Zw8oCmmyz7JlSGd/ulnm4QseixgX7unQ4r94Al4CxVL/uLiBGPY2qkJBjwAd3L3QwAAAAAAAAAAAAAAAKllXABSFW9HAAAAAAAAAAA="),
+]
+
+test "four real pools of one coin say the same price" {
+    let l = calm_live()
+    l.market.sol = 60.2
+    let trump = key("6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN")
+    put_spl_mint(mut l.bank.store, trump, 1_000_000_000_000_000, 6)
+    put_spl_mint(mut l.bank.store, USDC, 1_000_000_000_000_000, 6)
+    for one in TRUMP_POOLS {
+        let data = Vec.zeroed_u8(one.2)
+        let head = std.enc.base64_decode_vec(std.bytes.of_str(one.4), .Standard) ?? []
+        assert head.len() > 200 && head.len() <= data.len()
+        Vec.copy_from_slice(mut data, 0, head, 0, head.len())
+        let deps = venue_pool_deps(one.0, one.1, data)
+        assert is_venue_pool(one.1, data) && deps.len() >= 4 && holds(deps, trump)
+        let trump_first = deps[2] == trump
+        let money = if holds(deps, USDC) { USDC } else { WRAPPED }
+        put_spl_vault(mut l.bank.store, deps[0], if trump_first { trump } else { money }, one.0, 5_000_000_000_000)
+        put_spl_vault(mut l.bank.store, deps[1], if trump_first { money } else { trump }, one.0, 5_000_000_000_000)
+        l.bank.store.put(one.0, Account { owner: one.1, lamports: 10_000_000, data: move data, executable: false })
+        l.market.sync_venue_pool(l.bank.store, one.0)
+        let at = l.market.venues.find_pool(one.0) ?? NO_PLACE
+        assert at != NO_PLACE && l.market.venues.pools[at].base == trump && l.market.venues.pools[at].quote == money
+        assert (l.market.venues.pools[at].price * l.market.rate(money) - one.3).abs() < 0.000_01
+    }
+}
