@@ -225,6 +225,33 @@ fn a_base_that_we_have_passed_leaves_in_doubt_what_was_written_around_it() {
     assert_eq!((lamports(&c), c.slot, db.get_account(&C).unwrap().unwrap().sure), (Some(3), 300, false));
 }
 
+/// The layers of the others have led us past the new base, no layer ends at it, and every block names all of the accounts, in
+/// transactions that fail. That was so on mainnet: 6,509 accounts of busy bots were in doubt for 40 minutes.
+#[test]
+fn past_a_new_base_only_what_was_new_around_it_is_in_doubt() {
+    let (_dir, db) = with_full(&[(D, 4)]);
+    let mut last = 100;
+    let mut next = |db: &StateDb, base: u64, slot: u64, rows: &[(Key, StoredAccount)]| {
+        record(db, slot, std::mem::replace(&mut last, slot), &[A, B, C, D]);
+        db.apply_layer(layer(base, slot, rows), false).unwrap()
+    };
+    next(&db, 100, 200, &[(A, sol(1)), (B, sol(1))]);
+    next(&db, 100, 220, &[(A, sol(1)), (B, sol(1))]);
+    next(&db, 100, 240, &[(A, sol(1)), (B, sol(2))]);
+    next(&db, 100, 260, &[(A, sol(1)), (B, sol(2)), (C, sol(3))]);
+    // The new base is 250. A had its value long before it. B got another one just before it, and C came after it.
+    let report = next(&db, 250, 280, &[(E, sol(5))]);
+    assert_eq!((report.told, report.closed, report.lost), (true, 0, 2));
+    let doubt = [Some((Some(2), 260)), Some((Some(3), 260))];
+    let now = || [A, B, C, D].map(|key| right(&db, key));
+    assert_eq!(now(), [Some((Some(1), 280)), doubt[0], doubt[1], Some((Some(4), 280))]);
+    assert_eq!(next(&db, 250, 300, &[(E, sol(5))]).lost, 2);
+    assert_eq!(now(), [Some((Some(1), 300)), doubt[0], doubt[1], Some((Some(4), 300))]);
+    // What was there at the base and is closed is listed so.
+    assert_eq!(next(&db, 250, 320, &[(A, sol(0)), (E, sol(5))]).lost, 2);
+    assert_eq!(now(), [Some((None, 320)), doubt[0], doubt[1], Some((Some(4), 320))]);
+}
+
 #[test]
 fn a_new_full_snapshot_starts_from_its_own_rows_alone() {
     let (dir, db) = with_full(&[(A, 1)]);

@@ -28,7 +28,8 @@
 //!    Everything else has not changed since B.
 //! 3. The recorded blocks connect from X up to S and all their touched accounts are known ("told"). Then
 //!    only those can have changed. If B < X, such an account is closed if it was written after B, unchanged
-//!    if it was there at B already, and in doubt if we cannot tell. If B > X, it is in doubt if a block up
+//!    if it was there at B already, and in doubt if we cannot tell. It was there at B if it had the same value
+//!    at the end of two layers before B and still has it at X. If B > X, it is in doubt if a block up
 //!    to B has touched it. The last layer with the base B can tell, even if others with other bases came after
 //!    it: what it has listed was written after B, and what it has not listed was there at B if we knew that it
 //!    was there when that layer ended.
@@ -80,6 +81,9 @@ const SLOTS_PER_EPOCH: u64 = 432_000;
 const REWARD_SLOTS: u64 = 4_096;
 /// So many applied layers are remembered.
 const MAX_STEPS: usize = 4_096;
+/// An account can be closed and opened again as it was, time and again. One that had the same value at the end of so many
+/// layers up to a slot counts as being there all the time.
+const LAYERS_TO_STAY: usize = 2;
 /// First bytes of the 32 byte head of a touch row.
 const TOUCH_MAGIC: &[u8; 4] = b"TCH1";
 const MAX_UNREADABLE: usize = 1_000;
@@ -494,11 +498,20 @@ impl View {
         let written_after = listed_by.map_or(0, |i| self.steps[i].base).max(listed_after.unwrap_or(0));
         if written_after >= base {
             Fate::Closed
-        } else if from_layer.slot <= base && listed_after.is_none() {
+        } else if from_layer.slot <= base
+            && (listed_after.is_none() || self.layers_between(from_layer.slot, base) >= LAYERS_TO_STAY)
+        {
+            // It was there at the base. If it had been closed since then, it would be listed with 0 lamports.
             Fate::Unchanged
         } else {
             Fate::Unclear
         }
+    }
+
+    /// So many layers have ended from one slot to another, both included.
+    fn layers_between(&self, from: u64, to: u64) -> usize {
+        let before = |slot: u64| self.steps.partition_point(|step| step.slot < slot);
+        before(to + 1).saturating_sub(before(from))
     }
 
     /// The same for an account that is exact at X, if we remember the last layer with this base: `own`. `None` if
@@ -1375,6 +1388,9 @@ pub mod tests {
         // A higher base.
         assert_eq!(fate(350, Some(row(400)), true), Fate::Unclear);
         assert_eq!(fate(350, Some(row(300)), false), Fate::Unchanged);
+        // The last layer has listed it, but two layers before the base have ended with the same value.
+        assert_eq!(fate(350, Some(row(200)), true), Fate::Unchanged);
+        assert_eq!(fate(350, Some(row(300)), true), Fate::Unclear);
         // A lower one, but not below the full snapshot.
         assert_eq!(fate(100, Some(row(300)), false), Fate::Closed);
         assert_eq!(fate(100, Some(row(90)), false), Fate::Unchanged);
