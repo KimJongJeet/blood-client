@@ -5,6 +5,7 @@ import Link from "next/link";
 import { memo, useCallback, useState } from "react";
 import { createPortal } from "react-dom";
 import type { Frame } from "@/lib/market";
+import { AT_LEAST } from "@/lib/market-read";
 import { amount, dollars, percent } from "@/lib/money";
 import { Price } from "../market/parts";
 import {
@@ -189,7 +190,8 @@ const Who = memo(
 
 const MarketCells = memo(
   function MarketCells({ line, frame, drawn }: { line: Line; frame: Frame; drawn: boolean }) {
-    const { buys, sells, bonded, curve, net, top, dev, snipers, insiders, mintable, freezable } = line;
+    const { part, buys, sells, bonded, curve, net, top, dev, snipers, insiders, mintable, freezable } = line;
+    const [plus, least] = part ? ["+", AT_LEAST] : ["", undefined];
     const frameChange = line[frame];
     const hasTrades = buys !== null || sells !== null;
     const buyCount = buys ?? 0;
@@ -226,8 +228,8 @@ const MarketCells = memo(
         </Cell>
 
         {/* Volume / Signed Net Flow */}
-        <Cell>
-          <Still n={line.volume} text={dollars(line.volume)} className="text-[14px] font-semibold leading-tight text-bone" />
+        <Cell title={least}>
+          <Still n={line.volume} text={dollars(line.volume) + plus} className="text-[14px] font-semibold leading-tight text-bone" />
           <span className={`mt-0.5 truncate text-[12px] leading-tight ${netTone}`}>
             {net !== null ? `Net ${signedCompact(net)}` : "-"}
           </span>
@@ -236,21 +238,21 @@ const MarketCells = memo(
         {/* Txns (Buys / Sells + split bar) */}
         <Cell className={HIDES.txs}>
           <span
-            title={hasTrades ? `${amount(buyCount)} buys, ${amount(sellCount)} sells` : undefined}
+            title={hasTrades ? `${amount(buyCount)} buys, ${amount(sellCount)} sells${part ? `. ${AT_LEAST}` : ""}` : undefined}
             className="text-[13px] font-semibold leading-tight"
           >
             {hasTrades ? (
               <>
-                <span className="text-up">{amount(buyCount)}</span>
+                <span className="text-up">{amount(buyCount)}{plus}</span>
                 <span className="mx-0.5 font-normal text-white/30">/</span>
-                <span className="text-down">{amount(sellCount)}</span>
+                <span className="text-down">{amount(sellCount)}{plus}</span>
               </>
             ) : (
               <span className="text-white/30">-</span>
             )}
           </span>
           <span aria-hidden className="mt-1.5 ml-auto flex h-[3px] w-full max-w-[66px] gap-px">
-            {totalTx > 0 ? (
+            {totalTx > 0 && !part ? (
               <>
                 {buyCount > 0 && <span className="bg-up" style={{ flexGrow: buyCount }} />}
                 {sellCount > 0 && <span className="bg-down" style={{ flexGrow: sellCount }} />}
@@ -266,7 +268,7 @@ const MarketCells = memo(
           <Still n={line.holders} text={amount(line.holders)} className="text-[14px] font-semibold leading-tight text-bone" />
           <span className="mt-0.5 truncate text-[12px] leading-tight text-white/55">
             {line.traders !== null ? (
-              <>{amount(line.traders)} trd</>
+              <span title={least}>{amount(line.traders)}{plus} trd</span>
             ) : line.fees !== null ? (
               <span title={`${amount(line.fees)} SOL paid in fees`} className="inline-flex items-center justify-end gap-1">
                 <SolMark size={10} className="shrink-0" />
@@ -366,6 +368,7 @@ const MarketCells = memo(
   by([
     "mint",
     "price",
+    "part",
     "buys",
     "sells",
     "volume",
@@ -535,7 +538,7 @@ function Marks({ line, className = "" }: { line: Line; className?: string }) {
 
 /** One coin card on mobile: crisp 2-line layout + one-tap Quick Buy button on the right. */
 export const SmallRow = memo(function SmallRow({ line, frame, fresh }: Props) {
-  const { mint, name, symbol, against, made, named, cap, volume, dev, top, curve, bonded } = line;
+  const { mint, name, symbol, against, made, named, cap, part, volume, dev, top, curve, bonded } = line;
   const venueMeta = resolveVenueMeta(null, line.launchpad, bonded);
   const trimmedName = name.trim();
   const showName = trimmedName !== "" && trimmedName.toLowerCase() !== symbol.trim().toLowerCase();
@@ -578,7 +581,7 @@ export const SmallRow = memo(function SmallRow({ line, frame, fresh }: Props) {
             <Figure n={cap} text={dollars(cap)} className="font-semibold text-bone" />
             <span className={`font-semibold ${tone(line[frame])}`}>{changeText(line[frame])}</span>
             <span className="truncate">
-              Vol <Still n={volume} text={dollars(volume)} className="text-white/85" />
+              Vol <Still n={volume} text={dollars(volume) + (part ? "+" : "")} className="text-white/85" />
             </span>
           </span>
 

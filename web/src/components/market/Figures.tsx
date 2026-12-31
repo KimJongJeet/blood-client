@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { type Frame, FRAMES, type Market } from "@/lib/market";
+import { AT_LEAST, traded } from "@/lib/market-read";
 import { amount, dollars, percent } from "@/lib/money";
 import type { Pools } from "@/lib/more-read";
 import { Change, many, Quiet } from "./parts";
@@ -15,12 +16,14 @@ function signedDollars(n: number | null | undefined): string {
 /** Razor-sharp Blood volume, order flow, and net-flow module (~82px) for the right terminal rail. */
 export function Figures({ market, pools, sol }: { market: Market | null; pools: Pools | null; sol: number | null }) {
   const [frame, setFrame] = useState<Frame>("24h");
-  const stats = (market?.elsewhere === undefined && market?.stats[frame]) || null;
+  const stats = market?.elsewhere === undefined ? traded(market?.stats[frame]) : null;
+  // Where trades are missing a sum is at least this, and nobody can say whether more was bought or sold.
+  const [plus, whole] = [stats?.part ? "+" : "", stats && !stats.part ? stats : null];
   const people = pools?.people[frame];
 
   const totalVol = stats ? stats.bought + stats.sold : null;
   const totalTx = stats ? stats.buys + stats.sells : null;
-  const netVol = stats ? stats.bought - stats.sold : null;
+  const netVol = whole ? whole.bought - whole.sold : null;
   const netFlat = netVol != null && Math.abs(netVol) < 0.01;
   const netTone = netVol == null ? "text-white/35" : netFlat ? "text-white/70" : netVol > 0 ? "text-up" : "text-down";
   const netTitle =
@@ -28,7 +31,7 @@ export function Figures({ market, pools, sol }: { market: Market | null; pools: 
       ? `${signedDollars(netVol)} (${netVol >= 0 ? "+" : "-"}${amount(Math.abs(netVol) / sol)} SOL)`
       : undefined;
 
-  const buyVolShare = totalVol && totalVol > 0 && stats ? (stats.bought / totalVol) * 100 : null;
+  const buyVolShare = totalVol && totalVol > 0 && whole ? (whole.bought / totalVol) * 100 : null;
   const netSub =
     buyVolShare == null
       ? "-"
@@ -50,20 +53,21 @@ export function Figures({ market, pools, sol }: { market: Market | null; pools: 
           ? `${many(traders)} active traders (${many(buyers)} buyers / ${many(sellers)} sellers)`
           : `${many(traders)} active traders`
         : null,
+      plus && AT_LEAST,
     ]
       .filter(Boolean)
       .join(" · ") || undefined;
 
   const buysTitle =
     stats != null
-      ? [`${many(stats.buys)} buys (${dollars(stats.bought)})`, buyers != null ? `${many(buyers)} buyers` : null]
+      ? [`${many(stats.buys)} buys (${dollars(stats.bought)})`, buyers != null ? `${many(buyers)} buyers` : null, plus && AT_LEAST]
           .filter(Boolean)
           .join(" · ")
       : undefined;
 
   const sellsTitle =
     stats != null
-      ? [`${many(stats.sells)} sells (${dollars(stats.sold)})`, sellers != null ? `${many(sellers)} sellers` : null]
+      ? [`${many(stats.sells)} sells (${dollars(stats.sold)})`, sellers != null ? `${many(sellers)} sellers` : null, plus && AT_LEAST]
           .filter(Boolean)
           .join(" · ")
       : undefined;
@@ -98,22 +102,22 @@ export function Figures({ market, pools, sol }: { market: Market | null; pools: 
       <dl className="grid grid-cols-4 gap-px bg-white/10 max-[359px]:grid-cols-2">
         <MetricCell
           label="Vol"
-          primary={<Quiet>{dollars(totalVol)}</Quiet>}
-          secondary={totalTx != null ? `${many(totalTx)} tx` : "-"}
+          primary={<Quiet>{dollars(totalVol) + plus}</Quiet>}
+          secondary={totalTx != null ? `${many(totalTx)}${plus} tx` : "-"}
           secondaryTone={totalTx != null ? "text-white/65" : "text-white/35"}
           title={volTitle}
         />
         <MetricCell
           label="Buys"
-          primary={<Quiet>{many(stats?.buys)}</Quiet>}
-          secondary={<Quiet>{dollars(stats?.bought)}</Quiet>}
+          primary={<Quiet>{many(stats?.buys) + plus}</Quiet>}
+          secondary={<Quiet>{dollars(stats?.bought) + plus}</Quiet>}
           secondaryTone="text-up"
           title={buysTitle}
         />
         <MetricCell
           label="Sells"
-          primary={<Quiet>{many(stats?.sells)}</Quiet>}
-          secondary={<Quiet>{dollars(stats?.sold)}</Quiet>}
+          primary={<Quiet>{many(stats?.sells) + plus}</Quiet>}
+          secondary={<Quiet>{dollars(stats?.sold) + plus}</Quiet>}
           secondaryTone="text-down"
           title={sellsTitle}
         />
@@ -123,7 +127,7 @@ export function Figures({ market, pools, sol }: { market: Market | null; pools: 
           primaryTone={netTone}
           secondary={netSub}
           secondaryTone={netVol == null ? "text-white/30" : netFlat ? "text-white/50" : netVol > 0 ? "text-up/80" : "text-down/80"}
-          title={netTitle}
+          title={netTitle ?? (plus ? "Not every trade of it is in our books, so nobody can say whether more was bought or sold" : undefined)}
         />
       </dl>
 

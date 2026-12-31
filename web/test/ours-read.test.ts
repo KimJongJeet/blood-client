@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { traded } from "../src/lib/market-read.ts";
 import { both, priced, readAboutCoin, readCoins, readOurCandles, readOurHolders, readOurPools, readOurTraders, readOurTrades, stillOnCurve } from "../src/lib/ours-read.ts";
 import type { Market } from "../src/lib/market.ts";
 
@@ -287,6 +288,24 @@ test("keeps a pump.fun curve when it is the only pool or all pools are below $1"
   assert.equal(drained.pools[0].address, CURVE);
   assert.equal(drained.liquidity, null);
   assert.deepEqual(drained.people, {});
+});
+
+test("a stretch of time that lacks trades says so, and nothing seen in it does not count as nothing", () => {
+  // The engine was away until three hours ago. It says who holds a coin only if it has all other trades.
+  const of = (holders: number | null, back: number, stat5m = stat) => readCoins({
+    at: 1_800_000_000,
+    since: 1_798_453_281,
+    sol: 60,
+    rows: [[MINT, "Blood", "BLOOD", 1_799_900_000, 0.0005, 0.000008, 1_000_000_000, 12_000, holders, null, null, null, 100, 0, POOL, null, MAKER, 1, 0, 0, 1_799_999_990, stat, stat5m, stat, stat, stat, 1_800_000_000, 5, back]],
+  })!.coins[0];
+  const parts = ({ market }: ReturnType<typeof of>) => (["5m", "1h", "6h", "24h"] as const).map((frame) => market.stats[frame].part ?? false);
+  assert.deepEqual([parts(of(42, 0)), parts(of(42, 1_800_000_000 - 10_800)), parts(of(null, 0))], [[false, false, false, false], [false, false, true, true], [true, true, true, true]]);
+  assert.deepEqual([of(42, 0).market.minute?.part, of(null, 0).market.minute?.part], [undefined, true]);
+  // The engine knows by itself how far the price has come, and says nothing if it does not.
+  assert.deepEqual([of(null, 0).full, of(null, 0).market.stats["24h"].change], [["5m", "1h", "6h", "24h"], 12.5]);
+
+  const lately = (holders: number | null, stat5m: number[]) => traded(of(holders, 0, stat5m).market.stats["5m"]);
+  assert.deepEqual([lately(42, emptyStat)?.buys, lately(null, emptyStat), lately(null, stat)?.buys, traded(undefined)], [0, null, 4, null]);
 });
 
 test("a coin whose curve is full is not on it any more, even if nobody saw it leave", () => {

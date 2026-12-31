@@ -1,6 +1,7 @@
 import { plain, short } from "@/lib/format";
 import { type Launch, PADS } from "@/lib/launch";
 import type { Frame, Market } from "@/lib/market";
+import { traded } from "@/lib/market-read";
 import { type Bounds, orderOf, type Sort, type Tab, type View } from "./view";
 
 /** A coin as its row shows it, in plain values that are rounded like the row writes them. Null is not known. */
@@ -23,6 +24,8 @@ export type Line = {
   beats: string | null;
   /** Market figures from our Blood node or fallback feed. */
   price: number | null;
+  /** Not every trade of the stretch was seen, so what is counted is at least this. */
+  part: boolean;
   buys: number | null;
   sells: number | null;
   volume: number | null;
@@ -61,7 +64,7 @@ export const web = (url: string | null | undefined) => (url && /^https?:\/\/[^\s
 
 function figures(market: Market | undefined, frame: Frame) {
   // Nobody counts the trades of a coin that is traded elsewhere.
-  const stats = market?.elsewhere === undefined ? market?.stats[frame] : undefined;
+  const stats = market?.elsewhere === undefined ? traded(market?.stats[frame]) : null;
   return {
     site: web(market?.links.site),
     x: web(market?.links.x),
@@ -69,10 +72,11 @@ function figures(market: Market | undefined, frame: Frame) {
     mayhem: market?.mayhem ?? false,
     copies: !!market?.copies && market.copies !== market.mint,
     price: round(market?.price, 4),
+    part: stats?.part ?? false,
     buys: stats?.buys ?? null,
     sells: stats?.sells ?? null,
     volume: stats ? round(stats.bought + stats.sold) : null,
-    net: stats ? round(stats.bought - stats.sold) : null,
+    net: stats && !stats.part ? round(stats.bought - stats.sold) : null,
     traders: round(stats?.traders),
     "5m": round(market?.stats["5m"].change),
     "1h": round(market?.stats["1h"].change),

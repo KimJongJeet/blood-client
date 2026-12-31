@@ -13,6 +13,10 @@ export const SOL = "So11111111111111111111111111111111111111112";
 const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 const ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
+/** What is said about a sum that may lack something. */
+export const AT_LEAST = "At least this much: not every trade of it is in our books";
+/** What was traded, or null if nobody can say: where something may be missing, nothing seen does not mean that there was nothing. */
+export const traded = (stats: Stats | null | undefined): Stats | null => (stats && !(stats.part && !(stats.buys + stats.sells)) ? stats : null);
 export const isAddress = (v: unknown): v is string => typeof v === "string" && ADDRESS.test(v);
 
 /** More dollars than there are. */

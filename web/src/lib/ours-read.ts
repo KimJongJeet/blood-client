@@ -34,7 +34,7 @@ export type Ours = { market: Market; whole: boolean; full: readonly Frame[]; lat
 /** `at` is when the last block was made, `since` when the node began to count, `sol` what a SOL costs in dollars. */
 export type OurCoins = { at: number; since: number; sol: number | null; coins: Ours[] };
 
-function stretch(v: unknown): Stats {
+function stretch(v: unknown, part: boolean): Stats {
   const [change, buys, sells, bought, sold, traders, holders, liquidity] = list(v);
   const [ins, outs] = [whole(buys) ?? 0, whole(sells) ?? 0];
   const quiet = !ins && !outs;
@@ -48,6 +48,7 @@ function stretch(v: unknown): Stats {
     traders: whole(traders) ?? 0,
     holders: quiet ? null : number(holders, -100, 1e12),
     liquidity: quiet ? null : number(liquidity, -100, 1e12),
+    ...(part ? { part: true as const } : {}),
   };
 }
 
@@ -76,6 +77,9 @@ function readRow(row: unknown[], at: number, since: number): Ours | null {
   const creator = isAddress(maker) && maker !== "11111111111111111111111111111111" ? maker : null;
   const launchpad = seen || curveShare !== null || creator !== null ? (PADS[whole(row[30]) ?? 0] ?? null) : null;
   const isPump = launchpad === "pump.fun";
+  // The engine says who has a coin only if it has all of its trades, but for those of the times when it was away. The last of these ended at `back`.
+  const [owners, back] = [whole(holders), time(row[28]) ?? 0];
+  const told = (v: unknown, lasts: number) => stretch(v, owners === null || back > at - lasts * 1000);
   return {
     whole: seen,
     full: STRETCHES.filter(([, lasts]) => seen || since + lasts * 1000 <= at).map(([frame]) => frame),
@@ -91,7 +95,7 @@ function readRow(row: unknown[], at: number, since: number): Ours | null {
       fdv: worth,
       // The engine counts the money on one side of the pools, and as much of the coin lies on the other.
       liquidity: money && money * 2,
-      holders: whole(holders),
+      holders: owners,
       top: share(top),
       dev: share(dev),
       curve: curveShare,
@@ -107,8 +111,8 @@ function readRow(row: unknown[], at: number, since: number): Ours | null {
       mintable: isPump ? false : null,
       freezable: isPump ? false : null,
       links: { site: null, x: null, telegram: null },
-      stats: { "5m": stretch(row[22]), "1h": stretch(row[23]), "6h": stretch(row[24]), "24h": stretch(row[25]) },
-      minute: stretch(row[21]),
+      stats: Object.fromEntries(STRETCHES.map(([frame, lasts], i) => [frame, told(row[22 + i], lasts)])) as Market["stats"],
+      minute: told(row[21], 60),
       circulating: supply,
       snipers: share(early),
       mayhem: mayhem === 1,

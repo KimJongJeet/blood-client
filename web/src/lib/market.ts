@@ -13,8 +13,9 @@ import { polled } from "./polled";
 export const FRAMES = ["5m", "1h", "6h", "24h"] as const;
 export type Frame = (typeof FRAMES)[number];
 
-/** What happened in a stretch of time. Volumes are dollars, changes percent, null where nothing is known. */
-export type Stats = { change: number | null; buys: number; sells: number; bought: number; sold: number; traders: number; holders: number | null; liquidity: number | null };
+/** What happened in a stretch of time. Volumes are dollars, changes percent, null where nothing is known. `part`: not every trade of it was seen,
+ *  so each sum is at least this, and what was bought less what was sold says nothing. */
+export type Stats = { change: number | null; buys: number; sells: number; bought: number; sold: number; traders: number; holders: number | null; liquidity: number | null; part?: true };
 
 export type Market = {
   mint: string;
