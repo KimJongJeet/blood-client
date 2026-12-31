@@ -154,6 +154,19 @@ pub struct VotorSlotRecord {
     finalized: bool
 }
 
+/// How many certificates were refused, by reason. If the signature is the usual reason, a key in our table of the epoch is wrong.
+@derive(Copy)
+pub struct VotorRefusals {
+    epoch: u64
+    bitset: u64
+    stake: u64
+    signature: u64
+    notarization: u64
+    conflict: u64
+    /// The slot of the newest one.
+    slot: u64
+}
+
 /// Cryptographic Alpenglow Votor finality tracker (`notarized_slot`, `finalized_slot`, and equivocation detector).
 pub struct VotorTracker {
     epoch: u64
@@ -167,6 +180,7 @@ pub struct VotorTracker {
     equivocation_count: u64
     certs_accepted: u64
     certs_rejected: u64
+    refused: VotorRefusals
     fast_finalizations: u64
     slow_finalizations: u64
     notarize_fallbacks: u64
@@ -709,11 +723,28 @@ pub fn VotorTracker.new(epoch: u64) -> VotorTracker {
         equivocation_count: 0
         certs_accepted: 0
         certs_rejected: 0
+        refused: VotorRefusals { epoch: 0, bitset: 0, stake: 0, signature: 0, notarization: 0, conflict: 0, slot: 0 }
         fast_finalizations: 0
         slow_finalizations: 0
         notarize_fallbacks: 0
         skips: 0
     }
+}
+
+/// Counts a certificate for `slot` that does not count, under its reason.
+pub fn VotorTracker.refuse(mut t: VotorTracker, slot: u64, why: VotorStatus) -> VotorStatus {
+    t.certs_rejected += 1
+    t.refused.slot = std.num.max(t.refused.slot, slot)
+    match why {
+        .EpochMismatch => { t.refused.epoch += 1 },
+        .InvalidBitset => { t.refused.bitset += 1 },
+        .InsufficientStake => { t.refused.stake += 1 },
+        .InvalidSignature => { t.refused.signature += 1 },
+        .MissingNotarization => { t.refused.notarization += 1 },
+        .EquivocationConflict => { t.refused.conflict += 1 },
+        .Accepted => {},
+    }
+    why
 }
 
 /// Transitions the tracker to a new epoch while preserving the cryptographic finality watermark.
@@ -845,8 +876,7 @@ pub fn VotorTracker.apply_certificate(
     cert: VotorCertificate,
 ) -> VotorStatus {
     if cert.epoch != t.epoch || epoch.epoch != t.epoch {
-        t.certs_rejected += 1
-        return .EpochMismatch
+        return t.refuse(cert.slot, .EpochMismatch)
     }
     t.apply_checked(cert, votor_verify_certificate(epoch, cert))
 }
@@ -854,25 +884,21 @@ pub fn VotorTracker.apply_certificate(
 /// The second half of `apply_certificate`: takes a certificate that was checked elsewhere, on another thread for one.
 pub fn VotorTracker.apply_checked(mut t: VotorTracker, cert: VotorCertificate, detail: VotorCheckDetail) -> VotorStatus {
     if cert.epoch != t.epoch {
-        t.certs_rejected += 1
-        return .EpochMismatch
+        return t.refuse(cert.slot, .EpochMismatch)
     }
     if detail.status != .Accepted {
-        t.certs_rejected += 1
-        return detail.status
+        return t.refuse(cert.slot, detail.status)
     }
 
     match cert.kind {
         .Notarize => {
             if t.find_finalized_conflict(cert.slot, cert.block_hash) is .Some(existing) {
                 t.record_equivocation(cert.slot, .ConflictingFinalization, existing, cert.block_hash)
-                t.certs_rejected += 1
-                return .EquivocationConflict
+                return t.refuse(cert.slot, .EquivocationConflict)
             }
             if t.find_notarized_conflict(cert.slot, cert.block_hash) is .Some(existing) {
                 t.record_equivocation(cert.slot, .ConflictingNotarization, existing, cert.block_hash)
-                t.certs_rejected += 1
-                return .EquivocationConflict
+                return t.refuse(cert.slot, .EquivocationConflict)
             }
             match t.find_record(cert.slot, cert.block_hash) {
                 .Some(idx) => {
@@ -900,18 +926,15 @@ pub fn VotorTracker.apply_checked(mut t: VotorTracker, cert: VotorCertificate, d
         .FinalizeFast => {
             if t.find_finalized_conflict(cert.slot, cert.block_hash) is .Some(existing) {
                 t.record_equivocation(cert.slot, .ConflictingFinalization, existing, cert.block_hash)
-                t.certs_rejected += 1
-                return .EquivocationConflict
+                return t.refuse(cert.slot, .EquivocationConflict)
             }
             if t.find_notarized_conflict(cert.slot, cert.block_hash) is .Some(existing) {
                 t.record_equivocation(cert.slot, .ConflictingNotarization, existing, cert.block_hash)
-                t.certs_rejected += 1
-                return .EquivocationConflict
+                return t.refuse(cert.slot, .EquivocationConflict)
             }
             if t.is_skipped(cert.slot) {
                 t.record_equivocation(cert.slot, .SkipVsFinalization, [0u8; 32], cert.block_hash)
-                t.certs_rejected += 1
-                return .EquivocationConflict
+                return t.refuse(cert.slot, .EquivocationConflict)
             }
             match t.find_record(cert.slot, cert.block_hash) {
                 .Some(idx) => {
@@ -945,16 +968,14 @@ pub fn VotorTracker.apply_checked(mut t: VotorTracker, cert: VotorCertificate, d
         .Finalize => {
             if t.is_skipped(cert.slot) {
                 t.record_equivocation(cert.slot, .SkipVsFinalization, [0u8; 32], cert.block_hash)
-                t.certs_rejected += 1
-                return .EquivocationConflict
+                return t.refuse(cert.slot, .EquivocationConflict)
             }
             let target_idx: Option<u64> = if votor_hash_is_zero(cert.block_hash) {
                 t.find_notarized_for_slot(cert.slot)
             } else {
                 if t.find_finalized_conflict(cert.slot, cert.block_hash) is .Some(existing) {
                     t.record_equivocation(cert.slot, .ConflictingFinalization, existing, cert.block_hash)
-                    t.certs_rejected += 1
-                    return .EquivocationConflict
+                    return t.refuse(cert.slot, .EquivocationConflict)
                 }
                 match t.find_record(cert.slot, cert.block_hash) {
                     .Some(idx) => if t.records[idx].notarized { .Some(idx) } else { .None },
@@ -962,14 +983,12 @@ pub fn VotorTracker.apply_checked(mut t: VotorTracker, cert: VotorCertificate, d
                 }
             }
             let .Some(idx) = target_idx else {
-                t.certs_rejected += 1
-                return .MissingNotarization
+                return t.refuse(cert.slot, .MissingNotarization)
             }
             let target_hash = t.records[idx].block_hash
             if t.find_finalized_conflict(cert.slot, target_hash) is .Some(existing) {
                 t.record_equivocation(cert.slot, .ConflictingFinalization, existing, target_hash)
-                t.certs_rejected += 1
-                return .EquivocationConflict
+                return t.refuse(cert.slot, .EquivocationConflict)
             }
             t.records[idx].finalized = true
             if cert.slot > t.finalized_slot {
@@ -981,8 +1000,7 @@ pub fn VotorTracker.apply_checked(mut t: VotorTracker, cert: VotorCertificate, d
         .NotarizeFallback => {
             if t.find_finalized_conflict(cert.slot, cert.block_hash) is .Some(existing) {
                 t.record_equivocation(cert.slot, .ConflictingFinalization, existing, cert.block_hash)
-                t.certs_rejected += 1
-                return .EquivocationConflict
+                return t.refuse(cert.slot, .EquivocationConflict)
             }
             match t.find_record(cert.slot, cert.block_hash) {
                 .Some(idx) => {
@@ -1011,8 +1029,7 @@ pub fn VotorTracker.apply_checked(mut t: VotorTracker, cert: VotorCertificate, d
         .Skip => {
             if t.find_any_finalized(cert.slot) is .Some(existing) {
                 t.record_equivocation(cert.slot, .SkipVsFinalization, existing, [0u8; 32])
-                t.certs_rejected += 1
-                return .EquivocationConflict
+                return t.refuse(cert.slot, .EquivocationConflict)
             }
             if !t.is_skipped(cert.slot) {
                 t.skipped.push(cert.slot)
@@ -1035,13 +1052,11 @@ pub fn VotorTracker.apply_slow_finalization_pair(
     final_cert: VotorCertificate,
 ) -> VotorStatus {
     if notar.kind != .Notarize || final_cert.kind != .Finalize {
-        t.certs_rejected += 1
-        return .InvalidSignature
+        return t.refuse(notar.slot, .InvalidSignature)
     }
     let hash_matches = votor_hash_is_zero(final_cert.block_hash) || notar.block_hash == final_cert.block_hash
     if notar.epoch != final_cert.epoch || notar.slot != final_cert.slot || !hash_matches {
-        t.certs_rejected += 1
-        return .MissingNotarization
+        return t.refuse(notar.slot, .MissingNotarization)
     }
     let s1 = t.apply_certificate(epoch, notar)
     if s1 != .Accepted { return s1 }

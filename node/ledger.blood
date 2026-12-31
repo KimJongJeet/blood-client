@@ -357,7 +357,10 @@ pub fn Ledger.apply_votor_cert(mut l: Ledger, cert: VotorCertificate) -> VotorSt
 /// Has the proof that a block carries checked on another thread, if it says something new and we have the keys of its epoch.
 pub fn Ledger.weigh_final(mut l: Ledger, proof: FinalProof) {
     if proof.slot <= l.votor.finalized_slot || proof.slot / EPOCH_SLOTS != l.votor_epoch.epoch { return }
-    let .Some(certificates) = proof.certificates(l.version, l.votor_epoch.validators.len()) else { return }
+    let .Some(certificates) = proof.certificates(l.version, l.votor_epoch.validators.len()) else {
+        let _ = l.votor.refuse(proof.slot, .InvalidBitset)
+        return
+    }
     let work = FinalWork { table: l.votor_epoch.clone(), certificates: move certificates }
     l.verify_outbox.push(VerifyJob { slot: proof.slot, kind: .Finality, raw_txs: [], items: [], proof: .Some(move work) })
 }

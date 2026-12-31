@@ -617,7 +617,8 @@ pub fn render_votor_epoch_ack(ep: VotorEpoch, updates: u64) -> Vec<u8> {
 /// Renders the `GET /alpenglow` JSON endpoint combining live Votor BLS consensus state and
 /// Shadow-Rotor empirical Turbine vs Rotor latency telemetry:
 /// `{ epoch, blsValidatorsLoaded, totalStake, subgroupVerified, certsVerified, fastFinalized,
-///    slowFinalized, equivocations, rotor: { gamma, totalShreds, medianTurbineMs, medianRotorMs,
+///    slowFinalized, equivocations, certsRefused, refused: { newestSlot, signature, stake, signers, epoch,
+///    noFirstRound, conflict }, rotor: { gamma, totalShreds, medianTurbineMs, medianRotorMs,
 ///    medianRotor10DropMs, medianRotor20DropMs, medianSavingsMs, slots[<=32] } }`.
 pub fn render_alpenglow_json(ep: VotorEpoch, tracker: VotorTracker, rotor: ShadowRotor) -> Vec<u8> {
     let n = rotor.samples.len()
@@ -649,6 +650,18 @@ pub fn render_alpenglow_json(ep: VotorEpoch, tracker: VotorTracker, rotor: Shado
     push_number(mut out, "fastFinalized", tracker.fast_finalizations)
     push_number(mut out, "slowFinalized", tracker.slow_finalizations)
     push_number(mut out, "equivocations", tracker.equivocation_count)
+    push_number(mut out, "certsRefused", tracker.certs_rejected)
+    let refused = tracker.refused
+    push_name(mut out, "refused")
+    out.push_str("{\"newestSlot\":")
+    out.push_u64(refused.slot)
+    push_number(mut out, "signature", refused.signature)
+    push_number(mut out, "stake", refused.stake)
+    push_number(mut out, "signers", refused.bitset)
+    push_number(mut out, "epoch", refused.epoch)
+    push_number(mut out, "noFirstRound", refused.notarization)
+    push_number(mut out, "conflict", refused.conflict)
+    out.push_byte('}')
     push_name(mut out, "rotor")
     out.push_str("{\"gamma\":")
     out.push_u64(ROTOR_GAMMA)

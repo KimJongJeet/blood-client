@@ -133,3 +133,62 @@ test "a block of ours is final once a later one brings the votes for it" {
         assert work_off(mut l) == 0
     }
 }
+
+/// Proofs from four blocks of epoch 1130, from the name of the leader's client on: two of one round, two of two.
+priv fn proofs_1130() -> Vec<FinalProof> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<FinalProof> = []
+    for line in std.sys.Fs.read_text("fixtures/proofs-1130.hex")?.trim().split("\n") {
+        let bytes = hex(line.split(" ")[1])?
+        let r = std.bytes.Reader.new(bytes)
+        if read_final_proof(mut r) is .Some(proof) { out.push(move proof) }
+    }
+    out
+}
+
+test "a proof of one round and a proof of two make a block final" {
+    provide { std.sys.Host } {
+        let proofs = proofs_1130()?
+        assert proofs.len() == 4
+        let l = Ledger.new(1, MAINNET_SHREDS, no_courier())
+        assert l.apply_votor_epoch(std.sys.Fs.read("fixtures/validators-1130.bin")?, after(1))
+        assert l.votor_epoch.epoch == 1130 && l.votor_epoch.validators.len() == 642
+        let i: u64 = 0
+        for proof in proofs {
+            let rounds: u64 = if i < 2 { 1 } else { 2 }
+            assert (proof.notar is .Some(_)) == (rounds == 2)
+            l.past.push(passed_as(proof.slot, proof.block_id))
+            l.weigh_final(proof)
+            assert work_off(mut l) == 1
+            assert l.final.slot == proof.slot && l.final.id == proof.block_id && l.final.rounds == rounds
+            let least: u64 = if rounds == 1 { 80 } else { 60 }
+            assert votor_meets_stake_threshold(l.final.stake, l.votor_epoch.total_stake, least)
+            i += 1
+        }
+        assert l.votor.fast_finalizations == 2 && l.votor.slow_finalizations == 2 && l.votor.certs_rejected == 0
+    }
+}
+
+test "one wrong key in the table is seen in the count of the refused" {
+    provide { std.sys.Host } {
+        // The vote account at rank 276 had changed its key, and the chain went on counting its votes under the older one.
+        let table = std.sys.Fs.read("fixtures/validators-1130.bin")?
+        let newer = hex("94fa66ae7cf1bbe1796ad4584258088ff6283fa1100d22f94813926286cc9a4ef0b0c72bdc800998b78f88301acc5fc8")?
+        let at: u64 = BBLS_HEADER_LEN + 276 * BBLS_RECORD_LEN + 72
+        for i in 0u64..48 { table[at + i] = newer[i] }
+        let l = Ledger.new(1, MAINNET_SHREDS, no_courier())
+        assert l.apply_votor_epoch(table, after(1))
+        for proof in proofs_1130()? {
+            l.past.push(passed_as(proof.slot, proof.block_id))
+            l.weigh_final(proof)
+            assert work_off(mut l) == 1
+        }
+        // The first round of the two with a second one has fewer signers: that validator is not among them.
+        assert l.final.slot == 0 && l.votor.certs_accepted == 2
+        assert l.votor.certs_rejected == 4 && l.votor.refused.signature == 4
+        let page = render_alpenglow_json(l.votor_epoch, l.votor, l.rotor)
+        let j = std.json.Cursor.new(page)
+        assert j.field("certsRefused")?.as_u64()? == 4
+        assert j.field("refused")?.field("signature")?.as_u64()? == 4
+        assert j.field("refused")?.field("newestSlot")?.as_u64()? == l.votor.refused.slot
+    }
+}
