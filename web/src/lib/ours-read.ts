@@ -93,8 +93,9 @@ function readRow(row: unknown[], at: number, since: number): Ours | null {
       price: cost,
       cap: worth,
       fdv: worth,
-      // The engine counts the money on one side of the pools, and as much of the coin lies on the other.
-      liquidity: money && money * 2,
+      // The engine counts the money on one side of the pools, and as much of the coin lies on the other. The last figure is that of all its pools,
+      // and the engine before did not have it.
+      liquidity: money && Math.max(money, number(row[32]) ?? 0) * 2,
       holders: owners,
       top: share(top),
       dev: share(dev),

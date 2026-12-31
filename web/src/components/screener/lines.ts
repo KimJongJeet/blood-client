@@ -154,7 +154,8 @@ export function valueOf(line: Line, sort: Sort): number | null {
 }
 
 const BELONGS: Record<Tab, (line: Line, frame: Frame) => boolean> = {
-  new: () => true,
+  // One that nobody saw being made is older than our node.
+  new: (line) => line.made !== null,
   active: () => true,
   gainers: (line, frame) => (line[frame] ?? 0) > 0,
   volume: (line) => (line.volume ?? 0) > 0,

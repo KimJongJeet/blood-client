@@ -162,6 +162,14 @@ test("a row says what its coin comes from and trades against before the engine's
   assert.deepEqual([ourLine(ofOthers(9, 1), market, "1h", new Map())].map(({ launchpad, curve, bonded, decimals }) => [launchpad, curve, bonded, decimals]), [["Meteora DBC", 40, null, null]]);
 });
 
+test("a coin that nobody saw being made does not count as new, and stands in the other tabs", async () => {
+  const { load } = site({});
+  const { ourLine, pick } = await load<typeof import("../src/components/screener/lines.ts")>("components/screener/lines.ts");
+  const lines = [ofPump(9), ofOthers(8, 1, 0)].map((coin) => ourLine(coin, undefined, "1h", new Map()));
+  const shown = (tab: View["tab"]) => pick(lines, { tab, frame: "1h", sort: null, up: false, pads: [], bounds: {}, links: false, clean: false, unique: false }, 0).map(({ mint }) => mint);
+  assert.deepEqual([shown("new"), shown("active").length], [[mint(9)], 2]);
+});
+
 test("the table shows the coins of the launchpads that somebody picks, and of all if he picks none", async () => {
   const { load } = site({});
   const { ourLine, pick } = await load<typeof import("../src/components/screener/lines.ts")>("components/screener/lines.ts");

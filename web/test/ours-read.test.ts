@@ -290,6 +290,16 @@ test("keeps a pump.fun curve when it is the only pool or all pools are below $1"
   assert.deepEqual(drained.people, {});
 });
 
+test("the liquidity of a coin is that of all its pools, as soon as the engine tells it", () => {
+  const of = (inside: number | null, ...all: unknown[]) => readCoins({
+    at: 1_800_000_000,
+    since: 1_798_453_281,
+    sol: 60,
+    rows: [[MINT, "Blood", "BLOOD", 1_799_900_000, 0.0005, 0.000008, 1_000_000_000, inside, 42, null, null, null, 100, 0, POOL, null, MAKER, 1, 0, 0, 1_799_999_990, stat, stat, stat, stat, stat, 1_800_000_000, 5, 0, 0, 0, 1.5, ...all]],
+  })!.coins[0].market.liquidity;
+  assert.deepEqual([of(12_000), of(12_000, null), of(12_000, 15_000), of(null, null)], [24_000, 24_000, 30_000, null]);
+});
+
 test("a stretch of time that lacks trades says so, and nothing seen in it does not count as nothing", () => {
   // The engine was away until three hours ago. It says who holds a coin only if it has all other trades.
   const of = (holders: number | null, back: number, stat5m = stat) => readCoins({
