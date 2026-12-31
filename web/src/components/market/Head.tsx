@@ -74,7 +74,7 @@ function togetherOf(picture: Picture | null, score: number | null): { name: stri
     const held = picture.groups.reduce((sum, group) => sum + group.held, 0);
     return { name: "Linked hold", value: rest(held), ink: ink(held, LIMITS.linked), good: isGone(held), says: `${Object.values(verdict(picture, "SOL")).join(" ")} Open the bubble map` };
   }
-  if (picture?.watched) return { name: "Bundled", value: "0%", ink: "text-up", good: true, says: "Nobody bundled the launch. Open the bubble map" };
+  if (picture?.searched) return { name: "Bundled", value: "0%", ink: "text-up", good: true, says: "Nobody bundled the launch. Open the bubble map" };
   return { name: "Risk", value: score === null ? null : `${Math.round(score)}/100`, ink: score === null ? "text-white/35" : ink(score, [31, 61]), good: score !== null && score <= 30, says: "Open the bubble map" };
 }
 

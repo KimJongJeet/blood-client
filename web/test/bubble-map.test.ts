@@ -200,6 +200,12 @@ test("the sentence says how much was bundled, by how many, for how much, and wha
   const later = [together("tx", 1, [1], [[1, 80_000, 3, 0], [2, 40_000, 1, 0]], { slot: BORN + 150, at: LAUNCH + 60 })];
   assert.equal(says(see({ groups: later }, [has(1, 31_000)])), "Nobody bundled the launch. 2 wallets in 1 group belong together. They hold 3.10%.");
   assert.equal(says(see({ launch: null, seen: {} }, [has(1, 31_000)])), "No tie between its holders is known.");
+  // Nor about one that was watched, but not searched for bundles: who came when is known, and whether they bundled is not.
+  const old = { seen: { tx: 1, bundle: 0, slot: 1 }, wallets: [trader(1, { firstSlot: BORN + 1 })] };
+  const [blind, tied] = [see(old, [has(1, 31_000)]), see({ ...old, groups: later }, [has(1, 31_000)])];
+  assert.deepEqual([blind, tied].map(says), ["No tie between its holders is known.", "2 wallets in 1 group belong together. They hold 3.10%."]);
+  assert.deepEqual([blind.watched, blind.searched, standingOf(blind).snipers], [true, false, 3.1]);
+  assert.equal(says(see({ ...old, groups }, [has(1, 31_000)])), "2 wallets bundled 12% at launch for 4 SOL. They still hold 3.10%.");
 
   // A creator that sent its coins to many is no bundle, and that these belong together nobody can know: only what it did.
   const many = (from: string, n: number) => Array.from({ length: n }, (_, i) => ({ from, to: W(100 + i), coins: 20_000, times: 1, at: LAUNCH + 60, signature: TX(100 + i) }));

@@ -64,15 +64,15 @@ async function knownAlone(mint: string, wallet: string): Promise<Known | null> {
 }
 
 /** Who belongs together, who is no person, whose wallet is new, who came with the launch, and what each of them holds in percent, by the
- *  same picture as the map: so the numbers are the same all over the page. `watched`: the engine saw the launch, so none is missing. */
-type Drawn = { tied: ReadonlyMap<string, Tied>; strange: ReadonlyMap<string, Stranger>; held: ReadonlyMap<string, number>; fresh: string[] | null; late: ReadonlyMap<string, number>; watched: boolean };
+ *  same picture as the map: so the numbers are the same all over the page. `watched`: the engine saw the launch, `searched`: and looked for bundles there. */
+type Drawn = { tied: ReadonlyMap<string, Tied>; strange: ReadonlyMap<string, Stranger>; held: ReadonlyMap<string, number>; fresh: string[] | null; late: ReadonlyMap<string, number>; watched: boolean; searched: boolean };
 async function drawnOf(mint: string): Promise<Drawn | null> {
   const picture = await readPicture(mint).catch(() => null);
   if (!picture) return null;
   const tied = picture.groups.flatMap(({ id, name, colour, proven, wallets }) => wallets.map((wallet) => [wallet, { id, name, colour, kind: proven ? "bundle" : "linked" }] as [string, Tied]));
   const held = picture.bubbles.flatMap(({ address, held }) => (held && !isGone(held) ? [[address, held] as [string, number]] : []));
   const late = picture.bubbles.flatMap(({ address, late }) => (late === null ? [] : [[address, late] as [string, number]]));
-  return { tied: new Map(tied), strange: new Map(strangersOf(picture.places).map(({ address, kind, name }) => [address, { kind, name }])), held: new Map(held), fresh: newOnes(picture)?.wallets ?? null, late: new Map(late), watched: picture.watched };
+  return { tied: new Map(tied), strange: new Map(strangersOf(picture.places).map(({ address, kind, name }) => [address, { kind, name }])), held: new Map(held), fresh: newOnes(picture)?.wallets ?? null, late: new Map(late), watched: picture.watched, searched: picture.searched };
 }
 
 /** The bank's own locks are known to this site and to nobody else. */
@@ -184,13 +184,13 @@ export async function readPage(mint: string, { who, sort, up, only, find }: View
   const firstKnown = await knownOf(mint, largest.slice(0, sort === "share" || who !== "holders" ? ROWS : AMONG).map(({ address }) => address));
   const [maker, sniper] = [firstKnown?.maker ?? null, snipers ?? (firstKnown?.early.size ? [...firstKnown.early] : null)];
   const bundled = new Set([...(drawn?.tied ?? [])].flatMap(([wallet, { kind }]) => (kind === "bundle" ? [wallet] : [])));
-  // Where nobody watched the launch, some may belong together and nobody knows it.
+  // Where nobody looked for bundles, some may belong together and nobody knows it.
   const linked = new Set(drawn?.tied.keys());
   const carriers: Facts["carriers"] = {
     ...(maker ? { dev: new Set([maker]) } : {}),
     ...(sniper ? { sniper: new Set(sniper) } : {}),
-    ...(drawn?.watched || bundled.size ? { bundled } : {}),
-    ...(drawn?.watched || linked.size ? { linked } : {}),
+    ...(drawn?.searched || bundled.size ? { bundled } : {}),
+    ...(drawn?.searched || linked.size ? { linked } : {}),
     ...(drawn?.fresh ? { fresh: new Set(drawn.fresh) } : {}),
   };
   // A list that is not about the holders names those whom it is about, and so does whoever looks for one address. They may have

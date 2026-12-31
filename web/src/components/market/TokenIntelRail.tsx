@@ -75,7 +75,7 @@ function Intel({ mint, market, place, safety, onMap }: Omit<Props, "symbol">) {
       <div className="flex shrink-0 flex-col border-t border-white/10 px-3 py-1 [@container_(height<358px)]:min-h-0 [@container_(height<358px)]:flex-1">
         <ul className="text-[12.5px] max-xl:[&>li:nth-child(n+4)]:hidden [@container_(height<358px)]:flex [@container_(height<358px)]:min-h-0 [@container_(height<358px)]:flex-1 [@container_(height<358px)]:flex-col [@container_(height<358px)]:flex-wrap [@container_(height<358px)]:content-start [@container_(height<358px)]:overflow-hidden [@container_(height>=358px)]:[&>li:nth-child(n+4)]:hidden [@container_(358px<=height<406px)]:[&>li:nth-child(n+3)]:hidden [@container_(358px<=height<382px)]:[&>li:nth-child(n+2)]:hidden [&>li]:w-full [&>li]:shrink-0">
           {groups.map((group) => <GroupRow key={group.id} group={group} onOpen={() => onMap(group.wallets[0])} />)}
-          {!groups.length && picture?.watched && !picture.verdict && (
+          {!groups.length && picture?.searched && !picture.verdict && (
             <li className="flex min-h-[22px] items-center gap-2 text-white/85">
               <CheckCircle size={14} weight="fill" aria-hidden className="shrink-0 text-up" />
               Nobody bundled the launch
@@ -149,8 +149,8 @@ function Figures({ market, safety, picture }: { market: Market | null; safety: S
   // Whoever got the coins from those who bundled holds them for them.
   const left = found && found.held + found.passed;
   const groups = picture?.groups ?? [];
-  // Of a coin whose launch nobody watched, finding no group does not mean that there is none.
-  const linked = groups.length || picture?.watched ? groups.reduce((sum, { held }) => sum + held, 0) : null;
+  // Where nobody looked for bundles, finding no group does not mean that there is none.
+  const linked = groups.length || picture?.searched ? groups.reduce((sum, { held }) => sum + held, 0) : null;
   const fresh = picture && newOnes(picture);
   return (
     <dl className="grid shrink-0 grid-cols-3 gap-px bg-white/10">
@@ -166,9 +166,9 @@ function Figures({ market, safety, picture }: { market: Market | null; safety: S
       <Figure name="Snipers" value={part(snipers)} ink={tone(snipers, LIMITS.snipers)} says="What those who bought in the first moments still hold" />
       <Figure
         name="Bundled"
-        value={found ? part(found.took) : picture?.watched ? "0%" : "-"}
-        ink={found ? "text-white" : picture?.watched ? "text-up" : "text-white/35"}
-        more={left !== null ? `holds ${rest(left)}` : picture?.watched ? "nobody" : "-"}
+        value={found ? part(found.took) : picture?.searched ? "0%" : "-"}
+        ink={found ? "text-white" : picture?.searched ? "text-up" : "text-white/35"}
+        more={left !== null ? `holds ${rest(left)}` : picture?.searched ? "nobody" : "-"}
         moreInk={left !== null ? tone(left, LIMITS.left) : undefined}
         says={found ? `${wallets(found.wallets)} bundled ${part(found.took)} at the launch, and this is what they hold of it now` : "Bought together at the launch"}
       />

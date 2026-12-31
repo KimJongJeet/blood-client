@@ -177,7 +177,7 @@ const HANDED_OUT = 12;
 
 /** The first thing that a trader wants to know, and what else there is to say. */
 export function verdict(picture: Picture, symbol: string): { bold: string; rest: string } {
-  const { verdict: found, groups, watched } = picture;
+  const { verdict: found, groups, searched } = picture;
   if (found) {
     const still = isGone(found.held) ? "They have sold all of it." : `They still hold ${part(found.held)}.`;
     const passed = found.passed >= 0.05 ? ` Another ${part(found.passed)} lies with ${wallets(found.passedTo)} they sent coins to.` : "";
@@ -191,5 +191,5 @@ export function verdict(picture: Picture, symbol: string): { bold: string; rest:
     return { bold: `${first.sent.maker ? "The creator" : "One wallet"} sent ${part(first.sent.share)} to ${wallets(first.sent.others)}.`, rest: `Together they hold ${rest(first.held)}.${more}` };
   }
   const says = people ? `${wallets(people)} in ${groups.length} ${groups.length === 1 ? "group" : "groups"} belong together. They hold ${rest(held)}.` : "";
-  return watched ? { bold: "Nobody bundled the launch.", rest: says } : { bold: says || "No tie between its holders is known.", rest: "" };
+  return searched ? { bold: "Nobody bundled the launch.", rest: says } : { bold: says || "No tie between its holders is known.", rest: "" };
 }

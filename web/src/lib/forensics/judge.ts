@@ -87,8 +87,10 @@ export type Picture = {
   launch: Books["launch"];
   /** How many seconds a slot takes. */
   pace: number;
-  /** The engine watched the launch, so no group is missing. */
+  /** The engine watched the launch, so it is known who came when. */
   watched: boolean;
+  /** Bundles were looked for there, too. So if there is no verdict, nobody bundled it. */
+  searched: boolean;
   verdict: Verdict | null;
   groups: Group[];
   bubbles: Bubble[];
@@ -395,6 +397,7 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
     launch: books.launch,
     pace: books.pace,
     watched: books.launch !== null && books.seen.tx,
+    searched: books.launch !== null && books.seen.tx && books.seen.bundle,
     verdict: verdictOf(groups, bubbles),
     groups,
     bubbles,
