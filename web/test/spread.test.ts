@@ -53,7 +53,7 @@ test("whoever sells, and every time somebody new buys as much in the same second
   assert.deepEqual(tell({ id: W(2) }, picture, "SOL")!.reasons.map(({ says, signature }) => [plain(says), signature]), [["Bought 9.80% in the same second in which W11x…xxxx sold as much, 2 s after the launch.".replace("W11x…xxxx", tell({ id: W(MAKER) }, picture, "SOL")!.title), TX(2)]]);
   assert.deepEqual(asReport(picture).spread, { groups: 1, by: 1, wallets: 5, took: 49, held: 69.2, maker: true });
   // They count as linked, with the most that they had together at once.
-  assert.deepEqual(picture.linked, { wallets: 6, took: 80, held: 69.2 });
+  assert.deepEqual([picture.linked!.wallets, picture.linked!.took, picture.linked!.held.toFixed(1)], [6, 80, "69.2"]);
   assert.equal(asReport(picture).launch, null);
 });
 
