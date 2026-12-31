@@ -74,7 +74,7 @@ export function Overview() {
           ]}
           between="Not checked yet"
           open={[
-            ["How a transaction ended, as our RPC tells it", "The engine that feeds it holds only the accounts that blocks have named since it began. So two validators have to agree on it, until that too comes from the program that runs every block in full."],
+            ["How a transaction ended, as our RPC tells it", "The engine that feeds it holds only the accounts that blocks have named since it began. So a validator has to say the same, until that too comes from the program that runs every block in full."],
           ]}
         />
       </Part>

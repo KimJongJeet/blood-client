@@ -125,7 +125,7 @@ export async function BloodRpcApi() {
             ["An account that nobody wrote", "now"],
             ["An account that was just written", "now with `confirmed` or `processed`, out of our own engine. With `finalized` at `context.slot`, up to a minute back"],
             ["Holders, accounts of a wallet or of a program", "at `context.slot`, up to a minute back"],
-            ["How a transaction ended", "a fraction of a second after its block, by the word of our engine. About a minute later two validators have told the same, and with `finalized` you wait for them"],
+            ["How a transaction ended", "a fraction of a second after its block, by the word of our engine. About a minute later a validator has told the same, and with `finalized` you wait for that"],
             ["Its balances, calls and logs", "with the result. A minute or two later they are held against the chain, and more than 99 of 100 transactions fit"],
             ["What we do not know exactly", "never guessed: the error `-32016`"],
           ])}
@@ -174,7 +174,7 @@ export async function BloodRpcApi() {
           dense
           rows={rows([
             ["`getTransaction`, `getBlock`", "`meta` has the result, fee, balances, calls and logs of our engine as soon as it has run the block. `blood.engine` beside it says whether they are held against the chain yet. With `finalized` you only get what is. `meta` is `null` while our engine is not sure."],
-            ["`getSignatureStatuses`", "`processed` is what our own engine says, a fraction of a second behind the block. `confirmed` and `finalized` come when two validators agree. `null` until one of them is sure, `-32016` if nobody can tell it any more. `includeUnverified: true` shows it all the same."],
+            ["`getSignatureStatuses`", "`processed` is what our own engine says, a fraction of a second behind the block. `confirmed` and `finalized` come when two witnesses agree: two validators, or one and our engine. `null` until one of the three is sure, `-32016` if nobody can tell it any more. `includeUnverified: true` shows it all the same."],
             ["`getSignaturesForAddress`", "One with an unknown result is not in the list. It stands in `blood.unverifiedSignatures`."],
             ["`getBlockHeight`, `getEpochInfo`, `isBlockhashValid`", "Speak for the last block with known results, so that nobody signs twice."],
             ["`getProgramAccounts`", "Takes `dataSize`, `memcmp` and `tokenAccountState`."],
@@ -234,7 +234,7 @@ export async function BloodRpcApi() {
             ["`blockSubscribe`", "Every new block, or those that name an address."],
             ["`signatureSubscribe`", "How a transaction ended, once. With `processed` about a second behind the block."],
             ["`accountSubscribe`, `programSubscribe`", "An account as soon as our engine has executed the block that wrote it, a new one too. With `finalized` when a new snapshot has another value for it. Up to eight filters."],
-            ["`logsSubscribe`", "What the transactions log, all or those that name an address. With `processed` about a second behind the block, otherwise when two validators agree."],
+            ["`logsSubscribe`", "What the transactions log, all or those that name an address. With `processed` about a second behind the block, otherwise when two witnesses agree: two validators, or one and our engine."],
             ["`bloodStateSubscribe`", "Slot, blockhash, fees and the state of our node in one message."],
           ])}
         />

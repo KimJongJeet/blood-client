@@ -2455,7 +2455,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
 
   /**
    * How these transactions ended, as Solana's RPC says it. Ours has it written down, and while it still says null, our engine
-   * may have run one already. Then it is processed, and only two validators who agree make it more than that. That somebody
+   * may have run one already. Then it is processed, and only two witnesses who agree, two validators or one and our engine, make it more than that. That somebody
    * has seen one in a block is no answer, because it may have failed there.
    */
   async function statusesOf(signatures: readonly string[], ...config: unknown[]): Promise<{ slot: number; value: (Raw | null)[]; sources: BloodSource[] }> {

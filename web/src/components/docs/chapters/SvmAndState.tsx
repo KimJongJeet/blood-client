@@ -78,8 +78,10 @@ export function SvmAndState() {
           <p>
             The engine has no bank hash of its own, because it holds only the accounts that blocks have named since it began.
             A second program, written in Blood too, runs every block in full, with what a block changes without a transaction:
-            the leader&apos;s fees, the clock. The bank hash that it gets is held against the chain&apos;s. The prices and the
-            RPC do not come from it yet. Until they do, two validators have to say the same about how a transaction ended.
+            the leader&apos;s fees, the clock. The bank hash that it gets is held against the chain&apos;s:{" "}
+            <A href="/replay">so many blocks in a row</A> have been the same. The prices and the
+            RPC do not come from it yet. Until they do, a validator has to say the same about how a transaction ended, or two
+            where the engine has no word.
           </p>
         </Callout>
       </Part>
