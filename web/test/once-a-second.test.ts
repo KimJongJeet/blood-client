@@ -126,7 +126,7 @@ test("the screener asks for all of its coins once, and from then on only for wha
 
   // Whoever sees them come gets the picture of a coin as soon as it is drawn, and never twice.
   const list = async (search: string) => (await (await open("list", {}, search)).json()) as ListPage;
-  let next = had!.next;
+  let [next, size] = [had!.next, 0];
   const brought: string[] = [];
   for (let turn = 0; !brought.includes(mint(1_004)); turn++) {
     assert.ok(turn < 100, "the picture never came");
@@ -139,13 +139,15 @@ test("the screener asks for all of its coins once, and from then on only for wha
       assert.match(String(face), /^data:image\/png;base64,/);
       brought.push(one);
     }
-    next = page.next;
+    [next, size] = [page.next, page.size];
   }
   assert.ok(brought.includes(mint(1_003)));
   assert.equal(new Set(brought).size, brought.length);
   const answer = await open("list", {}, "");
   assert.equal(answer.headers.get("cache-control"), "public, max-age=0, s-maxage=2, stale-while-revalidate=30, stale-if-error=600");
-  assert.equal(((await answer.json()) as ListPage).size, had!.there.size + 1);
+  // One that was busy leaves the list 45 seconds later, so how many there are depends on how long the picture took.
+  assert.equal(((await answer.json()) as ListPage).size, size);
+  assert.ok(size >= 160 + 3 && size <= had!.there.size + 1, `${size}`);
 
   // So asks a window that was opened before there was `/api/list`.
 

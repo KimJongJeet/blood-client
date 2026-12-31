@@ -7,7 +7,8 @@ import { CLOSED, reason, refuser, why } from "../src/lib/why.ts";
 const PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
 const PUMP_SWAP = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
 const BLOOD = "PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm";
-const ORCA = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
+/** Phoenix, where nobody swaps from here. */
+const STRANGER = "PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY";
 const SYSTEM = "11111111111111111111111111111111";
 const refused = (program: string, code: number) => ({
   err: { InstructionError: [3, { Custom: code }] },
@@ -43,11 +44,11 @@ test("a number is told only in the words of the program that gave it", () => {
   const plain = "The chain refused it with the number 6004. Try again.";
   assert.equal(why({ err }), plain, "nobody says whose number it is");
   assert.equal(why({ err }, [PUMP_SWAP]), plain, "nobody knows what is called at that place");
-  assert.equal(why({ err }, [PUMP_SWAP, PUMP_SWAP, PUMP_SWAP, ORCA]), plain);
-  assert.equal(why(refused(ORCA, 6004), [PUMP_SWAP, PUMP_SWAP, PUMP_SWAP, PUMP_SWAP]), plain);
-  assert.deepEqual([reason({ err }, [ORCA, ORCA, ORCA, ORCA]), refuser({ err }, [SYSTEM, SYSTEM, SYSTEM, ORCA]), refuser({ err })], [null, ORCA, undefined]);
+  assert.equal(why({ err }, [PUMP_SWAP, PUMP_SWAP, PUMP_SWAP, STRANGER]), plain);
+  assert.equal(why(refused(STRANGER, 6004), [PUMP_SWAP, PUMP_SWAP, PUMP_SWAP, PUMP_SWAP]), plain);
+  assert.deepEqual([reason({ err }, [STRANGER, STRANGER, STRANGER, STRANGER]), refuser({ err }, [SYSTEM, SYSTEM, SYSTEM, STRANGER]), refuser({ err })], [null, STRANGER, undefined]);
   // One within the other: the inner one has refused, and the outer one only hands its number on.
-  const { logs } = refused(ORCA, 6004);
+  const { logs } = refused(STRANGER, 6004);
   assert.equal(why({ err, logs: [`Program ${PUMP_SWAP} invoke [1]`, ...logs, `Program ${PUMP_SWAP} failed: custom program error: 0x1774`] }), plain);
   assert.equal(why({ err: { InstructionError: [0, { Custom: 11 }] } }, [BLOOD]), MOVED);
 });
@@ -60,7 +61,7 @@ test("too little in the wallet, however it is said", () => {
   const err = { InstructionError: [0, { Custom: 1 }] };
   for (const program of [SYSTEM, PUMP, PUMP_SWAP]) assert.equal(why({ err }, [program]), POOR);
   assert.notEqual(why({ err }, [BLOOD]), POOR, "our pools mean something else by it");
-  assert.notEqual(why({ err }, [ORCA]), POOR);
+  assert.notEqual(why({ err }, [STRANGER]), POOR);
 });
 
 test("everything else", () => {
@@ -82,8 +83,10 @@ test("the pools of Raydium and Meteora have numbers of their own", () => {
 });
 
 test("and so have those whose price goes in steps", () => {
-  const [CLMM, DLMM] = ["CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK", "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"];
+  const [CLMM, DLMM, ORCA] = ["CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK", "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo", "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc"];
   assert.deepEqual([why(refused(CLMM, 6018)), why(refused(CLMM, 6023)), why(refused(DLMM, 6003)), why(refused(DLMM, 3005))], [MOVED, MOVED, MOVED, MOVED]);
   assert.deepEqual([why(refused(CLMM, 6022)), why(refused(DLMM, 6039))], [SMALL, SMALL]);
   assert.deepEqual([why(refused(CLMM, 3012)), why(refused(DLMM, 3012))], [POOR, POOR]);
+  assert.deepEqual([why(refused(ORCA, 6036)), why(refused(ORCA, 6023)), why(refused(ORCA, 6035)), why(refused(ORCA, 1))], [MOVED, MOVED, SMALL, POOR]);
+  assert.equal(why(refused(ORCA, 6064)), "This pool does not trade right now. Try again later.");
 });
