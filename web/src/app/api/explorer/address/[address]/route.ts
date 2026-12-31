@@ -13,7 +13,7 @@ import { FIRST_VIEW } from "@/lib/holders-read";
 import { readMarket, readState } from "@/lib/node";
 import { isTooMuch } from "@/lib/pace";
 import { ADDRESS, refuse, shared } from "@/lib/rpc";
-import { costsOf } from "@/lib/token-facts";
+import { costsOf, facts } from "@/lib/token-facts";
 
 export const dynamic = "force-dynamic";
 export const preferredRegion = ["fra1", "cdg1", "lhr1"];
@@ -37,6 +37,15 @@ const accountOf = ({ lamports, owner, executable, data: [bytes, encoding] }: Blo
   executable,
   dataLen: Buffer.byteLength(bytes, encoding),
 });
+
+/** A coin that Blood SVM does not follow, such as USDC, as its own account tells it. Null if the account is no coin. */
+async function coinOf(mint: string, { owner, data: [bytes, encoding] }: BloodAccountInfo): Promise<ExplorerAddressData["mintInfo"]> {
+  const token = programLabel(owner)?.includes("Token") ? (await facts([mint]).catch(() => null))?.get(mint) : null;
+  if (!token) return null;
+  const { name, symbol, price, decimals } = token;
+  const supply = Number(Buffer.from(bytes, encoding).readBigUInt64LE(36)) / 10 ** decimals;
+  return { mint, name, symbol, maker: null, made: null, slot: null, priceUsd: price, supply, mcapUsd: price && supply ? price * supply : null, holders: null, whole: false, bonded: null, pool: null, safety: null };
+}
 
 /** What the page of an address says as long as Blood SVM has not told anything about it. */
 const untold = (address: string): ExplorerAddressData => ({
@@ -112,13 +121,13 @@ export async function GET(
   const dataSource = !byState ? "blood-svm" : svm ? "mixed" : "blood-state";
   const about = svm ?? untold(address);
   // Our books know the holders of a coin only if they saw it from its first trade on. Of any other its accounts are counted.
-  const coin = about.mintInfo;
+  const coin = about.mintInfo ?? (read?.value ? await coinOf(address, read.value) : null);
   const mintInfo = coin && !coin.whole ? { ...coin, holders: await readPage(address, FIRST_VIEW.holders, 0).then((page) => page?.count ?? null, () => null) } : coin;
   const payload: ExplorerAddressData = {
     ...about,
     ...(svm ? asHeld(svm, tokens) : {}),
     mintInfo,
-    kind: account?.executable ? "program" : about.kind,
+    kind: account?.executable ? "program" : mintInfo ? "mint" : about.kind,
     account,
     solBalance: read ? (account?.lamports ?? 0) / LAMPORTS_PER_SOL : null,
     ...(svm || svmText === null ? {} : { traced: false }),
