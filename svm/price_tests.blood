@@ -545,3 +545,20 @@ test "a coin whose curve is full costs what the curve says until somebody moves 
     put_pool(mut l.bank.store, mint, 206_900_000_000_000, 84_990_000_000)
     assert l.confirm(place) && l.market.coins[place].pool == .Some(pool_of(mint, WRAPPED)) && near(l.market.coins[place].price, 84.99 / 206_900_000.0)
 }
+
+test "what one or two wallets trade with each other leads in nothing" {
+    let (l, _, place) = grown_coin()
+    // The two who have traded it so far, and then a third one.
+    let deals: [u8; 4] = [8, 3, 8, 7]
+    let led: Vec<(bool, bool, bool)> = []
+    for i in 0..deals.len() {
+        l.market.note(place, CoinDeal {
+            at: l.market.now, slot: l.market.slot, buy: i % 2 == 0, who: .Some(who(deals[i])), money: 10 * SOL, coins: 1_000_000_000_000, inside: 85 * SOL,
+            imagined: 0, coins_inside: 200_000_000_000_000, seal: [deals[i]; 64], origin: ORIGIN_EMPTY,
+        })
+        let lists = l.market.page_leaders(l.bank.store, 3_600)
+        led.push((lists[0].contains(place), lists[1].contains(place), lists[2].contains(place)))
+    }
+    // By its traders and its money together it is told of all along, by its money or its trades alone only once a third wallet has come.
+    assert led == [(true, false, false), (true, false, false), (true, false, false), (true, true, true)]
+}
