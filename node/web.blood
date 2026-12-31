@@ -116,6 +116,7 @@ priv fn answer_conn(request: [u8], pages: Pages, mut l: Ledger, now: Now, keep_a
     }
     if path.eq(b"/coins") { return (page_with_conn("200 OK", pages.coins, keep_alive), keep_alive) }
     if path.eq(b"/schedule") { return (page_with_conn("200 OK", render_schedule(l.schedule, l.current_turn()), keep_alive), keep_alive) }
+    if path.eq(b"/finality") { return (page_with_conn("200 OK", render_finality(l.final, l.votor_epoch.total_stake), keep_alive), keep_alive) }
     if path.eq(b"/alpenglow") { return (page_with_conn("200 OK", render_alpenglow_json(l.votor_epoch, l.votor, l.rotor), keep_alive), keep_alive) }
     if path.eq(b"/physics") {
         l.drain_tap_physics(now.ns)

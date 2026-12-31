@@ -154,6 +154,8 @@ const SIMD_0525_SLOT_TIME_FEATURES: [([u8; 32], f64); 4] = [
     ),
 ];
 const LIVE_CACHE_TTL: Duration = Duration::from_millis(250);
+/// So often the node is asked which block is final.
+const FINALITY_INTERVAL: Duration = Duration::from_millis(100);
 const BLOCKHASH_CACHE_TTL: Duration = Duration::from_millis(250);
 const FEES_CACHE_TTL: Duration = Duration::from_millis(350);
 const WARM_REFRESH_LIVE_INTERVAL: Duration = Duration::from_millis(150);
@@ -908,7 +910,7 @@ impl RpcEngine {
         let fees_cache = SwrCacheSlot::new();
         let overview_cache = SwrCacheSlot::new();
         let votor_finalized_slot = Arc::new(AtomicU64::new(0));
-        let hub = Arc::new(ArcSwapOption::empty());
+        let hub: Arc<ArcSwapOption<SubscriptionHub>> = Arc::new(ArcSwapOption::empty());
         let zk = Arc::new(ArcSwapOption::from_pointee(ZkWatcher::new()));
         let proof_signer = Arc::new(ProofSigner::from_db(&db));
         let templates = Arc::new(ArcSwap::from_pointee(HotTemplates::new()));
@@ -930,7 +932,6 @@ impl RpcEngine {
                     let bg_db = Arc::clone(&db);
                     let bg_sched = Arc::clone(&schedule);
                     let bg_hub = Arc::clone(&hub);
-                    let bg_final = Arc::clone(&votor_finalized_slot);
                     warm_refreshers.push(handle.spawn(async move {
                         let mut interval = tokio::time::interval(WARM_REFRESH_LIVE_INTERVAL);
                         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -951,13 +952,6 @@ impl RpcEngine {
                             {
                                 let live_arc = bg_live.store(val, LIVE_CACHE_TTL).await;
                                 let live_slot = parse_live_slot(&live_arc).unwrap_or(0);
-                                if let Some(slot) = parse_final_slot(&live_arc) {
-                                    if bg_final.fetch_max(slot, Ordering::Relaxed) < slot {
-                                        if let Some(hub) = bg_hub.load_full() {
-                                            hub.publish_final(slot);
-                                        }
-                                    }
-                                }
                                 let leader_region = parse_leader_region_hint(&live_arc);
                                 let ov_opt = bg_overview.peek_recent(Duration::from_secs(10)).await;
                                 bg_tpl.rcu(|old| {
@@ -979,6 +973,31 @@ impl RpcEngine {
                                 });
                                 maybe_publish_blood_state(&bg_hub, &bg_db, &bg_sched, &bg_tpl);
                             }
+                        }
+                    }));
+                }
+
+                // The newest final block has a page of its own: `/live` is only made once a second.
+                {
+                    let bg_client = client.clone();
+                    let bg_node_url = normalized_node_url.clone();
+                    let bg_send_key = normalized_send_key.clone();
+                    let bg_final = Arc::clone(&votor_finalized_slot);
+                    let bg_hub = Arc::clone(&hub);
+                    warm_refreshers.push(handle.spawn(async move {
+                        loop {
+                            let asked = fetch_node_json_with(&bg_client, &bg_node_url, &bg_send_key, "/finality", false);
+                            let answer = tokio::time::timeout(WARM_REFRESH_TIMEOUT, asked).await;
+                            let Some(slot) = answer.ok().flatten().as_ref().and_then(parse_final_slot) else {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                continue;
+                            };
+                            if bg_final.fetch_max(slot, Ordering::Relaxed) < slot {
+                                if let Some(hub) = bg_hub.load_full() {
+                                    hub.publish_final(slot);
+                                }
+                            }
+                            tokio::time::sleep(FINALITY_INTERVAL).await;
                         }
                     }));
                 }
@@ -8106,8 +8125,8 @@ fn parse_live_slot(raw: &Value) -> Option<u64> {
 }
 
 /// The newest block of which the node has checked the votes that finalized it.
-fn parse_final_slot(live: &Value) -> Option<u64> {
-    live.get("finality")?.get("slot")?.as_u64().filter(|&slot| slot > 0)
+fn parse_final_slot(finality: &Value) -> Option<u64> {
+    finality.get("slot")?.as_u64().filter(|&slot| slot > 0)
 }
 
 #[inline]
@@ -12397,8 +12416,8 @@ mod tests {
         assert_eq!(engine.resolve_finalized_slot(500_200), 500_168);
         engine.set_votor_finalized_slot(500_090);
         assert_eq!(engine.resolve_finalized_slot(500_100), 500_098, "an older one changes nothing");
-        assert_eq!(parse_final_slot(&json!({ "slot": 9, "finality": { "slot": 7, "blockId": "x" } })), Some(7));
-        assert_eq!(parse_final_slot(&json!({ "slot": 9 })), None);
+        assert_eq!(parse_final_slot(&json!({ "slot": 7, "blockId": "x" })), Some(7));
+        assert_eq!(parse_final_slot(&json!({ "slot": 0 })), None);
     }
 
     #[tokio::test]

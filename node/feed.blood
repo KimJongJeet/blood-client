@@ -122,7 +122,10 @@ pub fn render_live(mut c: Client, l: Ledger, now: Now) -> Vec<u8> {
     push_number(mut out, "verifyParallel", l.verify_parallel_sigs)
     push_number(mut out, "verifyMidSlotHits", l.verify_mid_slot_hits)
     push_number(mut out, "shmPublished", l.shm_published)
-    push_final(mut out, l.final, l.votor_epoch.total_stake)
+    if l.final.slot > 0 {
+        push_name(mut out, "finality")
+        out.push_bytes(render_finality(l.final, l.votor_epoch.total_stake))
+    }
     let zero: [u8; 32] = [0; 32]
     if !l.past.is_empty() {
         let latest = l.past[l.past.len() - 1].bank_hash
@@ -134,18 +137,21 @@ pub fn render_live(mut c: Client, l: Ledger, now: Now) -> Vec<u8> {
     out.into_vec()
 }
 
-/// The newest block that is final, with the stake that voted for it.
-priv fn push_final(mut out: std.bytes.Bytes, f: Final, stake: u64) {
-    if f.slot == 0 { return }
-    push_name(mut out, "finality")
+/// The newest block that is final, with the stake that voted for it. Slot 0 before the first proof. The state asks for it
+/// many times a second, because the page above is only made once in one.
+pub fn render_finality(f: Final, stake: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("{\"slot\":")
     out.push_u64(f.slot)
-    push_text(mut out, "blockId", base58(f.id))
-    push_number(mut out, "stake", f.stake)
-    push_number(mut out, "of", stake)
-    push_number(mut out, "rounds", f.rounds)
-    push_number(mut out, "checkUs", f.check_us)
+    if f.slot > 0 {
+        push_text(mut out, "blockId", base58(f.id))
+        push_number(mut out, "stake", f.stake)
+        push_number(mut out, "of", stake)
+        push_number(mut out, "rounds", f.rounds)
+        push_number(mut out, "checkUs", f.check_us)
+    }
     out.push_byte('}')
+    out.into_vec()
 }
 
 /// How many nodes answered a ping in the last five minutes, and the middle round trip.

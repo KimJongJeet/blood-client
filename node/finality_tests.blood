@@ -118,6 +118,8 @@ test "a block of ours is final once a later one brings the votes for it" {
         l.weigh_final(second)
         assert work_off(mut l) == 1
         assert l.final.slot == second.slot && l.final.id == second.block_id && l.final.rounds == 1
+        let page = render_finality(l.final, l.votor_epoch.total_stake)
+        assert page.view_of().starts_with(std.bytes.of_str("{\"slot\":${second.slot},\"blockId\":\"${base58(second.block_id)}\",\"stake\":"))
         assert l.final.stake / 1000 > l.votor_epoch.total_stake / 1000 * 80 / 100
         // Nothing new in either of them any more.
         l.weigh_final(first)
