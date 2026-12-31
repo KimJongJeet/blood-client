@@ -45,7 +45,6 @@ type ReplayData = {
 const POLL_MS = 1500;
 /** As many transactions as a block has when it is as good as full. */
 const FULL_BLOCK = 900;
-const WHOLE: Format = { maximumFractionDigits: 0 };
 const USD: Format = { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 };
 const COLUMNS = "grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-4 px-5 sm:grid-cols-[minmax(0,1.8fr)_0.95fr_0.95fr_0.75fr_0.6fr] sm:gap-x-6 sm:px-7";
 
@@ -126,13 +125,12 @@ export function Replay() {
   const nowSec = data && data.at > 0 ? data.at : receivedAt;
 
   return (
-    <>
-      <Panorama title="Replay" lead="We run every trade ourselves. That is where our prices come from." show={mill} pace={30} />
+    <div className="mt-5">
+      <Panorama title="Prices" lead="We run every trade ourselves. That is where our prices come from." show={mill} pace={30} second />
       {data && (
         <Figures
           items={[
             [<NumberFlow key="ran" value={data.perBlock} locales="en-US" />, "transactions in a block"],
-            [<NumberFlow key="block" value={data.meanUs / 1000} format={WHOLE} suffix=" ms" locales="en-US" />, "to run them all"],
             [<NumberFlow key="trades" value={data.trades} locales="en-US" />, "trades priced"],
             ...(data.sol ? [[<NumberFlow key="sol" value={data.sol} format={USD} locales="en-US" />, "SOL, out of its trades"] as [ReactNode, string]] : []),
           ]}
@@ -172,6 +170,6 @@ export function Replay() {
           )}
         </ul>
       </section>
-    </>
+    </div>
   );
 }

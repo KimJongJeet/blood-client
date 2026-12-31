@@ -8,8 +8,8 @@ import { usePixels } from "@/lib/use-pixels";
  *  `children` is what one can do, and `over` lies over the free part of the picture. With a `card` that stands on the
  *  right, as the swap card does on the front page, and the picture is about what is left under the words. With `whole` the
  *  picture is as wide as the window, and with a card as high as well: it is the page then. `pace` is how often a second it
- *  is painted. */
-export function Panorama({ title, lead, show, high = "lg:min-h-[560px]", pace = 20, whole = false, over, card, children }: { title: string; lead: string; show: Show; high?: string; pace?: number; whole?: boolean; over?: ReactNode; card?: ReactNode; children?: ReactNode }) {
+ *  is painted. `second` says that another title stands above this one. */
+export function Panorama({ title, lead, show, high = "lg:min-h-[560px]", pace = 20, whole = false, second = false, over, card, children }: { title: string; lead: string; show: Show; high?: string; pace?: number; whole?: boolean; second?: boolean; over?: ReactNode; card?: ReactNode; children?: ReactNode }) {
   const night = useRef<Night>(null);
   night.current ??= new Night();
   const frame = useRef<HTMLElement>(null);
@@ -29,9 +29,10 @@ export function Panorama({ title, lead, show, high = "lg:min-h-[560px]", pace = 
   // The words are as wide as their font makes them.
   useEffect(() => void document.fonts.ready.then(() => (show.stale = true)), [show]);
 
+  const Title = second ? "h2" : "h1";
   const said = (
     <div ref={words} className="h-fit w-fit">
-      <h1 className="text-balance font-display text-[clamp(2.3rem,5vw,4rem)] leading-[1.03]">{title}</h1>
+      <Title className="text-balance font-display text-[clamp(2.3rem,5vw,4rem)] leading-[1.03]">{title}</Title>
       <p className="mt-3 max-w-[34ch] text-pretty text-[18px] leading-[1.5] text-white/90 sm:text-[20px]">{lead}</p>
       {children && <div className="mt-6">{children}</div>}
     </div>
