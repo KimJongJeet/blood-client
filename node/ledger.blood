@@ -153,6 +153,10 @@ pub struct Ledger {
     votor: VotorTracker
     votor_epoch_updates: u64
     votor_epoch_last_ms: u64
+    /// The hash of the validators' table that we have.
+    votor_epoch_hash: [u8; 32]
+    /// The newest of our blocks that the network has finalized, proven by the votes for it.
+    final: Final
     rotor: ShadowRotor
     last_block_proof: Option<BlockProofArtifact>
     block_proofs_captured: u64
@@ -311,6 +315,8 @@ pub fn Ledger.new(seed: u64, version: u16, move courier: Courier) -> Ledger {
         votor: VotorTracker.new(0)
         votor_epoch_updates: 0
         votor_epoch_last_ms: 0
+        votor_epoch_hash: [0; 32]
+        final: Final.none()
         rotor: ShadowRotor.new()
         last_block_proof: .None
         block_proofs_captured: 0
@@ -320,7 +326,16 @@ pub fn Ledger.new(seed: u64, version: u16, move courier: Courier) -> Ledger {
 /// Decodes and atomically installs a `BBLS` v1 epoch BLS validator table on `Ledger`,
 /// advancing `VotorTracker` and refreshing the Live Shadow-Rotor stake table.
 pub fn Ledger.apply_votor_epoch(mut l: Ledger, body: [u8], now: Now) -> bool {
+    // The same table comes every few seconds, for a node that was started again. To read it takes more than a tenth of a
+    // second, in which nothing else would be done.
+    let hash = std.crypto.sha256(body)
+    if hash == l.votor_epoch_hash {
+        l.votor_epoch_updates += 1
+        l.votor_epoch_last_ms = now.ms
+        return true
+    }
     let .Some(ep) = votor_decode_bbls(body) else { return false }
+    l.votor_epoch_hash = hash
     let ep_num = ep.epoch
     l.rotor.load_votor_epoch(ep)
     l.votor_epoch = move ep
@@ -337,6 +352,27 @@ pub fn Ledger.apply_votor_epoch(mut l: Ledger, body: [u8], now: Now) -> bool {
 /// Verifies and applies one SIMD-0326 Alpenglow Votor certificate against `Ledger`'s live `VotorEpoch`.
 pub fn Ledger.apply_votor_cert(mut l: Ledger, cert: VotorCertificate) -> VotorStatus {
     l.votor.apply_certificate(l.votor_epoch, cert)
+}
+
+/// Has the proof that a block carries checked on another thread, if it says something new and we have the keys of its epoch.
+pub fn Ledger.weigh_final(mut l: Ledger, proof: FinalProof) {
+    if proof.slot <= l.votor.finalized_slot || proof.slot / EPOCH_SLOTS != l.votor_epoch.epoch { return }
+    let .Some(certificates) = proof.certificates(l.version, l.votor_epoch.validators.len()) else { return }
+    let work = FinalWork { table: l.votor_epoch.clone(), certificates: move certificates }
+    l.verify_outbox.push(VerifyJob { slot: proof.slot, kind: .Finality, raw_txs: [], items: [], proof: .Some(move work) })
+}
+
+/// Takes what came out for a proof, and moves on to the block it is about if that is one of ours.
+priv fn Ledger.settle_final(mut l: Ledger, res: VerifyResult) {
+    let stake: u64 = 0
+    for v in res.verdicts {
+        if l.votor.apply_checked(v.certificate, v.detail) != .Accepted { return }
+        stake = v.detail.signed_stake
+    }
+    for past in l.past {
+        if past.slot != l.votor.finalized_slot || past.id != l.votor.finalized_hash || past.slot <= l.final.slot { continue }
+        l.final = Final { slot: past.slot, id: past.id, stake, rounds: res.verdicts.len(), check_us: res.verify_us }
+    }
 }
 
 /// Refreshes live measured validator `rtt_us` from `roster.blood` into `Ledger`'s Shadow-Rotor evaluator.
@@ -992,6 +1028,7 @@ priv fn Ledger.flush_early_batches(mut l: Ledger, i: u64) {
 
 /// Applies one completed `VerifyResult` from the background `VerifyPool` back onto the matching lane slot.
 pub fn Ledger.on_verify_result(mut l: Ledger, res: VerifyResult, now: Now) {
+    if res.kind == .Finality { l.settle_final(res); return }
     let .Some(i) = l.place(res.slot) else { return }
     l.verify_parallel_sigs += res.checked
     match res.kind {
@@ -999,6 +1036,7 @@ pub fn Ledger.on_verify_result(mut l: Ledger, res: VerifyResult, now: Now) {
             l.physics.on_verify_set(res.slot, res.set_idx.to_u64(), res.tile_id, res.verify_us)
             for d in res.valid_digests { l.lane[i].preverified.insert(d) }
         },
+        .Finality => {},
         .BlockChunk => {
             if l.lane[i].verify_in_flight > 0 { l.lane[i].verify_in_flight -= 1 }
             l.lane[i].verify_done += res.checked
@@ -1510,6 +1548,7 @@ priv fn Ledger.pass(mut l: Ledger, work: Work, now: Now) {
     l.coins.read(work.reading, work.block.slot, work.late_ms, now)
     l.courier.read(work.reading, work.block.slot, now)
     l.pipe.read(work.reading, work.block.slot, work.block.parent, work.late_ms)
+    if work.reading.final_proof is .Some(proof) { l.weigh_final(proof) }
     let proof = work.block.proof_artifact(work.reading, work.id)
     let bt = tap_block_time(work.reading.made_ms, now.ms)
     if l.tap.has_proof_consumer() {

@@ -1,0 +1,133 @@
+namespace bloodclient
+
+priv const MAINNET_SHREDS: u16 = 50093
+
+/// The last markers of four blocks of 30 December, as the leaders wrote them.
+priv fn footers() -> Vec<(u64, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<(u64, Vec<u8>)> = []
+    for line in std.sys.Fs.read_text("fixtures/footers.hex")?.trim().split("\n") {
+        let parts = line.split(" ")
+        out.push((std.num.parse_u64(parts[0]) ?? 0, hex(parts[1])?))
+    }
+    out
+}
+
+priv fn proof_of(marker: Vec<u8>) -> Option<FinalProof> {
+    let r = std.bytes.Reader.new(marker)
+    match read_marker(mut r)? {
+        .Footer { bank_hash: _, made_ms: _, proof } => move proof,
+        _ => .None,
+    }
+}
+
+test "the validators of mainnet have finalized these blocks, and the votes say so" {
+    provide { std.sys.Host } {
+        let table = votor_decode_bbls(std.sys.Fs.read("fixtures/validators.bin")?)
+        let .Some(epoch) = table else { assert false; return }
+        assert epoch.validators.len() == 641 && epoch.epoch == 1129
+        let seen: u64 = 0
+        for (slot, marker) in footers()? {
+            let .Some(proof) = proof_of(marker) else { assert false; return }
+            assert proof.slot < slot && slot - proof.slot <= 2 && proof.notar is .None
+            let .Some(certificates) = proof.certificates(MAINNET_SHREDS, 641) else { assert false; return }
+            assert certificates.len() == 1 && certificates[0].kind == .FinalizeFast
+            let detail = votor_verify_certificate(epoch, certificates[0])
+            assert detail.status == .Accepted
+            assert detail.signed_stake / 1000 > epoch.total_stake / 1000 * 80 / 100
+            seen += 1
+
+            // Another block, another slot, another cluster, one signer too many: none of them was signed.
+            let other = certificates[0].clone()
+            other.block_hash[0] = other.block_hash[0] ^ 1
+            assert votor_verify_certificate(epoch, other).status == .InvalidSignature
+            other = certificates[0].clone()
+            other.slot += 1
+            assert votor_verify_certificate(epoch, other).status == .InvalidSignature
+            other = certificates[0].clone()
+            other.shred_version += 1
+            assert votor_verify_certificate(epoch, other).status == .InvalidSignature
+            other = certificates[0].clone()
+            for i in 0..other.signers.len() { if other.signers[i] != 255 { other.signers[i] = 255; break } }
+            assert votor_verify_certificate(epoch, other).status != .Accepted
+        }
+        assert seen == 4
+    }
+}
+
+test "a list of signers that does not fit is refused" {
+    assert votor_unpack_signers([0, 10, 0, 255, 3], 10) is .Some(_)
+    assert votor_unpack_signers([1, 10, 0, 1, 1], 10) is .Some(_)
+    assert votor_unpack_signers([0, 10, 0, 255, 3], 9) is .None
+    assert votor_unpack_signers([0, 10, 0, 255], 10) is .None
+    assert votor_unpack_signers([2, 10, 0, 255, 3], 10) is .None
+    assert votor_unpack_signers([0, 10], 10) is .None
+}
+
+test "a block whose marker ends in the middle of the proof has none" {
+    provide { std.sys.Host } {
+        let (_, marker) = footers()?[0]
+        // Behind the version, the kind, the size, the version of the footer, the hash and the time.
+        let tail = marker[46..marker.len()].to_vec()
+        let whole = std.bytes.Reader.new(tail)
+        assert read_final_proof(mut whole) is .Some(_)
+        let needed = tail.len() - whole.remaining()
+        for size in 0..needed {
+            let r = std.bytes.Reader.new(tail[0..size])
+            assert read_final_proof(mut r) is .None
+        }
+    }
+}
+
+/// Does what the main loop has other threads do.
+priv fn work_off(mut l: Ledger) -> u64 {
+    let jobs = std.mem.take(mut l.verify_outbox)
+    let done: u64 = 0
+    for job in move jobs {
+        let result = run_verify_job(job)
+        l.on_verify_result(result, after(3))
+        done += 1
+    }
+    done
+}
+
+priv fn passed_as(slot: u64, id: [u8; 32]) -> Past {
+    let leader = Badge { id: 1, name: "one", client: 3 }
+    Past { slot, parent: slot - 1, id, bank_hash: [7; 32], leader, shreds: 64, transactions: 1, signatures: 1, made_ms: 1, late_ms: 1 }
+}
+
+test "a block of ours is final once a later one brings the votes for it" {
+    provide { std.sys.Host } {
+        let markers = footers()?
+        let table = std.sys.Fs.read("fixtures/validators.bin")?
+        let .Some(first) = proof_of(markers[0].1) else { assert false; return }
+        let .Some(second) = proof_of(markers[1].1) else { assert false; return }
+
+        let l = Ledger.new(1, MAINNET_SHREDS, no_courier())
+        l.past.push(passed_as(first.slot, [9; 32]))
+        l.past.push(passed_as(second.slot, second.block_id))
+        // Without the keys of the epoch nobody is believed.
+        l.weigh_final(first)
+        assert work_off(mut l) == 0
+        assert l.apply_votor_epoch(table, after(1)) && l.apply_votor_epoch(table, after(2))
+        assert l.votor_epoch_updates == 2 && l.votor_epoch.validators.len() == 641
+
+        // The network has another block at that slot than we do.
+        l.weigh_final(first)
+        assert work_off(mut l) == 1 && l.votor.finalized_slot == first.slot && l.final.slot == 0
+
+        l.weigh_final(second)
+        assert work_off(mut l) == 1
+        assert l.final.slot == second.slot && l.final.id == second.block_id && l.final.rounds == 1
+        assert l.final.stake / 1000 > l.votor_epoch.total_stake / 1000 * 80 / 100
+        // Nothing new in either of them any more.
+        l.weigh_final(first)
+        l.weigh_final(second)
+        assert work_off(mut l) == 0 && l.votor.equivocation_count == 0
+
+        // A proof of another epoch waits for the keys of that one.
+        let later = second.clone()
+        later.slot += EPOCH_SLOTS
+        l.weigh_final(later)
+        assert work_off(mut l) == 0
+    }
+}

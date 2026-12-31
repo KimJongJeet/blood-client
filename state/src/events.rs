@@ -1216,6 +1216,8 @@ pub struct SubscriptionHub {
     shred_dropped_frames: AtomicU64,
     shred_stats: parking_lot::RwLock<ShredStatsInner>,
     spec_stats: parking_lot::RwLock<SpecStatsInner>,
+    /// The newest blocks, so that each of them is told as a root when several become final at once.
+    recent_blocks: parking_lot::Mutex<VecDeque<u64>>,
     /// For what the engine does not say about an account.
     db: OnceLock<Arc<StateDb>>,
     stream_watches: parking_lot::RwLock<StreamWatches>,
@@ -1299,6 +1301,7 @@ impl SubscriptionHub {
             db: OnceLock::new(),
             stream_watches: parking_lot::RwLock::default(),
             told: parking_lot::Mutex::default(),
+            recent_blocks: parking_lot::Mutex::default(),
         }
     }
 
@@ -2494,6 +2497,19 @@ impl SubscriptionHub {
         let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::Results { block }));
     }
 
+    /// Tells the subscribers of `rootSubscribe` which blocks are final now that `slot` is, one after the other.
+    pub fn publish_final(&self, slot: u64) {
+        let blocks: Vec<u64> = {
+            let mut recent = self.recent_blocks.lock();
+            let ready = recent.iter().take_while(|&&block| block <= slot).count();
+            recent.drain(..ready).collect()
+        };
+        for block in blocks {
+            self.publish_root(block);
+        }
+        self.publish_root(slot);
+    }
+
     /// Delivers a BTAP v2 `EARLY_SLOT` notification exclusively to `Commitment::Processed`
     /// `slotSubscribe` and Yellowstone gRPC subscribers without touching RocksDB.
     pub fn publish_early_slot(&self, slot: u64, parent: u64) {
@@ -2522,7 +2538,7 @@ impl SubscriptionHub {
 
             let result_str = json!({
                 "parent": parent,
-                "root": slot.saturating_sub(32),
+                "root": slot.saturating_sub(32).max(inner.last_root_slot.min(slot)),
                 "slot": slot,
             })
             .to_string();
@@ -2681,6 +2697,14 @@ impl SubscriptionHub {
     /// subscribers without blocking or awaiting while holding any lock. What it has written goes out on its
     /// own, see `publish_accounts`.
     pub fn publish_block(&self, block: &LiveBlockEvent, txs: &[LiveTxEvent]) {
+        {
+            let mut recent = self.recent_blocks.lock();
+            while recent.back().is_some_and(|&newest| newest >= block.slot) || recent.len() >= 32 {
+                if recent.back().is_some_and(|&newest| newest >= block.slot) { recent.pop_back() } else { recent.pop_front() };
+            }
+            recent.push_back(block.slot);
+        }
+        // A block that nobody has proven to be final is taken for final by then.
         let rooted_slot = block.slot.saturating_sub(32);
         let mut deliveries: Vec<(Outbox, String)> = Vec::new();
         let mut matched_sig_tx_indices: Vec<usize> = Vec::new();
@@ -2704,7 +2728,7 @@ impl SubscriptionHub {
                 let slot_sent_early = inner.early_slots_set.contains(&block.slot);
                 let result_str = json!({
                     "parent": block.parent_slot,
-                    "root": block.slot.saturating_sub(32),
+                    "root": rooted_slot.max(inner.last_root_slot.min(block.slot)),
                     "slot": block.slot,
                 })
                 .to_string();
@@ -4930,6 +4954,17 @@ mod tests {
 
         // Subsequent block 505 (rooted 473 <= 500) must NOT regress root!
         hub.publish_block(&make_block(505), &[]);
+        assert!(rx1.try_recv().is_err());
+
+        // The votes for 505 finalize 503 with it: each block is told, in order, and none twice.
+        hub.publish_block(&make_block(503), &[]);
+        hub.publish_block(&make_block(505), &[]);
+        hub.publish_block(&make_block(506), &[]);
+        hub.publish_final(505);
+        hub.publish_final(505);
+        for block in [503u64, 505] {
+            assert_eq!(parse_frame(&mut rx1)["params"]["result"], block);
+        }
         assert!(rx1.try_recv().is_err());
 
         // 2. Real Solana TowerSync (opcode 14) wire vote transaction parses & notifies accurately!

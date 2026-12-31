@@ -775,6 +775,8 @@ pub struct Reading {
     signed: Vec<Signed>
     last: [u8; 32]
     sure: bool
+    /// What the leader says about an older block that is final, with the votes for it.
+    final_proof: Option<FinalProof> = .None
 }
 
 pub fn Reading.empty() -> Reading { Reading { body: [], parent_id: [0; 32], bank_hash: [0; 32], made_ms: 0, loads: [], transactions: 0, signed: [], last: [0; 32], sure: false } }
@@ -844,10 +846,11 @@ priv fn Reading.read_part(mut out: Reading, b: Block, from: u64, turn: Next, fin
                 out.parent_id = id
                 .Entries
             },
-            .Footer { bank_hash, made_ms } => {
+            .Footer { bank_hash, made_ms, proof } => {
                 if turn != .Entries { fail Flaw.Unordered }
                 out.bank_hash = bank_hash
                 out.made_ms = made_ms
+                out.final_proof = move proof
                 .Tick
             },
         }
@@ -871,13 +874,12 @@ priv fn Reading.read_part(mut out: Reading, b: Block, from: u64, turn: Next, fin
 }
 
 /// The marks a leader puts around its entries.
-@derive(Copy)
-priv enum Marker {
+pub enum Marker {
     Header { parent: u64, id: [u8; 32] }
-    Footer { bank_hash: [u8; 32], made_ms: u64 }
+    Footer { bank_hash: [u8; 32], made_ms: u64, proof: Option<FinalProof> }
 }
 
-priv fn read_marker(mut r: std.bytes.Reader) -> Option<Marker> {
+pub fn read_marker(mut r: std.bytes.Reader) -> Option<Marker> {
     if r.u16_le()? != 1 { return .None }
     let kind = r.u8()?
     let size = r.u16_le()?.to_u64()
@@ -886,7 +888,8 @@ priv fn read_marker(mut r: std.bytes.Reader) -> Option<Marker> {
     if kind == 1 { return .Some(.Header { parent: inside.u64_le()?, id: read_key(mut inside)? }) }
     if kind != 0 { return .None }
     let bank_hash = read_key(mut inside)?
-    .Some(.Footer { bank_hash, made_ms: inside.u64_le()? / 1_000_000 })
+    let made_ms = inside.u64_le()? / 1_000_000
+    .Some(.Footer { bank_hash, made_ms, proof: read_final_proof(mut inside) })
 }
 
 /// The hash an entry must carry after one that carries `before`. A tick hashes nothing else. An entry

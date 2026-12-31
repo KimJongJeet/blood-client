@@ -1,0 +1,98 @@
+/// The proof that an older block is final. Every leader writes one into the last marker of its own block: the votes of the
+/// validators, added up to one signature, and the list of who cast them. With the keys of the epoch anybody can check it, so
+/// the node does. Nobody has to be believed, and no number of blocks has to be waited for.
+namespace bloodclient
+
+/// Slots in one epoch of mainnet.
+pub const EPOCH_SLOTS: u64 = 432_000
+
+/// Many votes as one signature.
+pub struct Votes {
+    seal: [u8; 96]
+    /// Who cast them, by rank, packed as in `votor_unpack_signers`.
+    signers: Vec<u8>
+}
+
+/// What a block says about an older one.
+pub struct FinalProof {
+    slot: u64
+    block_id: [u8; 32]
+    /// Votes that notarize it, of four fifths of the stake. With a second round: votes that finalize it, of three fifths.
+    votes: Votes
+    /// The votes of the first round, if it took a second one.
+    notar: Option<Votes>
+}
+
+/// One proof on its way to another thread, with the keys it is checked against.
+pub struct FinalWork {
+    table: VotorEpoch
+    certificates: Vec<VotorCertificate>
+}
+
+/// What came out for one certificate.
+pub struct FinalVerdict {
+    certificate: VotorCertificate
+    detail: VotorCheckDetail
+}
+
+/// The newest of our blocks that is final.
+@derive(Copy)
+pub struct Final {
+    slot: u64
+    id: [u8; 32]
+    /// The stake that voted for it, in lamports.
+    stake: u64
+    rounds: u64
+    /// How long the check took, in microseconds.
+    check_us: u64
+}
+
+pub fn Final.none() -> Final { Final { slot: 0, id: [0; 32], stake: 0, rounds: 0, check_us: 0 } }
+
+/// Reads what stands behind the time in the last marker: the name of the leader's client, then the proof if it had one.
+pub fn read_final_proof(mut r: std.bytes.Reader) -> Option<FinalProof> {
+    let name = r.u8()?.to_u64()
+    let _ = r.take(name)?
+    if r.u8()? != 1 { return .None }
+    let slot = r.u64_le()?
+    let block_id = read_key(mut r)?
+    let votes = read_votes(mut r)?
+    let notar: Option<Votes> = if r.u8()? == 1 { .Some(read_votes(mut r)?) } else { .None }
+    .Some(FinalProof { slot, block_id, votes: move votes, notar: move notar })
+}
+
+priv fn read_votes(mut r: std.bytes.Reader) -> Option<Votes> {
+    let seal: [u8; 96] = [0; 96]
+    let raw = r.take(96)?
+    for i in 0u64..96 { seal[i] = raw[i] }
+    let size = r.u16_le()?.to_u64()
+    .Some(Votes { seal, signers: r.take(size)?.to_vec() })
+}
+
+/// The proof as certificates, in the order in which they count. `.None` if its list of signers does not fit the epoch.
+pub fn FinalProof.certificates(p: FinalProof, shred_version: u16, validators: u64) -> Option<Vec<VotorCertificate>> {
+    let out: Vec<VotorCertificate> = []
+    let last: VotorCertKind = match p.notar {
+        .Some(notar) => {
+            out.push(p.certificate(.Notarize, notar, shred_version, validators)?)
+            .Finalize
+        },
+        .None => .FinalizeFast,
+    }
+    out.push(p.certificate(last, p.votes, shred_version, validators)?)
+    .Some(move out)
+}
+
+priv fn FinalProof.certificate(p: FinalProof, kind: VotorCertKind, votes: Votes, shred_version: u16, validators: u64) -> Option<VotorCertificate> {
+    let (bitset_kind, signers) = votor_unpack_signers(votes.signers, validators)?
+    .Some(VotorCertificate {
+        epoch: p.slot / EPOCH_SLOTS
+        shred_version
+        kind
+        slot: p.slot
+        block_hash: p.block_id
+        bitset_kind
+        signers: move signers
+        signature: votes.seal
+    })
+}

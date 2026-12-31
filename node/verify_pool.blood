@@ -25,6 +25,8 @@ pub enum VerifyKind {
     MidSlot
     /// Final parallel chunk verification of remaining signatures from `Reading.signed`.
     BlockChunk
+    /// The proof that an older block is final, see `finality.blood`.
+    Finality
 }
 
 /// One batch of signatures (or raw wire transactions for `MidSlot`) sent to a Verify Tile worker.
@@ -37,6 +39,8 @@ pub struct VerifyJob {
     items: Vec<VerifyItem>
     /// Closing FEC set index (`to_set`) for `MidSlot` telemetry attribution.
     set_idx: u32 = 0
+    /// For `Finality`: the certificates and the keys of the validators.
+    proof: Option<FinalWork> = .None
 }
 
 /// 256-bit cryptographic digest `SHA256(key || seal || msg)` for `Set<SigDigest>` lookup.
@@ -64,6 +68,8 @@ pub struct VerifyResult {
     tile_id: u32
     /// Wall-clock verification duration on the worker tile in microseconds.
     verify_us: u64
+    /// For `Finality`: the certificates, and what came out for each.
+    verdicts: Vec<FinalVerdict> = []
 }
 
 /// Computes the canonical 32-byte commitment `SHA256(key || seal || msg)` used to match
@@ -139,6 +145,13 @@ priv fn run_verify_job_inner(job: VerifyJob, tile_id: u32) -> VerifyResult {
                 tile_id
                 verify_us: 0
             }
+        },
+        .Finality => {
+            let verdicts: Vec<FinalVerdict> = []
+            if job.proof is .Some(work) {
+                for c in work.certificates { verdicts.push(FinalVerdict { certificate: c.clone(), detail: votor_verify_certificate(work.table, c) }) }
+            }
+            VerifyResult { slot: job.slot, kind: .Finality, valid_digests: [], checked: 0, failed: false, set_idx: job.set_idx, tile_id, verify_us: 0, verdicts: move verdicts }
         },
     }
 }

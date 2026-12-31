@@ -687,8 +687,7 @@ pub struct RpcEngine {
     blockhash_cache: Arc<SwrCacheSlot>,
     fees_cache: Arc<SwrCacheSlot>,
     overview_cache: Arc<SwrCacheSlot>,
-    alpenglow_cache: Arc<SwrCacheSlot>,
-    votor_finalized_slot: AtomicU64,
+    votor_finalized_slot: Arc<AtomicU64>,
     templates: Arc<ArcSwap<HotTemplates>>,
     warm_refreshers: Vec<tokio::task::JoinHandle<()>>,
     tracked_bundles: Mutex<BundleTracker>,
@@ -908,7 +907,7 @@ impl RpcEngine {
         let blockhash_cache = SwrCacheSlot::new();
         let fees_cache = SwrCacheSlot::new();
         let overview_cache = SwrCacheSlot::new();
-        let alpenglow_cache = SwrCacheSlot::new();
+        let votor_finalized_slot = Arc::new(AtomicU64::new(0));
         let hub = Arc::new(ArcSwapOption::empty());
         let zk = Arc::new(ArcSwapOption::from_pointee(ZkWatcher::new()));
         let proof_signer = Arc::new(ProofSigner::from_db(&db));
@@ -931,6 +930,7 @@ impl RpcEngine {
                     let bg_db = Arc::clone(&db);
                     let bg_sched = Arc::clone(&schedule);
                     let bg_hub = Arc::clone(&hub);
+                    let bg_final = Arc::clone(&votor_finalized_slot);
                     warm_refreshers.push(handle.spawn(async move {
                         let mut interval = tokio::time::interval(WARM_REFRESH_LIVE_INTERVAL);
                         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -951,6 +951,13 @@ impl RpcEngine {
                             {
                                 let live_arc = bg_live.store(val, LIVE_CACHE_TTL).await;
                                 let live_slot = parse_live_slot(&live_arc).unwrap_or(0);
+                                if let Some(slot) = parse_final_slot(&live_arc) {
+                                    if bg_final.fetch_max(slot, Ordering::Relaxed) < slot {
+                                        if let Some(hub) = bg_hub.load_full() {
+                                            hub.publish_final(slot);
+                                        }
+                                    }
+                                }
                                 let leader_region = parse_leader_region_hint(&live_arc);
                                 let ov_opt = bg_overview.peek_recent(Duration::from_secs(10)).await;
                                 bg_tpl.rcu(|old| {
@@ -1163,8 +1170,7 @@ impl RpcEngine {
             blockhash_cache,
             fees_cache,
             overview_cache,
-            alpenglow_cache,
-            votor_finalized_slot: AtomicU64::new(0),
+            votor_finalized_slot,
             templates,
             warm_refreshers,
             tracked_bundles: Mutex::new(BundleTracker::new()),
@@ -1601,7 +1607,7 @@ impl RpcEngine {
         asked: Option<&Value>,
     ) -> (&'static str, Option<&'static str>) {
         let slot = answer.get("slot").or(asked).and_then(Value::as_u64);
-        let finalized = self.resolve_finalized_slot(self.db.indexed_slot()).await;
+        let finalized = self.resolve_finalized_slot(self.db.indexed_slot());
         if slot.is_some_and(|slot| is_lasting(answer, slot, finalized)) {
             (
                 "public, max-age=60, s-maxage=86400, immutable",
@@ -2342,58 +2348,15 @@ impl RpcEngine {
         self.cached_slot().await.map(|(slot, _)| slot).unwrap_or(0)
     }
 
-    /// Resolves the authoritative `finalized` slot from Votor finality (`set_votor_finalized_slot`
-    /// or localhost `/alpenglow` / `/live`) when > 0, falling back to `head_slot.saturating_sub(32)`.
-    async fn resolve_finalized_slot(&self, head_slot: u64) -> u64 {
-        let mut votor = self.votor_finalized_slot.load(Ordering::Relaxed);
-        if votor == 0 && !self.node_url.is_empty() {
-            if let Some(alpenglow) = self
-                .get_cached_json(&self.alpenglow_cache, "/alpenglow", LIVE_CACHE_TTL, false)
-                .await
-            {
-                if let Some(s) = json_u64_any(
-                    &alpenglow,
-                    &[
-                        "finalizedSlot",
-                        "finalized_slot",
-                        "votorFinalizedSlot",
-                        "votor_finalized_slot",
-                    ],
-                )
-                .filter(|&s| s > 0)
-                {
-                    self.votor_finalized_slot.fetch_max(s, Ordering::Relaxed);
-                    votor = s;
-                }
-            }
-            if votor == 0 {
-                if let Some(live) = self.cached_live().await {
-                    if let Some(s) = json_u64_any(
-                        &live,
-                        &[
-                            "finalizedSlot",
-                            "finalized_slot",
-                            "votorFinalizedSlot",
-                            "votor_finalized_slot",
-                        ],
-                    )
-                    .filter(|&s| s > 0)
-                    {
-                        self.votor_finalized_slot.fetch_max(s, Ordering::Relaxed);
-                        votor = s;
-                    }
-                }
-            }
+    /// The newest block that is final. The next leaders write the votes for a block into their own, and the node checks
+    /// them, so that is known one or two blocks later. While there is no such proof, at the start of an epoch for one, a
+    /// block counts as final once 32 slots lie behind it.
+    fn resolve_finalized_slot(&self, head_slot: u64) -> u64 {
+        let proven = self.votor_finalized_slot.load(Ordering::Relaxed);
+        if head_slot == 0 {
+            return proven;
         }
-        if votor > 0 {
-            if head_slot > 0 {
-                votor.min(head_slot)
-            } else {
-                votor
-            }
-        } else {
-            head_slot.saturating_sub(FINALIZED_SLOT_LAG)
-        }
+        proven.min(head_slot).max(head_slot.saturating_sub(FINALIZED_SLOT_LAG))
     }
 
     // -----------------------------------------------------------------------
@@ -2805,7 +2768,7 @@ impl RpcEngine {
         };
         if let Some((slot, source)) = self.cached_slot().await {
             let out_slot = if commitment == CommitmentLevel::Finalized {
-                self.resolve_finalized_slot(slot).await
+                self.resolve_finalized_slot(slot)
             } else {
                 slot
             };
@@ -2937,7 +2900,7 @@ impl RpcEngine {
         let min_context_slot = parse_min_context_slot(params, index)?;
         let finalized_slot = if commitment == CommitmentLevel::Finalized {
             let tip = self.head_slot_local().max(self.current_slot().await);
-            Some(self.resolve_finalized_slot(tip).await)
+            Some(self.resolve_finalized_slot(tip))
         } else {
             None
         };
@@ -8142,6 +8105,11 @@ fn parse_live_slot(raw: &Value) -> Option<u64> {
     }
 }
 
+/// The newest block of which the node has checked the votes that finalized it.
+fn parse_final_slot(live: &Value) -> Option<u64> {
+    live.get("finality")?.get("slot")?.as_u64().filter(|&slot| slot > 0)
+}
+
 #[inline]
 fn svm_bank_hash_verified(raw: &Value) -> bool {
     let Some(obj) = raw.as_object() else {
@@ -12420,6 +12388,17 @@ mod tests {
         let (_, _, res_votor) =
             read_response_json(engine.handle_post(&headers, req_votor).await).await;
         assert_eq!(res_votor["result"], 500_095u64);
+
+        // It follows every proof, and does not stand still when none comes any more.
+        assert_eq!(engine.resolve_finalized_slot(500_100), 500_095);
+        engine.set_votor_finalized_slot(500_098);
+        assert_eq!(engine.resolve_finalized_slot(500_100), 500_098);
+        assert_eq!(engine.resolve_finalized_slot(500_097), 500_097, "no later than the newest block that we have");
+        assert_eq!(engine.resolve_finalized_slot(500_200), 500_168);
+        engine.set_votor_finalized_slot(500_090);
+        assert_eq!(engine.resolve_finalized_slot(500_100), 500_098, "an older one changes nothing");
+        assert_eq!(parse_final_slot(&json!({ "slot": 9, "finality": { "slot": 7, "blockId": "x" } })), Some(7));
+        assert_eq!(parse_final_slot(&json!({ "slot": 9 })), None);
     }
 
     #[tokio::test]

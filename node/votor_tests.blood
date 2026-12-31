@@ -44,7 +44,8 @@ priv fn test_aggregate_sign(
     slot: u64,
     block_hash: [u8; 32],
 ) -> [u8; 96] {
-    let msg = votor_signing_message(epoch, kind, slot, block_hash)
+    let _ = epoch // no vote names its epoch
+    let msg = votor_signing_message(0, kind, slot, block_hash)
     let hm = bls_hash_to_g2(msg)
     let agg_sig = bls_g2_infinity()
     for i in 0..indices.len() {
@@ -65,13 +66,14 @@ priv fn vtest_merged_sign(
     slot: u64,
     block_hash: [u8; 32],
 ) -> [u8; 96] {
-    let msg1 = votor_signing_message(epoch, kind, slot, block_hash)
+    let _ = epoch
+    let msg1 = votor_signing_message(0, kind, slot, block_hash)
     let hm1 = bls_hash_to_g2(msg1)
     let agg_sig = bls_g2_infinity()
     for i in 0..primary.len() {
         agg_sig = bls_g2_add(agg_sig, bls_g2_mul_scalar(hm1, sks[primary[i]]))
     }
-    if votor_fallback_signing_message(epoch, kind, slot, block_hash) is .Some(msg2) {
+    if votor_fallback_signing_message(0, kind, slot, block_hash) is .Some(msg2) {
         let hm2 = bls_hash_to_g2(msg2)
         for i in 0..fallback.len() {
             agg_sig = bls_g2_add(agg_sig, bls_g2_mul_scalar(hm2, sks[fallback[i]]))

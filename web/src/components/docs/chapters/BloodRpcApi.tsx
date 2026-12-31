@@ -121,7 +121,7 @@ export async function BloodRpcApi() {
           widths="minmax(0,1fr) minmax(0,1.3fr)"
           dense
           rows={rows([
-            ["Slots, blocks, a blockhash", "now. With `finalized` 32 slots back"],
+            ["Slots, blocks, a blockhash", "now. With `finalized` usually one or two blocks back: our node checks the votes that finalized it"],
             ["An account that nobody wrote", "now"],
             ["An account that was just written", "now with `confirmed` or `processed`, out of our own engine. With `finalized` at `context.slot`, up to a minute back"],
             ["Holders, accounts of a wallet or of a program", "at `context.slot`, up to a minute back"],

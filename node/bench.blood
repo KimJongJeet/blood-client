@@ -487,7 +487,7 @@ priv fn bench_certificate(rounds: u64) needs { std.sys.Stdio } {
     let from = std.perf.now_ns()
     for key in keys { if !epoch.add_validator(key, 1000) { std.sys.Stdio.eprintln("a key of the table does not hold") } }
     table.push(bench_each(from, std.perf.now_ns(), 680))
-    let text = votor_signing_message(7, .FinalizeFast, 486108994, [9; 32])
+    let text = votor_signing_message(0, .FinalizeFast, 486108994, [9; 32])
     let seal = bls_g2_compress(bls_sign_g2(bls_scalar_from_u64(sum), text))
     let cert = VotorCertificate {
         epoch: 7

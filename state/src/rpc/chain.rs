@@ -191,7 +191,7 @@ impl RpcEngine {
             slot => slot,
         };
         if commitment == CommitmentLevel::Finalized {
-            self.resolve_finalized_slot(tip).await
+            self.resolve_finalized_slot(tip)
         } else {
             tip
         }
