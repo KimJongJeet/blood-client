@@ -433,6 +433,16 @@ pub fn Explorer.record_tx(mut e: Explorer, tx: ExpTx) {
     e.record_sig(tx.seal, tx.slot, tx.at, tx.ok, [tx.signer, tx.mint, tx.funder])
 }
 
+/// The row of a plain transfer is written before the transaction runs. How it ended and what it cost stand in it only after this.
+pub fn Explorer.settle_tx(mut e: Explorer, seal: [u8; 64], ok: bool, fee: u64, units: u64) {
+    let .Some(place) = e.tx_index.get_cloned(exp_seal_key(seal)) else { return }
+    let at = place.to_u64()
+    if at >= e.txs.len() || !std.bytes.eq(e.txs[at].seal, seal) { return }
+    e.txs[at].ok = ok
+    if fee > 0 { e.txs[at].fee = fee }
+    e.txs[at].units = units
+}
+
 /// Looks up a recent transaction by its full 64-byte signature in O(1).
 pub fn Explorer.get_tx(e: Explorer, seal: [u8; 64]) -> Option<ExpTx> {
     let idx = e.tx_index.get_cloned(exp_seal_key(seal))?.to_u64()
@@ -790,7 +800,7 @@ pub fn Market.exp_record_step_tx(
         masked: o.origin.masked,
         mask_kind: o.origin.kind,
         program,
-        fee: SIGNATURE_FEE * t.signers,
+        fee: if o.fee > 0 { o.fee } else { SIGNATURE_FEE * t.signers },
         units: o.units,
         accounts: less(keys.len(), 65_535).to_u16(),
         ix_count: less(t.orders.len(), 255).to_u8(),

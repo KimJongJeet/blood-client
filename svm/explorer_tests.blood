@@ -286,6 +286,20 @@ test "explorer overview, block, tx, and step-tx hooks emit exact JSON for births
     assert paged(l, "/market/explorer/tx/not-a-valid-sig") == "none"
     assert paged(l, "/market/explorer/block/999999999") == "none"
     assert paged(l, "/market/explorer/block/notanumber") == "none"
+
+    // What a transaction has cost is known after it ran: its own fee is the one that counts, and a row that was there before gets it as well.
+    let paid_outcome = Outcome {
+        refusal: .None, units: 6_400, events: [], doubt: false, origin: ORIGIN_EMPTY, log: [], fee: 105_000,
+        holdings: [Holding { account: synth_key(15, 0xe2), mint, owner: trader, before: 10_000_000_000_000, after: 9_000_000_000_000 }],
+    }
+    let paid_seal = exp_test_seal(4, 0x64)
+    let paid_acc = ExpBlockAcc { births: 0, swaps: 0, fundings: 0, masked_count: 0 }
+    l.market.exp_record_step_tx(l.bank.store, xfer_tx, xfer_tx.keys, paid_seal, paid_outcome, false, l.market.made, l.market.trades, mut paid_acc)
+    assert l.market.explorer.get_tx(paid_seal) is .Some(one) && one.fee == 105_000
+    l.market.explorer.settle_tx(paid_seal, false, 15_000, 900)
+    assert l.market.explorer.get_tx(paid_seal) is .Some(one) && one.fee == 15_000 && one.units == 900 && !one.ok
+    l.market.explorer.settle_tx(exp_test_seal(5, 0x65), true, 15_000, 900)
+    assert l.market.explorer.get_tx(exp_test_seal(5, 0x65)) is .None
 }
 
 /// What PumpSwap tells of a trade: so much of what the pool has as its base went one way, and so much of its quote the other.

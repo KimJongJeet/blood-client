@@ -1505,12 +1505,13 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     if !known && !l.fill.frozen { l.hold_off(keys, writes) }
     if o.refusal is .Some {
         // Only if it failed on the chain as well. Of the others nobody hears anything, unless they turn out to have gone through there.
-        if known && certain { l.sign_off(seal, keys, writes, false, true) }
+        if known && certain { l.sign_off(seal, keys, writes, false, true); l.market.explorer.settle_tx(seal, false, o.fee, o.units) }
         if !known && !l.fill.frozen { l.leave_failed(seal, keys, writes) }
         return
     }
     l.count.passed += 1
     if o.doubt { l.count.doubted += 1 }
+    l.market.explorer.settle_tx(seal, true, o.fee, o.units)
     let (made_before, trades_before) = (l.market.made, l.market.trades)
     l.market.landed(t, raw, keys, seal, o.fee, o.tips, want_coin || want_venue)
     l.market.births(l.bank.store, o.events)
