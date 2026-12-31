@@ -1,5 +1,5 @@
 use crate::exact::{
-    runtime_written, ExactAccount, ExactBatch, ExactState, Fate, HealStatus, Key, KeyMap, LastLayer,
+    paid_for_blocks, runtime_written, ExactAccount, ExactBatch, ExactState, Fate, HealStatus, Key, KeyMap, LastLayer,
     Layer, Step, Touches, Unfinished, View, TOUCH_KEY_LEN,
 };
 use crate::types::{
@@ -5583,10 +5583,13 @@ impl StateDb {
             ..LayerReport::default()
         };
         let mut runtime = HashSet::clone(&self.exact.runtime.load());
+        let mut payees = HashSet::clone(&self.exact.payees.load());
         for key in layer.keys() {
             let account = layer.find(key).expect("the layer has its own keys");
             if account.owner == VOTE_PROGRAM_ID {
-                runtime.extend(runtime_written(key, account.data));
+                let written = runtime_written(key, account.data);
+                payees.extend(paid_for_blocks(&written));
+                runtime.extend(written);
             }
         }
         // The layer has the address tables as they are now, so most open accounts can be named.
@@ -5669,6 +5672,7 @@ impl StateDb {
             left.insert(0, Arc::clone(&last));
             left.truncate(2);
         }
+        self.exact.payees.store(Arc::new(payees));
         self.exact.runtime.store(Arc::new(runtime));
         let unfinished: Vec<u64> = {
             let mut unfinished = self.exact.unfinished.lock();
@@ -6427,6 +6431,7 @@ impl StateDb {
 
     fn load_runtime_written(&self) -> Result<()> {
         let mut runtime = self.untold()?;
+        let mut payees = HashSet::new();
         let cf = self.cf(CF_EPOCH_STAKES)?;
         let first = [MIRROR_PREFIX_VOTE];
         for item in self
@@ -6441,7 +6446,9 @@ impl StateDb {
                 Key::try_from(&key[1..]),
                 bincode::deserialize::<StoredAccount>(&value),
             ) {
-                runtime.extend(runtime_written(&vote, &row.data));
+                let written = runtime_written(&vote, &row.data);
+                payees.extend(paid_for_blocks(&written));
+                runtime.extend(written);
             }
         }
         // Validators that lead in this epoch by the stakes of an earlier one.
@@ -6449,8 +6456,10 @@ impl StateDb {
         for epoch in epoch.saturating_sub(1)..=epoch + 1 {
             for (vote, node, _) in self.get_epoch_vote_stakes(epoch)?.into_iter().flatten() {
                 runtime.extend([vote, node]);
+                payees.insert(node);
             }
         }
+        self.exact.payees.store(Arc::new(payees));
         self.exact.runtime.store(Arc::new(runtime));
         Ok(())
     }

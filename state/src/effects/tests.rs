@@ -2,6 +2,7 @@
 
 use super::super::frame::Head;
 use super::super::judge::Judge;
+use super::super::just_run::is_other_epoch;
 use super::super::listen::{is_ready, keep_asking, look, put, Told, Waiting};
 use super::super::{Effects, JustRun, Ran, TOLD_WITHIN};
 use crate::db::ChainBlock;
@@ -501,6 +502,11 @@ fn table(keys: &[Key]) -> StoredAccount {
 
 /// The full snapshot of the first exact slot.
 fn store() -> (TempDir, StateDb) {
+    store_with(&[])
+}
+
+/// The same with more accounts in it. Behind that only a layer can bring some.
+fn store_with(more: &[(Key, StoredAccount)]) -> (TempDir, StateDb) {
     let dir = tempdir().unwrap();
     let db = StateDb::open(dir.path(), 16).unwrap();
     let mut mint = vec![0; 82];
@@ -519,6 +525,7 @@ fn store() -> (TempDir, StateDb) {
         (TABLES[1], table(&[TO, FRIEND])),
     ];
     db.bulk_put_snapshot_batch(&rows).unwrap();
+    db.bulk_put_snapshot_batch(more).unwrap();
     db.set_full_slot(X1).unwrap();
     db.set_snapshot_ready(X1).unwrap();
     (dir, db)
@@ -1071,6 +1078,47 @@ fn what_the_engine_says_at_once_counts_if_it_is_sure_and_if_it_can_be_true() {
         txs[1].said.as_mut().unwrap().before.push(1);
     };
     assert_eq!(told_at_once(&[clock], reads_the_clock), [0, 1]);
+}
+
+#[test]
+fn whoever_only_names_a_vote_account_is_told_at_once() {
+    // Jito's, which the traders name to read it. Two of a hundred transactions had no result for minutes because of it.
+    let jito = crate::types::decode_base58_32("J1to1yufRnoWn81KYg1XkTWzmKjnYSnmE2VY8DGUJ9Qv");
+    let shares = crate::types::decode_base58_32("BSJU9mabq6RAZb9cYsunqts1LfZ4Fp9GDAZxFWwevumX");
+    const HAS: u64 = 353_169_414_251;
+    let vote = || (jito, row(crate::db::VOTE_PROGRAM_ID, HAS, vec![3]));
+    let told_with = |sum: u64, rows: &[(Key, StoredAccount)], change: &dyn Fn(&StateDb)| {
+        let mut blocks = blocks();
+        let names = &mut blocks.get_mut(&102).unwrap()[1];
+        names.raw = raw(signature(102, 1), &[PAYER, FRIEND, jito, SYSTEM_PROGRAM_ID], 2, &[]);
+        names.said.as_mut().unwrap().before.insert(2, sum);
+        let (_dir, db) = store_with(rows);
+        // As it stands on the chain: the rewards of the epoch go to itself, the fees of the blocks to the validator.
+        let mut votes = [&[3, 0, 0, 0][..], &[0xA1; 32], &[0xA2; 32], &jito, &[0xA1; 32]].concat();
+        votes.resize(3_762, 0);
+        let written = crate::exact::runtime_written(&jito, &votes);
+        db.exact.payees.store(Arc::new(crate::exact::paid_for_blocks(&written).collect()));
+        db.exact.runtime.store(Arc::new(written.into_iter().collect()));
+        change(&db);
+        blocks.iter().for_each(|(slot, txs)| put_block(&db, *slot, txs));
+        let block = JustRun::new(102, zstd::decode_all(&frames(&blocks)[&102][..]).unwrap());
+        let (_, ran) = block.read(&db).unwrap().unwrap();
+        ran.iter().map(|ran| ran.effect.place).collect::<Vec<_>>()
+    };
+    let told = |sum: u64, rows: &[(Key, StoredAccount)]| told_with(sum, rows, &|_| ());
+    assert_eq!(told(HAS, &[vote()]), [0, 1]);
+    // Not if the engine has not heard yet what it has paid for its place.
+    assert_eq!(told(HAS + 800_000_000, &[vote()]), [0]);
+    // Not if it gets the fees of its validator itself, or a share of them.
+    let collects = |db: &StateDb| db.exact.payees.store(Arc::new(HashSet::from([jito])));
+    assert_eq!(told_with(HAS, &[vote()], &collects), [0]);
+    let feature = |on: u8| row(crate::types::decode_base58_32("Feature111111111111111111111111111111111111"), 1, vec![on; 9]);
+    assert_eq!(told(HAS, &[vote(), (shares, feature(0))]), [0, 1]);
+    assert_eq!(told(HAS, &[vote(), (shares, feature(1))]), [0]);
+    // Not over the first block of an epoch, which takes the ticket and pays the rewards.
+    assert!(is_other_epoch(488_159_999, 488_160_000) && !is_other_epoch(488_160_000, 488_591_999));
+    // And nobody else whom the chain writes without a transaction.
+    assert_eq!(told(HAS, &[(jito, row(SYSTEM_PROGRAM_ID, HAS, Vec::new()))]), [0]);
 }
 
 #[test]

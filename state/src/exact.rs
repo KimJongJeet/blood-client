@@ -85,7 +85,7 @@ pub const TIP_SLOTS: u64 = 8;
 /// A fork that was dropped never gets this long.
 const FORK_BLOCKS: usize = 32;
 /// Mainnet has no shorter first epochs.
-const SLOTS_PER_EPOCH: u64 = 432_000;
+pub const SLOTS_PER_EPOCH: u64 = 432_000;
 /// Stake rewards are paid out over the first blocks of an epoch, 4,096 accounts each.
 const REWARD_SLOTS: u64 = 4_096;
 /// So many applied layers are remembered.
@@ -130,6 +130,13 @@ pub fn runtime_written(vote_account: &Key, data: &[u8]) -> Vec<Key> {
         }
     }
     out
+}
+
+/// Those of `runtime_written` who are paid in each block of the validator: he himself, and the collector of the block fees.
+/// The collector of the inflation rewards, which is the vote account itself if it names no other, only gets something in the
+/// first block of an epoch.
+pub fn paid_for_blocks(written: &[Key]) -> impl Iterator<Item = Key> + '_ {
+    written.get(1).into_iter().chain(written.get(3)).copied()
 }
 
 /// Hasher for public keys and account values: folded multiplication with a random seed per process.
@@ -1031,6 +1038,8 @@ pub struct ExactState {
     /// Accounts that the runtime writes without a transaction, see `runtime_written`, and all that a layer has ever
     /// reported as changed without a word of the blocks.
     pub runtime: ArcSwap<HashSet<Key>>,
+    /// Those of them whom the chain can pay in any block, see `paid_for_blocks`.
+    pub payees: ArcSwap<HashSet<Key>>,
     pub last: Mutex<Arc<LastLayer>>,
     /// The last layers of the two bases before, if we come back to them.
     pub left: Mutex<Vec<Arc<LastLayer>>>,
@@ -1117,6 +1126,7 @@ impl ExactState {
             snapshots_only: AtomicBool::new(false),
             touch,
             runtime: ArcSwap::from_pointee(HashSet::new()),
+            payees: ArcSwap::from_pointee(HashSet::new()),
             last: Mutex::default(),
             left: Mutex::default(),
             unfinished: Mutex::default(),
@@ -1379,10 +1389,13 @@ pub mod tests {
         for (at, byte) in [(4usize, 1u8), (36, 2), (68, 3), (100, 4)] {
             data[at..at + 32].fill(byte);
         }
-        assert_eq!(runtime_written(&[9; 32], &data), vec![[9u8; 32], [1; 32], [3; 32], [4; 32]]);
+        let written = runtime_written(&[9; 32], &data);
+        assert_eq!(written, vec![[9u8; 32], [1; 32], [3; 32], [4; 32]]);
+        assert_eq!(paid_for_blocks(&written).collect::<Vec<_>>(), [[1; 32], [4; 32]]);
         data[0] = 2;
         assert_eq!(runtime_written(&[9; 32], &data), vec![[9u8; 32], [1; 32]]);
         assert_eq!(runtime_written(&[9; 32], &[]), vec![[9u8; 32]]);
+        assert_eq!(paid_for_blocks(&[[9; 32]]).count(), 0);
 
         exact.runtime.store(Arc::new(HashSet::from([[1u8; 32]])));
         let tip = view.slot + 5;
