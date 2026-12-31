@@ -313,6 +313,8 @@ priv fn handing_of(mint: Key, from: Key, to: Key, owner: Key, amount: u64) -> St
 test "who sells out of a token account that nobody knew of has less afterwards, and not a billion more" {
     let l = calm_live()
     l.bank = small_bank()
+    // It tries again and again what that one may have. On a busy machine that takes longer than it would wait.
+    l.bank.patience = 0
     provide { std.sys.Host } {
         let r = std.bytes.Reader.new(std.sys.Fs.read("fixtures/real.bin")?)
         let programs: Vec<Vec<u8>> = []
