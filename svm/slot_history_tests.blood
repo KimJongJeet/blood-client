@@ -68,7 +68,7 @@ test "slot_history_add wraps modulo 1_048_576 and clears stale bits from previou
     assert slot_history_next_slot(sh) == .Some(target + 1)
     // Slots 0..4 wrapped to bits 0..4 and were skipped -> MUST be cleared!
     // Bit 5 corresponds to target -> MUST be set (0x20)!
-    // Bits 6..9 belong to slots 6..9 which are now TooOld (oldest = target + 1 - 1_048_576 = 6) -> Wait: slot 6 IS oldest!
+    // The oldest slot is target + 1 - 1_048_576 = 6, so 5 is too old and 6 is still found.
     assert slot_history_check(sh, 5) == .TooOld
     assert slot_history_check(sh, 6) == .Found
     assert slot_history_check(sh, 9) == .Found

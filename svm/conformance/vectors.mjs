@@ -1677,7 +1677,7 @@ export function buildGoldenVectors() {
     //   - Returns 0
     const calleeText = words(
       ins(0x62, 1, 0, 0x60, 0xcafebabe), // ST4K [r1 + 0x60], 0xcafebabe
-      lddw(3, 0x6970632d646f6f6cn), // "lood-cpi" (wait: let's write exact LE bytes for "blood-cp" + "i-ok")
+      lddw(3, 0x6970632d646f6f6cn), // "lood-cpi", little-endian
       ins(0x7b, 10, 3, -16, 0),
       ins(0x62, 10, 0, -8, 0x6b6f2d69), // "i-ok" LE
       ins(0xbf, 1, 10, 0, 0),

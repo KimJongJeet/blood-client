@@ -690,11 +690,11 @@ test "footer_vote_reward_epoch_inflation_and_bls_rank_map" {
         // Duplicate BLS pubkey (pk1 appears twice) -> BOTH excluded!
         ManifestVoteAccount { vote_pubkey: ftr_test_key(5), node_pubkey: ftr_test_key(105), stake: 900, bls_pubkey: .Some(pk1), commission_bps: 0, block_revenue_collector: SYSTEM, inflation_rewards_collector: SYSTEM },
         ManifestVoteAccount { vote_pubkey: ftr_test_key(6), node_pubkey: ftr_test_key(106), stake: 800, bls_pubkey: .Some(pk1), commission_bps: 0, block_revenue_collector: SYSTEM, inflation_rewards_collector: SYSTEM },
-        // Duplicate node_pubkey (key 107 appears twice with distinct valid BLS keys? Wait: pk4 used once, share node 107 with another!)
+        // Duplicate node_pubkey: key 107 appears twice, with two valid BLS keys.
         ManifestVoteAccount { vote_pubkey: ftr_test_key(7), node_pubkey: ftr_test_key(107), stake: 700, bls_pubkey: .Some(pk4), commission_bps: 0, block_revenue_collector: SYSTEM, inflation_rewards_collector: SYSTEM },
         ManifestVoteAccount { vote_pubkey: ftr_test_key(8), node_pubkey: ftr_test_key(107), stake: 600, bls_pubkey: .Some(pk3), commission_bps: 0, block_revenue_collector: SYSTEM, inflation_rewards_collector: SYSTEM },
     ]
-    // Wait: entry 8 also shares pk3 with entry 2, so test node_pubkey dup cleanly without reusing pk3!
+    // Entry 8 shares pk3 with entry 2 as well, so the duplicate node_pubkey is tried once more without that.
     let votes2: Vec<ManifestVoteAccount> = [
         votes[0],
         votes[1],
@@ -733,12 +733,10 @@ test "footer_apply_alpenglow_vote_certs_full_lifecycle_and_edge_cases" {
     // Setup 3 validators + 1 non-V4 validator + 1 separate leader vote account.
     // Use mainnet-scale denominator (> 2^64): slots_per_epoch = 432_000, total_stake = 400_000_000_000_000_000!
     // denom = 432_000 * 4e17 = 1.728e23 > u64::MAX (1.844e19)!
-    // max_possible_validator_reward = 432_000 * 1001 = 432_432_000 ->
-    // Wait: let max_possible_validator_reward = 432_000 * 1_000_000 = 432_000_000_000?
-    // Choose exact numbers giving an ODD reward_lamports so we verify odd lamport goes to leader!
+    // The numbers give an odd reward_lamports, so that the test sees the odd lamport go to the leader.
     // slots_per_epoch = 432_000, total_stake = 400_000_000_000_000_000 (4e17)
     // v1 stake = 200_000_000_000_000_000 (50%), v2 stake = 150_000_000_000_000_000 (37.5%), v3 (V3 non-V4) = 50_000_000_000_000_000 (12.5%)
-    // Pick max_possible_validator_reward = 432_000 * 2_002 = 864_864_000:
+    // max_possible_validator_reward = 432_000 * 2_002 = 864_864_000:
     //   v1: (432_000 * 2002 * 2e17) / (432_000 * 4e17) = 1001 (ODD!) -> validator = 500, leader = 501!
     //   v2: (432_000 * 2002 * 1.5e17) / (432_000 * 4e17) = 750 -> validator = 375, leader = 375!
     //   v3 (V3, skipped!): MUST NOT contribute to leader_reward -> total leader_reward = 501 + 375 = 876!
