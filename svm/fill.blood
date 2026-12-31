@@ -115,6 +115,8 @@ pub struct Fill {
     at: u64 = 0
     /// What those blocks add to lookup tables, in their order.
     plans: Vec<Plan> = []
+    /// The block after which the store last had to forget somebody.
+    cleared: u64 = NO_PLACE
     /// The slot for which everything was read before the first block ran, when that was, and the slot of the newest snapshot that the server told of.
     base: u64 = 0
     base_ms: u64 = 0
@@ -1055,9 +1057,25 @@ priv fn Live.leaps(mut l: Live) -> bool {
     true
 }
 
+/// Makes room in the store between two blocks. A block in line that was read before may name whoever is forgotten now, so all of them are read once more:
+/// each asks for what is gone, and waits for it.
+priv fn Live.make_room(mut l: Live) {
+    // Once between the same two blocks: these bring back whom they name, and if that filled the store again none of them would ever run. And not while nobody
+    // could bring back anything.
+    if l.fill.phase != .Run || !l.bank.store.crowded() || l.fill.cleared == l.fill.at || l.fill.mute() { return }
+    l.fill.cleared = l.fill.at
+    l.unwind()
+    let had = l.bank.store.len()
+    l.bank.store.sweep()
+    l.fill.notes.push("fill: the store was full after slot ${l.fill.at}: ${l.bank.store.len()} of $had accounts stay, those named since slot ${l.bank.store.swept}")
+    for i in 0..l.fill.parcels.len() { l.fill.parcels[i].read = 0; l.fill.parcels[i].wait = 0 }
+    l.fill.plans = []
+}
+
 /// One turn: goes on with what the clerks have brought. Whoever calls hands them the next questions afterwards.
 pub fn Live.fill_turn(mut l: Live) {
     l.fill_on()
+    l.make_room()
     l.read_parcels()
     l.fill_on()
     l.run_parcels()

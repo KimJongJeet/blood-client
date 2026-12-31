@@ -166,9 +166,7 @@ priv fn same_account(a: view Account, b: view Account) -> bool {
 pub fn Live.take_over(mut l: Live, mut hand: Hand) {
     let start = std.perf.now_ns()
     l.unwind()
-    let gone: Vec<bool> = Vec.with_capacity(hand.store.kept.len())
-    for _ in 0..hand.store.kept.len() { gone.push(false) }
-    for place in hand.store.free { gone[place] = true }
+    let gone = hand.store.vacant()
     // Just after it has begun again, the state server may call a snapshot whole that is not. A run on such a one is in doubt about many accounts, and what
     // it is sure of is no better: then the live engine keeps whatever it is sure of itself.
     let (firm, soft) = (0u64, 0u64)
@@ -235,8 +233,10 @@ pub fn Live.take_over(mut l: Live, mut hand: Hand) {
     // What nobody has written to since the snapshot is compared with that one itself.
     let all = wrong * TWIN_ODD > right || l.fill.runs % TWIN_ALL == TWIN_ALL - 1
     l.fill.check = []
-    for one in l.bank.store.kept {
-        if !all && one.touched <= one.proven || one.touched > hand.base || !no_doubt(one) || one.key.native() || one.key.reserved() { continue }
+    let left = l.bank.store.vacant()
+    for i in 0..l.bank.store.kept.len() {
+        let one: view Kept = l.bank.store.kept[i]
+        if left[i] || !all && one.touched <= one.proven || one.touched > hand.base || !no_doubt(one) || one.key.native() || one.key.reserved() { continue }
         l.fill.check.push(one.key)
     }
     l.look_after_coins()

@@ -92,6 +92,8 @@ priv struct BundleOrig {
     changed: u64
     stale: bool
     guessed: bool
+    vague: bool
+    other: Vec<u8>
     dirty: bool
 }
 
@@ -628,6 +630,10 @@ priv fn Bank.check_alt_table(b: Bank, table: view Account) -> AltCheck {
     .Ok { active_len, total_len }
 }
 
+/// Forgets whom nobody has used for long if the store is full. Where every transaction runs, `Live.make_room` does that: what this block names was asked for
+/// when it was read, and nobody would ask once more.
+priv fn Bank.make_room(mut b: Bank) { if !b.store.whole { b.store.sweep() } }
+
 /// Goes on to another block. `hash` is the hash of the block before it: from that nonce accounts get their new value.
 /// Updates `SysvarClock` (Alpenglow SIMD-0326 + `SysvarEpochSchedule`), `SysvarSlotHashes` (using active
 /// `parent_bank_hash` when tracked, or `hash` fallback for legacy unanchored fixtures), `SysvarRecentBlockhashes`,
@@ -637,7 +643,7 @@ pub fn Bank.enter(mut b: Bank, slot: u64, time: u64, hash: Key) {
     b.nonce = durable(hash)
     if slot != prev_slot { b.spent = 0 }
     b.store.slot = slot
-    b.store.sweep()
+    b.make_room()
     let delta_slots = if slot > prev_slot { slot - prev_slot } else { 1u64 }
     b.update_clock_simd0326(slot, time.to_i64(), delta_slots.to_i64())
     if slot != prev_slot {
@@ -672,7 +678,7 @@ pub fn Bank.enter_block_slot(
     b.nonce = durable(parent_poh_hash)
     if slot != prev_slot { b.spent = 0 }
     b.store.slot = slot
-    b.store.sweep()
+    b.make_room()
     b.store.set_run_clock(slot, (if parent_time_ns > 0 && parent_time_ns < proposed_time_ns { parent_time_ns } else { proposed_time_ns }) / 1_000_000_000)
     b.sync_tracker_lthash()
     if slot != prev_slot {
@@ -722,7 +728,7 @@ pub fn Bank.enter_consensus(
     b.nonce = durable(parent_poh_hash)
     b.spent = 0
     b.store.slot = slot
-    b.store.sweep()
+    b.make_room()
 
     b.tracker.parent_bank_hash = parent_bank_hash
     b.tracker.slot = slot
@@ -761,7 +767,7 @@ pub fn Bank.enter_with_bank_hash(
     b.nonce = durable(parent_poh_hash)
     b.spent = 0
     b.store.slot = slot
-    b.store.sweep()
+    b.make_room()
 
     b.tracker.parent_bank_hash = parent_bank_hash
     b.tracker.slot = slot
@@ -1332,6 +1338,8 @@ priv fn snapshot_bundle_key(
             changed: 0,
             stale: false,
             guessed: false,
+            vague: false,
+            other: [],
             dirty: false,
         })
     } else {
@@ -1343,6 +1351,8 @@ priv fn snapshot_bundle_key(
             changed: entry.changed,
             stale: entry.stale,
             guessed: entry.guessed,
+            vague: entry.vague,
+            other: entry.other.clone(),
             dirty: false,
         })
     }
@@ -1367,6 +1377,8 @@ priv fn restore_bundle_orig(mut store: Store, move orig: Vec<BundleOrig>) {
         let changed = entry.changed
         let stale = entry.stale
         let guessed = entry.guessed
+        let vague = entry.vague
+        let other = entry.other.clone()
         if move entry.account is .Some(acc) {
             store.put_at(key, move acc, changed)
             let p = store.place(key)
@@ -1375,6 +1387,8 @@ priv fn restore_bundle_orig(mut store: Store, move orig: Vec<BundleOrig>) {
                 store.kept[p].changed = changed
                 store.kept[p].stale = stale
                 store.kept[p].guessed = guessed
+                store.kept[p].vague = vague
+                store.kept[p].other = move other
             }
         }
     }

@@ -107,6 +107,8 @@ pub fn Store.new(secret: std.crypto.SipKey) -> Store {
         let data: Vec<u8> = []
         data.push_str(NATIVES[i].1)
         s.put(NATIVES[i].0, Account { owner: NATIVE_LOADER, lamports: 1, data: move data, executable: true })
+        // Nobody ever asks for them, so none may be forgotten.
+        s.pin(NATIVES[i].0)
     }
     s
 }
@@ -504,10 +506,21 @@ pub fn Store.remove(mut s: Store, key: Key) {
     s.free.push(place)
 }
 
-/// Makes room if there are too many accounts, or too much in them: forgets those that nobody has used for the longest time. Not while a
-/// transaction runs.
+/// Whether there are too many accounts, or too much in them.
+pub fn Store.crowded(s: Store) -> bool { s.places.len() >= s.full || s.weight >= s.heavy }
+
+/// Which places nobody has any more. What stands there still has the name of whoever was forgotten.
+fn Store.vacant(s: Store) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(s.kept.len())
+    for _ in 0..s.kept.len() { out.push(false) }
+    for place in s.free { out[place] = true }
+    out
+}
+
+/// Makes room if it is crowded: forgets those that nobody has used for the longest time. Not while a transaction runs, and where every transaction runs only
+/// between two blocks (`Live.make_room`).
 pub fn Store.sweep(mut s: Store) {
-    if s.places.len() < s.full && s.weight < s.heavy { return }
+    if !s.crowded() { return }
     let oldest = s.slot
     for one in s.kept { oldest = less(oldest, one.used) }
     let line = oldest + (s.slot - oldest) / 2

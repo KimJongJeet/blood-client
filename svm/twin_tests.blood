@@ -638,6 +638,52 @@ test "a simulation waits for accounts that nobody has named before, and is answe
     assert l.trial(10, b"/market/rpc/simulate2", other, 0) is .Some
 }
 
+test "nobody outside writes into the store of the engine, and no block runs a second time for anybody" {
+    let (f, l) = begun()?
+    // Wallet 1 pays for a transfer to wallet 2 that fails: only its lamports change.
+    f.sends(who(1), who(2), 90 * SOL, 2, true)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    // One account as another program used to hand it over: wallet 2 at the end of the block before that one.
+    let wire = std.bytes.Bytes.with_capacity(128)
+    wire.push_u64_le(101)
+    wire.push_u16_le(1)
+    wire.push_bytes(who(2).bytes)
+    wire.push_byte(1)
+    wire.push_bytes(SYSTEM.bytes)
+    wire.push_u64_le(21 * SOL)
+    wire.push_byte(0)
+    wire.push_u32_le(0)
+    let .Some(said) = l.take(rpc_post_frame(7, "/market/rpc/seed", wire.into_vec())) else { assert false; return }
+    for one in [who(1), who(2)] { assert l.bank.store.sure(one) && l.bank.store.balance(one) == f.has(102, one) }
+    assert said.byte(12) == 0
+}
+
+test "a block that was read before the store forgot half of its accounts asks for them once more" {
+    for heavy in [false, true] {
+        let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL), (who(3), 30 * SOL), (who(5), 9 * SOL)])
+        let l = fake_live()?
+        f.sends(who(3), who(1), SOL, 1, false)
+        l.receive(f.shut())
+        for i in 0u8..9 { f.sends(who(1), who(2), SOL, 2 + i, false); l.receive(f.shut()) }
+        f.serves(mut l, false)
+        f.at = 110
+        // The first of two blocks waits for wallet 5, whom nobody has named before. The second one is about wallet 3, and that one is there.
+        f.sends(who(5), who(1), SOL, 20, false)
+        l.receive(f.shut())
+        f.sends(who(3), who(1), SOL, 21, false)
+        l.receive(f.shut())
+        l.fill_turn()
+        assert l.fill.at == 110 && l.fill.parcels.len() == 2 && l.fill.parcels[1].read == 2 && l.bank.store.sure(who(3))
+        f.asked = []
+        if heavy { l.bank.store.weight += 1; l.bank.store.heavy = l.bank.store.weight } else { l.bank.store.full = l.bank.store.len() }
+        f.serves(mut l, false)
+        assert l.fill.at == 112 && l.bank.store.swept > 101 && holds(f.asked, who(3))
+        assert l.fill.shaky + l.fill.shaky_failed + l.fill.unknown == 0
+        for one in [who(1), who(2), who(3), who(5)] { assert l.bank.store.sure(one) && l.bank.store.balance(one) == f.has(112, one) }
+    }
+}
+
 test "a transaction whose payer has nothing is in a block, does nothing, and leaves nobody in doubt" {
     let (f, l) = begun()?
     f.open.push(spec_t_tx_with_sig(who(7), [sending(who(7), who(2), SOL)], who(99), 3))
@@ -905,6 +951,20 @@ test "a second run that is in doubt about more than two accounts in a hundred is
         l.take_over(mut next)
         assert l.fill.runs == 1 && l.fill.unripe == 1 && l.fill.refused == 0 && l.fill.text(0).contains("\"secondRight\":102,\"secondWrong\":0,\"secondDoubt\":0,\"secondRefused\":0")
     }
+}
+
+test "whom the store has forgotten nobody compares with the snapshot" {
+    let (f, l) = hundred()?
+    f.at += 1
+    f.sends(who(1), who(2), SOL, 201, false)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    l.bank.store.put_at(who(200), Account { owner: SYSTEM, lamports: SOL, data: [], executable: false }, 100)
+    l.bank.store.remove(who(200))
+    l.fill.runs = 9
+    let .Some(hand) = f.over_again()? else { assert false; return }
+    l.take_over(mut hand)
+    assert holds(l.fill.check, who(30)) && !holds(l.fill.check, who(200))
 }
 
 test "if a second run finds much that was wrong, or every so often, all accounts are compared with the snapshot" {

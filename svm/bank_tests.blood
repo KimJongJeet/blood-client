@@ -468,6 +468,40 @@ test "a store that is full forgets what nobody has used for the longest time, bu
     assert !s.stuffed() && !s.knows(who(60)) && s.weight == 0
 }
 
+test "where every transaction runs, the bank itself forgets nobody at the beginning of a block" {
+    let b = small_bank()
+    b.store.put_at(who(95), Account { owner: SYSTEM, lamports: SOL, data: [], executable: false }, 10)
+    b.store.kept[b.store.place(who(95))].used = 10
+    b.store.full = 1
+    for whole in [true, false] {
+        b.store.whole = whole
+        b.enter(1_000, 1_800_000_000, who(99))
+        assert b.store.knows(who(95)) == whole
+        if !whole { b.store.put_at(who(95), Account { owner: SYSTEM, lamports: SOL, data: [], executable: false }, 10); if b.store.knows(who(95)) { b.store.kept[b.store.place(who(95))].used = 10 } else { break } }
+        b.enter_block_slot(1_001, 1_000, 1_800_000_000_000_000_000, 1_800_000_000_400_000_000, who(98))
+        assert b.store.knows(who(95)) == whole
+    }
+}
+
+test "a bundle leaves every mark of an account as it was" {
+    let b = small_bank()
+    let (a, second, third) = (who(1), who(95), who(96))
+    b.store.put_at(a, Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false }, 77)
+    for one in [second, third] { b.store.put_at(one, Account { owner: SYSTEM, lamports: SOL, data: [], executable: false }, 78) }
+    let (blurred, stale) = (b.store.place(second), b.store.place(third))
+    b.store.kept[blurred].vague = true
+    b.store.kept[stale].stale = true
+    b.store.kept[stale].votes = true
+    b.store.kept[stale].other = [1, 2, 3]
+    for at in [blurred, stale] { b.store.kept[at].touched = 70; b.store.kept[at].proven = 60 }
+    let both = draft(a, [sending(a, second, SOL), sending(a, third, SOL)], who(99))
+    let out = b.simulate_bundle([both.clone(), both.clone(), both], false)
+    assert out.results.len() == 3 && !out.sure
+    let (one, other): (view Kept, view Kept) = (b.store.kept[b.store.place(second)], b.store.kept[b.store.place(third)])
+    assert one.vague && !one.stale && !one.guessed && one.touched == 70 && one.proven == 60 && one.changed == 78 && one.account.lamports == SOL
+    assert other.stale && other.votes && other.other.len() == 3 && !other.vague && other.touched == 70 && other.proven == 60 && other.account.lamports == SOL
+}
+
 test "a coin's price as Mayhem names it" {
     let b = small_bank()
     let data = Vec.zeroed_u8(151)
