@@ -104,6 +104,9 @@ function ensureRouteResolveHooks(): void {
       if (specifier === "server-only") {
         return { shortCircuit: true, url: "data:text/javascript,export {};" };
       }
+      if (specifier === "next/cache") {
+        return { shortCircuit: true, url: "data:text/javascript,export const unstable_cache = (ask) => ask;" };
+      }
       if (specifier.startsWith("@/")) {
         const rel = specifier.slice(2);
         for (const candidate of [

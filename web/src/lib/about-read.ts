@@ -285,14 +285,6 @@ function mirrorIpfsUrl(href: string): string | null {
   return `https://ipfs.filebase.io${url.pathname}${url.search}`;
 }
 
-/** Ordered list of SSRF-safe HTTPS URLs to try for an off-chain metadata URI. */
-export function metadataFetchCandidates(raw: unknown): string[] {
-  const safe = safeMetadataUrl(raw);
-  if (!safe) return [];
-  const mirror = mirrorIpfsUrl(safe);
-  return mirror ? [mirror, safe] : [safe];
-}
-
 function resolveImage(raw: unknown): string | null {
   const fromPic = picture(raw);
   if (fromPic) {

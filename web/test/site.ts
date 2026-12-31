@@ -20,13 +20,28 @@ const DNS = `export const lookup = async (name) => [{ address: name.startsWith("
 const NEXT = "export const after = (work) => void Promise.resolve().then(work);";
 /** Nobody has opened a page here, so its address says nothing. */
 const ADDRESS = "export const useSearchParams = () => new URLSearchParams();";
-const VIRTUAL = new Map([["virtual:server-only", "export {};"], ["virtual:dns", DNS], ["virtual:next", NEXT], ["virtual:address", ADDRESS]]);
+/** What all servers of a site have in common, and what is still there after a publication. An answer that is too old is given once more while
+ *  somebody asks again, and stays if that fails. */
+const CACHE = `export const unstable_cache = (ask, parts, { revalidate }) => async (...args) => {
+  const [all, key] = [globalThis.inCommon, JSON.stringify([String(ask), parts, args])];
+  const had = all.get(key);
+  const renew = async () => {
+    const one = { at: Date.now(), said: JSON.stringify(await ask(...args)) };
+    all.set(key, one);
+    return JSON.parse(one.said);
+  };
+  if (!had) return renew();
+  if (Date.now() - had.at > revalidate * 1_000) renew().catch(() => undefined);
+  return JSON.parse(had.said);
+};`;
+const VIRTUAL = new Map([["virtual:server-only", "export {};"], ["virtual:dns", DNS], ["virtual:next", NEXT], ["virtual:cache", CACHE], ["virtual:address", ADDRESS]]);
 
 registerHooks({
   resolve(specifier, context, next) {
     const parent = context.parentURL ?? "";
     if (specifier === "server-only") return { shortCircuit: true, url: "virtual:server-only" };
     if (specifier === "next/server" && parent.startsWith(HOME)) return { shortCircuit: true, url: "virtual:next" };
+    if (specifier === "next/cache" && parent.startsWith(HOME)) return { shortCircuit: true, url: "virtual:cache" };
     if (specifier === "next/navigation" && parent.startsWith(HOME)) return { shortCircuit: true, url: "virtual:address" };
     if (specifier === "node:dns/promises" && parent.startsWith(HOME)) return { shortCircuit: true, url: "virtual:dns" };
     const path = specifier.startsWith("@/") ? resolve(SRC, specifier.slice(2)) : specifier.startsWith(".") && parent.startsWith(HOME) ? resolve(dirname(fileURLToPath(parent)), specifier) : null;
@@ -52,11 +67,12 @@ let copies = 0;
  * A site that has just been started. `pages` are those of the node: by their path without what comes after a question mark, or
  * by the beginning of it if it ends with a star. A page answers with JSON, with a whole Response, or with 503 if it is not
  * here. Questions to the RPC are at `rpc <method>`, and pages of other sites at their whole address. `asked` says how often
- * each was asked for.
+ * each was asked for. With `same` it is another server of the site before it.
  */
-export function site(pages: Record<string, Page>) {
+export function site(pages: Record<string, Page>, same = false) {
   for (const name of NAMES) delete process.env[name];
   process.env.NODE_URL = NODE;
+  if (!same) Object.assign(globalThis, { inCommon: new Map() });
   const copy = ++copies;
   const asked = new Map<string, number>();
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {

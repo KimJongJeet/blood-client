@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isPublicIp, metadataFetchCandidates, OWN_ABOUT, readMetadataJson, readMetaplexMeta, readToken2022Meta, safeMetadataUrl } from "../src/lib/about-read.ts";
+import { isPublicIp, OWN_ABOUT, readMetadataJson, readMetaplexMeta, readToken2022Meta, safeMetadataUrl } from "../src/lib/about-read.ts";
 import { OWN_LOGOS } from "../src/lib/picture.ts";
 
 const CID = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
@@ -70,8 +70,6 @@ test("safeMetadataUrl rewrites ipfs:// and ar:// and accepts allow-listed https 
   assert.equal(safeMetadataUrl("https://metadata.jito.network/token.json"), "https://metadata.jito.network/token.json");
   assert.equal(safeMetadataUrl(`https://turbo-gateway.com/${AR_ID}`), `https://turbo-gateway.com/${AR_ID}`);
   assert.equal(safeMetadataUrl(`https://node1.turbo-gateway.com/${AR_ID}`), `https://node1.turbo-gateway.com/${AR_ID}`);
-  assert.deepEqual(metadataFetchCandidates(`ipfs://${CID}`), [`https://ipfs.filebase.io/ipfs/${CID}`, `https://ipfs.io/ipfs/${CID}`]);
-  assert.deepEqual(metadataFetchCandidates(`ar://${AR_ID}`), [`https://arweave.net/${AR_ID}`]);
 });
 
 test("safeMetadataUrl rejects unsafe protocols, hosts, IPs, ports, credentials, and traversal", () => {

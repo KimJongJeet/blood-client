@@ -25,8 +25,10 @@ let busy = 0;
 /** Whether somebody could tell. */
 async function look(mint: string): Promise<boolean> {
   const said = await resolveAboutMint(mint).catch(() => null);
-  const failed = !said || (said.status === 200 ? said.degraded : !said.cacheable) ? (known.get(mint)?.failed ?? 0) + 1 : 0;
-  const links = said?.status === 200 && Object.values(said.about.links).some(Boolean) ? said.about.links : null;
+  const had = known.get(mint);
+  const failed = !said || (said.status === 200 ? said.degraded : !said.cacheable) ? (had?.failed ?? 0) + 1 : 0;
+  const found = said?.status === 200 && Object.values(said.about.links).some(Boolean) ? said.about.links : null;
+  const links = found ?? (failed && had ? had.links : null);
   known.delete(mint);
   known.set(mint, { links, failed, until: Date.now() + (failed ? Math.min(AGAIN_MS * 2 ** (failed - 1), LONGEST_MS) : STANDS_MS) });
   for (const old of known.keys()) {

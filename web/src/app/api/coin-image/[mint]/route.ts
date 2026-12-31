@@ -1,19 +1,8 @@
-import { lookup } from "node:dns/promises";
 import { PublicKey } from "@solana/web3.js";
 import { readFromChain, readFromNode } from "@/lib/about-server";
-import {
-  allIpsPublic,
-  BoundedImageLruCache,
-  type CachedCoinImage,
-  COIN_IMAGE_CACHE_CONTROL,
-  COIN_IMAGE_MAX_BYTES,
-  extractMetadataImageUrl,
-  readBoundedBytes,
-  validateCoinImageUrl,
-  waysTo,
-} from "@/lib/coin-image";
+import { fetchFile, readCoinFile } from "@/lib/coin-file";
+import { BoundedImageLruCache, type CachedCoinImage, COIN_IMAGE_CACHE_CONTROL, COIN_IMAGE_MAX_BYTES, extractMetadataImageUrl } from "@/lib/coin-image";
 import { isTooMuch } from "@/lib/pace";
-import { twice } from "@/lib/patience";
 import { OWN_LOGOS } from "@/lib/picture";
 import { ADDRESS, refuse } from "@/lib/rpc";
 import { small } from "@/lib/small-picture";
@@ -21,14 +10,9 @@ import { small } from "@/lib/small-picture";
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
 
-const METADATA_MAX_BYTES = 65_536;
-/** How long a file may take, and after how long it is asked for once more. Some places need seconds for a new one. */
-const [FILE_MS, LATE_MS] = [12_000, 2_500];
 /** How long nobody looks again after no picture was found. One that was just made can have it in a moment. */
 const NONE_MS = 5_000;
 const NEGATIVE_CACHE_MAX = 1_000;
-const MAX_REDIRECTS = 2;
-const REDIRECTS = new Set([301, 302, 307, 308]);
 
 const imageCache = new BoundedImageLruCache({
   maxEntries: 2_000,
@@ -49,94 +33,11 @@ function pruneNegativeCache(now: number): void {
   }
 }
 
-async function assertPublicHostname(hostname: string): Promise<boolean> {
-  try {
-    const resolved = await lookup(hostname, { all: true, verbatim: true });
-    return allIpsPublic(resolved.map((entry) => entry.address));
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Performs an SSRF-hardened HTTPS fetch with DNS public-IP validation on every hop,
- * manual redirect chasing (<= MAX_REDIRECTS), and strict response byte capping. The first address is one of `waysTo`.
- */
-async function safeFetchBytes(initialUrl: string, maxBytes: number, timeoutMs: number): Promise<Uint8Array | null> {
-  let current = initialUrl;
-
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    let url: URL;
-    try {
-      url = new URL(current);
-    } catch {
-      return null;
-    }
-
-    if (!(await assertPublicHostname(url.hostname))) return null;
-
-    let response: Response;
-    try {
-      response = await fetch(url.href, {
-        redirect: "manual",
-        cache: "no-store",
-        signal: AbortSignal.timeout(timeoutMs),
-        // Whoever asks Arweave for something special gets the way to the file in words, and not the file.
-        headers: { accept: "*/*" },
-      });
-    } catch {
-      return null;
-    }
-
-    if (REDIRECTS.has(response.status)) {
-      const location = response.headers.get("location");
-      await response.body?.cancel();
-      if (!location || hop === MAX_REDIRECTS) return null;
-      let nextRaw: string;
-      try {
-        nextRaw = new URL(location, url).href;
-      } catch {
-        return null;
-      }
-      const safeNext = validateCoinImageUrl(nextRaw);
-      if (!safeNext) return null;
-      current = safeNext;
-      continue;
-    }
-
-    if (!response.ok) {
-      await response.body?.cancel();
-      return null;
-    }
-
-    return readBoundedBytes(response, maxBytes);
-  }
-
-  return null;
-}
-
-/** The file at the address that somebody wrote down, or undefined. The first place that hands it out counts. */
-async function fetchFile(address: unknown, maxBytes: number) {
-  const ways = waysTo(address);
-  let turn = 0;
-  const ask = async (timeoutMs: number) => (await safeFetchBytes(ways[turn++ % ways.length], maxBytes, timeoutMs)) ?? undefined;
-  return ways.length ? twice(ask, FILE_MS, LATE_MS) : undefined;
-}
-
 async function resolveCoinImageFresh(mint: string): Promise<CachedCoinImage | null> {
   // Our engine has seen most coins being made. The others have it written in an account.
   const uri = (await readFromNode(mint))?.uri || (await readFromChain(mint, new PublicKey(mint))).meta?.uri;
-  const metadata = await fetchFile(uri, METADATA_MAX_BYTES);
-  if (!metadata) return null;
-
-  let metadataJson: unknown;
-  try {
-    metadataJson = JSON.parse(new TextDecoder("utf-8").decode(metadata));
-  } catch {
-    return null;
-  }
-
-  const file = await fetchFile(extractMetadataImageUrl(metadataJson), COIN_IMAGE_MAX_BYTES);
+  const about = await readCoinFile(uri).catch(() => null);
+  const file = await fetchFile(extractMetadataImageUrl(about), COIN_IMAGE_MAX_BYTES);
   const image = file && (await small(file));
   if (!image) return null;
 

@@ -1,8 +1,8 @@
 import "server-only";
-import { lookup } from "node:dns/promises";
 import { PublicKey } from "@solana/web3.js";
-import { type ChainMeta, type CoinAbout, isPublicIp, metadataFetchCandidates, OWN_ABOUT, readMetadataJson, readMetaplexMeta, readToken2022Meta, safeMetadataUrl } from "./about-read";
+import { type ChainMeta, type CoinAbout, OWN_ABOUT, readMetadataJson, readMetaplexMeta, readToken2022Meta, safeMetadataUrl } from "./about-read";
 import { bloodGetMultipleAccounts } from "./blood-chain";
+import { readCoinFile } from "./coin-file";
 import { readMarket } from "./node";
 import { readAboutCoin } from "./ours-read";
 import { bytesOf } from "./rpc";
@@ -14,12 +14,9 @@ const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 const METAPLEX_ID = new PublicKey("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
 const METAPLEX_OWNER = METAPLEX_ID.toBase58();
 
-const MAX_BODY_BYTES = 65_536;
-const FETCH_TIMEOUT_MS = 4_000;
 const CACHE_MAX = 500;
 const HIT_TTL_MS = 5 * 60_000;
 const SHORT_TTL_MS = 30_000;
-const REDIRECTS = new Set([301, 302, 307, 308]);
 
 export type AboutResult = { status: 200; about: CoinAbout; degraded: boolean } | { status: 404; cacheable: boolean };
 type CacheEntry = { until: number; pending: Promise<AboutResult> };
@@ -57,122 +54,10 @@ export async function readFromChain(mint: string, mintKey: PublicKey): Promise<{
   }
 }
 
-async function readBoundedText(response: Response, limit: number): Promise<string | null> {
-  if (!response.body) return "";
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > limit) {
-        await reader.cancel();
-        return null;
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder("utf-8").decode(merged);
-}
-
-async function assertPublicHost(hostname: string): Promise<"ok" | "blocked" | "error"> {
-  try {
-    const resolved = await lookup(hostname, { all: true, verbatim: true });
-    if (!resolved.length || !resolved.every((entry) => isPublicIp(entry.address))) return "blocked";
-    return "ok";
-  } catch {
-    return "error";
-  }
-}
-
-async function fetchCandidateJson(initialHref: string): Promise<{ data: unknown } | { status: "blocked" | "error" }> {
-  let currentHref = initialHref;
-  for (let hop = 0; hop <= 1; hop++) {
-    let url: URL;
-    try {
-      url = new URL(currentHref);
-    } catch {
-      return { status: "blocked" };
-    }
-    const hostCheck = await assertPublicHost(url.hostname);
-    if (hostCheck !== "ok") return { status: hostCheck };
-
-    let response: Response;
-    try {
-      response = await fetch(url.href, {
-        redirect: "manual",
-        cache: "no-store",
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        // Whoever asks Arweave for something special gets the way to the file in words, and not the file.
-        headers: { accept: "*/*" },
-      });
-    } catch {
-      return { status: "error" };
-    }
-
-    if (REDIRECTS.has(response.status)) {
-      const location = response.headers.get("location");
-      await response.body?.cancel();
-      if (!location || hop === 1) return { status: "error" };
-      let nextRaw: string;
-      try {
-        nextRaw = new URL(location, url).href;
-      } catch {
-        return { status: "blocked" };
-      }
-      const safeNext = safeMetadataUrl(nextRaw);
-      if (!safeNext) return { status: "blocked" };
-      currentHref = safeNext;
-      continue;
-    }
-
-    if (!response.ok) {
-      await response.body?.cancel();
-      return { status: "error" };
-    }
-
-    const contentLength = response.headers.get("content-length");
-    if (contentLength !== null && Number(contentLength) > MAX_BODY_BYTES) {
-      await response.body?.cancel();
-      return { status: "error" };
-    }
-
-    try {
-      const rawText = await readBoundedText(response, MAX_BODY_BYTES);
-      if (rawText === null) return { status: "error" };
-      const parsed: unknown = JSON.parse(rawText);
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return { status: "error" };
-      return { data: parsed };
-    } catch {
-      return { status: "error" };
-    }
-  }
-  return { status: "error" };
-}
-
+/** Only a file at a place that we know is read for its words. */
 async function fetchMetadata(base: ChainMeta): Promise<{ about: CoinAbout; degraded: boolean }> {
-  const fallback = readMetadataJson({}, base);
-  const candidates = metadataFetchCandidates(base.uri);
-  if (!candidates.length) return { about: fallback, degraded: false };
-
-  let hadError = false;
-  for (const href of candidates) {
-    const outcome = await fetchCandidateJson(href);
-    if ("data" in outcome) return { about: readMetadataJson(outcome.data, base), degraded: false };
-    if (outcome.status === "error") hadError = true;
-  }
-  return { about: fallback, degraded: hadError };
+  const file = safeMetadataUrl(base.uri) ? await readCoinFile(base.uri).catch(() => undefined) : null;
+  return { about: readMetadataJson(file ?? {}, base), degraded: file === undefined };
 }
 
 /** With `skipJson` only what our engine and the chain say counts: enough for a name, and nobody waits for the file that its maker keeps elsewhere. */
