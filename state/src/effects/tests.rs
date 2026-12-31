@@ -1295,6 +1295,23 @@ fn with_one_peer_and_the_engine_everything_counts() {
 }
 
 #[test]
+fn the_engine_is_a_witness_of_blocks_too_that_nobody_has_heard_of_at_once() {
+    let mut blocks = blocks();
+    blocks.values_mut().flatten().for_each(|tx| tx.ending = None);
+    let (_dir, db) = store();
+    blocks.iter().for_each(|(slot, txs)| put_block(&db, *slot, txs));
+    let waiting = Waiting::new(frames(&blocks));
+    let first = db.settled_picture(0).unwrap();
+    db.apply_layer(layer(X1, X2, &changes()), false).unwrap();
+    hear_peer(&db, "10.0.0.1", &ENDINGS);
+    assert_eq!(db.told_without_engine(X1, X2), [101, 102, 103]);
+    assert!(has_to_wait(&db, &waiting, X1, X2));
+    look(&db, &waiting, &AtomicBool::new(false), Some(first)).unwrap();
+    assert_eq!((db.last_window().told, db.told_without_engine(X1, X2), db.judged_slot()), (4, Vec::new(), X2));
+    assert!([101, 102, 103].iter().all(|slot| db.effects(*slot).unwrap().is_some()));
+}
+
+#[test]
 fn the_verdict_waits_until_somebody_tells_the_results() {
     let (_dir, db, waiting) = window_without_results(&[]);
     let first = db.settled_picture(0).unwrap();

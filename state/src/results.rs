@@ -422,6 +422,12 @@ impl StateDb {
         Ok(())
     }
 
+    /// The open blocks after the one of `after` up to that of `slot` of which a peer has told, but our engine has not.
+    pub(super) fn told_without_engine(&self, after: u64, slot: u64) -> Vec<u64> {
+        let told: Vec<u64> = self.told.blocks.lock().range(after + 1..=slot).map(|(slot, _)| *slot).collect();
+        told.into_iter().filter(|slot| !self.has_first_word(*slot)).collect()
+    }
+
     /// Writes down what the witnesses agree about in the blocks of these `slots`. Gives those that have their results now:
     /// two peers have told them, or one peer and our engine agree about every transaction.
     fn settle_results(&self, blocks: &mut BTreeMap<u64, Vec<Telling>>, slots: &[u64]) -> Result<Vec<u64>> {

@@ -16,7 +16,7 @@ use axum::body::Bytes;
 use futures_util::future::join_all;
 use parking_lot::Mutex;
 use reqwest::{Client, StatusCode};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
@@ -187,7 +187,9 @@ pub(super) fn look<'a>(
         db.set_judged(last.slot);
         return Some(last);
     };
+    let mut heard = HashSet::new();
     while !stop.load(Ordering::Acquire) && has_to_wait(db, waiting, first.slot, last.slot) {
+        hear_late(db, waiting, first.slot, last.slot, &mut heard);
         std::thread::sleep(LOOK_EVERY);
     }
     let began = Instant::now();
@@ -206,6 +208,19 @@ pub(super) fn look<'a>(
     }
     db.set_judged(last.slot);
     Some(last)
+}
+
+/// After a start so many blocks come at once that nobody hears of most of them before they are judged. If a peer has told of
+/// one of them, the engine is the second witness all the same. Every block is `heard` once.
+fn hear_late(db: &StateDb, waiting: &Waiting, first: u64, last: u64, heard: &mut HashSet<u64>) {
+    for slot in db.told_without_engine(first, last) {
+        let packed = waiting.lock().get(&slot).cloned();
+        let Some(packed) = packed.filter(|_| heard.insert(slot)) else { continue };
+        let hear = || db.hear(&JustRun::new(slot, zstd::decode_all(&packed[..])?)).map(drop);
+        if let Err(err) = hear() {
+            warn!(error = %format!("{err:#}"), slot, "nobody hears what the engine says of a block");
+        }
+    }
 }
 
 /// Whether somebody can still say more about the blocks after `first` up to `last`.

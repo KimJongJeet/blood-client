@@ -75,6 +75,10 @@ impl StateDb {
         Some(&said.endings[at]).filter(|said| said.is_sure).map(|said| said.err.as_deref().map(str::to_string))
     }
 
+    pub(crate) fn has_first_word(&self, slot: u64) -> bool {
+        self.first_words.0.read().blocks.contains_key(&slot)
+    }
+
     /// How the transactions of a block ended by the word of the engine, by their places. Those are in it as well of which it
     /// is not sure: this only counts together with a peer that tells the same.
     pub(crate) fn engine_endings(&self, slot: u64, blockhash: &Key) -> HashMap<u32, Option<String>> {
