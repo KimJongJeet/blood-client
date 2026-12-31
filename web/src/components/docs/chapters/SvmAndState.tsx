@@ -76,9 +76,10 @@ export function SvmAndState() {
         </P>
         <Callout look="open" title="Not there yet">
           <p>
-            There is no bank hash of our own to hold against the chain&apos;s. It needs the sum over every account, and what
-            a block changes without a transaction: the leader&apos;s fees, the clock. The engine holds only the accounts that
-            blocks have named since it began. Until then two validators have to say the same about how a transaction ended.
+            The engine has no bank hash of its own, because it holds only the accounts that blocks have named since it began.
+            A second program, written in Blood too, runs every block in full, with what a block changes without a transaction:
+            the leader&apos;s fees, the clock. The bank hash that it gets is held against the chain&apos;s. The prices and the
+            RPC do not come from it yet. Until they do, two validators have to say the same about how a transaction ended.
           </p>
         </Callout>
       </Part>

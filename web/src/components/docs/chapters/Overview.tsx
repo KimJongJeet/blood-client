@@ -69,11 +69,11 @@ export function Overview() {
             ["The block id", "It follows from the roots of the sets, and the next block names it the same way."],
             ["The chain of blocks", "Each block names the one it builds on."],
             ["Whose turn it was", "The leaders follow from the stakes. We draw them ourselves and compare them with who signed."],
+            ["The bank hash", "It sums up every account of Solana after a block. A program of its own runs every block in full and holds that sum against the chain's."],
           ]}
           between="Not checked yet"
           open={[
-            ["What a transaction did", "Our engine runs every one, but it holds only the accounts that blocks have named since it began. How one ended we take from two validators that have to agree."],
-            ["The bank hash", "It sums up every account of Solana after a block. We do not make that sum yet."],
+            ["How a transaction ended, as our RPC tells it", "The engine that feeds it holds only the accounts that blocks have named since it began. So two validators have to agree on it, until that too comes from the program that runs every block in full."],
             ["The votes", "Whether enough of the stake has voted for a block."],
           ]}
         />
