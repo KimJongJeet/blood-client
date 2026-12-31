@@ -40,6 +40,8 @@ pub struct StreamBlock {
     pub tx_count: u32,
     /// `None` if no stream wanted them when the block came.
     pub txs: Option<Vec<StreamTx>>,
+    /// Whether what became of them is only what our own engine says so far. That is for those who want `processed`.
+    pub at_once: bool,
     /// Whoever still has to hand on a part of it holds a copy.
     pub taken: Arc<()>,
 }
@@ -56,6 +58,8 @@ pub struct StreamTx {
     raw: Vec<u8>,
     /// What came of it. `None` while nobody knows.
     pub outcome: Option<Outcome>,
+    /// Whether those who want `processed` have heard of it before.
+    pub is_told: bool,
     info: OnceLock<Bytes>,
 }
 
@@ -70,7 +74,7 @@ pub struct Outcome {
 
 impl StreamTx {
     pub fn new(signature: [u8; 64], index: u32, is_vote: bool, keys: Vec<[u8; 32]>, raw: Vec<u8>) -> Self {
-        Self { signature, index, is_vote, keys, raw, outcome: None, info: OnceLock::new() }
+        Self { signature, index, is_vote, keys, raw, outcome: None, is_told: false, info: OnceLock::new() }
     }
 
     pub fn with(self, outcome: Outcome) -> Self {

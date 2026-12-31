@@ -84,10 +84,12 @@ impl Subscription {
 
     /// What the hub has to bring for this stream.
     pub(super) fn watched(&self) -> Watched {
+        let results = !self.statuses.is_empty() || self.transactions.iter().any(|(_, filter)| filter.failed.is_some());
         let mut watched = Watched {
             transactions: self.transactions.iter().any(|(_, filter)| filter.failed.is_none())
                 || self.blocks.iter().any(|(_, filter)| filter.with_transactions),
-            results: !self.statuses.is_empty() || self.transactions.iter().any(|(_, filter)| filter.failed.is_some()),
+            results,
+            at_once: results && self.commitment == PROCESSED,
             ..Watched::default()
         };
         for (_, filter) in &self.accounts {

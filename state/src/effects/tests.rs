@@ -3,16 +3,18 @@
 use super::super::frame::Head;
 use super::super::judge::Judge;
 use super::super::listen::{is_ready, keep_asking, look, put, Told, Waiting};
-use super::super::{Effects, TOLD_WITHIN};
+use super::super::{Effects, JustRun, TOLD_WITHIN};
 use super::*;
-use crate::exact::Touches;
+use crate::exact::{Touches, EVERY_SLOT_SYSVARS};
 use crate::exact_tests::layer;
 use crate::solana::rent_sysvar;
 use crate::types::{encode_pubkey, encode_signature, StoredBlock, ALT_PROGRAM_ID, SYSTEM_PROGRAM_ID};
 use axum::extract::Path;
 use axum::http::StatusCode;
 use parking_lot::Mutex as Lock;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
@@ -1022,6 +1024,80 @@ fn a_mint_that_is_gone_before_the_next_exact_slot_has_its_decimals() {
     assert_eq!(went([NO_DECIMALS; 2]), (2, vec![], vec![]));
 }
 
+/// Which transactions of block 102 are told as soon as the engine has run it.
+fn told_at_once(paid_without: &[Key], change: impl FnOnce(&mut Vec<Tx>)) -> Vec<u32> {
+    let mut blocks = blocks();
+    change(blocks.get_mut(&102).unwrap());
+    let (_dir, db) = store();
+    db.exact.runtime.store(Arc::new(paid_without.iter().copied().collect::<HashSet<_>>()));
+    blocks.iter().for_each(|(slot, txs)| put_block(&db, *slot, txs));
+    let told = JustRun::new(102, zstd::decode_all(&frames(&blocks)[&102][..]).unwrap());
+    let (block, ran) = told.read(&db).unwrap().unwrap();
+    assert_eq!((block.slot, block.blockhash), (102, blockhash(102)));
+    ran.iter().map(|ran| ran.effect.place).collect()
+}
+
+#[test]
+fn what_the_engine_says_at_once_counts_if_it_is_sure_and_if_it_can_be_true() {
+    // It does not matter that nobody else has told a result yet.
+    assert_eq!(told_at_once(&[], |txs| txs.iter_mut().for_each(|tx| tx.ending = None)), [0, 1]);
+    let without = |place: usize, change: &dyn Fn(&mut Effect<'static>)| {
+        assert_eq!(told_at_once(&[], |txs| change(txs[place].said.as_mut().unwrap())), [1 - place as u32]);
+    };
+    assert_eq!(told_at_once(&[], |txs| txs[0].said = None), [1]);
+    without(1, &|fails| fails.before[1] = NO_SUM);
+    without(1, &|fails| fails.after[0].1 += 1);
+    without(1, &|fails| (fails.fee, fails.after[0].1) = (5_001, 984_989));
+    // Whoever fails sends nothing.
+    without(1, &|fails| fails.after = vec![(0, 984_980), (1, 70)]);
+    without(0, &|pays| pays.err = Some(FAILED));
+    let sends = |txs: &mut Vec<Tx>| {
+        let sends = txs[1].said.as_mut().unwrap();
+        (sends.err, sends.after) = (None, vec![(0, 984_980), (1, 70)]);
+    };
+    assert_eq!(told_at_once(&[], sends), [0, 1]);
+    // Nobody knows the decimals of the coin.
+    without(0, &|pays| pays.purses[1].mint = [99; 32]);
+
+    // The chain pays somebody without a transaction, like a validator for his blocks.
+    assert_eq!(told_at_once(&[LOOKER, MINT], |_| ()), [1]);
+    assert_eq!(told_at_once(&[LOOKER, FRIEND], |_| ()), [0; 0]);
+    // It writes the clock as well, but there is nothing to gain for it.
+    let clock = EVERY_SLOT_SYSVARS[0];
+    let reads_the_clock = |txs: &mut Vec<Tx>| {
+        txs[1].raw = raw(signature(102, 1), &[PAYER, FRIEND, clock, SYSTEM_PROGRAM_ID], 2, &[]);
+        txs[1].said.as_mut().unwrap().before.push(1);
+    };
+    assert_eq!(told_at_once(&[clock], reads_the_clock), [0, 1]);
+}
+
+#[test]
+fn what_the_engine_says_at_once_comes_in_the_order_of_solana_and_with_its_decimals() {
+    let blocks = blocks();
+    let (_dir, db) = store();
+    blocks.iter().for_each(|(slot, txs)| put_block(&db, *slot, txs));
+    let packed = frames(&blocks);
+    let read = |slot: u64| JustRun::new(slot, zstd::decode_all(&packed[&slot][..]).unwrap());
+    let told = read(102);
+    let (_, ran) = told.read(&db).unwrap().unwrap();
+    let pays = &ran[0];
+    assert_eq!((pays.tx.signature, pays.parsed.all_keys.len()), (signature(102, 0), 6));
+    assert_eq!(pays.effect.before, [994_990, 1, PURSE_RENT, PURSE_RENT, 1_461_600, 60]);
+    let coins = |purse: &Purse| (purse.account, purse.had(), purse.has(), purse.decimals);
+    assert_eq!(
+        pays.effect.purses.iter().map(coins).collect::<Vec<_>>(),
+        [(2, Some(100), Some(70), 6), (3, Some(0), Some(30), 6)]
+    );
+    assert!(is_same(ran[1].effect.err, Some(FAILED)));
+    // Solana names no token accounts of a transaction without a token program.
+    assert!(read(103).read(&db).unwrap().unwrap().1[0].effect.purses.is_empty());
+
+    // The engine has run another block than the chain has, or it is not here yet.
+    for (slot, blockhash) in [(102, [0xEE; 32]), (105, blockhash(105))] {
+        assert!(JustRun::new(slot, frame(2, [slot, slot - 1], blockhash, &[])).read(&db).unwrap().is_none());
+    }
+}
+
 #[test]
 fn only_so_many_blocks_and_so_many_bytes_wait() {
     let mut waiting = BTreeMap::new();
@@ -1091,9 +1167,10 @@ async fn the_engine_is_asked_for_every_block() {
     let url = node(Arc::clone(&told), Arc::clone(&asked), 0).await;
     let (_dir, db) = store();
     let (db, waiting, stop) = (Arc::new(db), Arc::new(Waiting::default()), Arc::new(AtomicBool::new(false)));
+    let (to, just_run) = sync_channel(16);
     let asking = {
         let (db, waiting, stop) = (Arc::clone(&db), Arc::clone(&waiting), Arc::clone(&stop));
-        tokio::spawn(async move { keep_asking(&db, &url, &waiting, &stop).await })
+        tokio::spawn(async move { keep_asking(&db, &url, &waiting, &to, &stop).await })
     };
     let wait_for = |slot: u64| {
         let waiting = Arc::clone(&waiting);
@@ -1133,6 +1210,8 @@ async fn the_engine_is_asked_for_every_block() {
     assert_eq!(waiting.lock().keys().copied().collect::<Vec<_>>(), [104, 107, 2_103]);
     stop.store(true, Ordering::Release);
     asking.await.unwrap();
+    // Each one has gone on at once, but not the one that was taken back with its own word.
+    assert_eq!(just_run.iter().map(|block| block.slot).collect::<Vec<_>>(), [101, 102, 104, 105, 107, 2_103]);
 }
 
 #[tokio::test]
@@ -1144,7 +1223,9 @@ async fn a_block_that_is_done_between_two_questions_is_not_left_out() {
     let (db, waiting, stop) = (Arc::new(db), Arc::new(Waiting::default()), Arc::new(AtomicBool::new(false)));
     let asking = {
         let (waiting, stop) = (Arc::clone(&waiting), Arc::clone(&stop));
-        tokio::spawn(async move { keep_asking(&db, &url, &waiting, &stop).await })
+        // Nobody takes what is just run, and that holds up nothing.
+        let (to, _) = sync_channel(1);
+        tokio::spawn(async move { keep_asking(&db, &url, &waiting, &to, &stop).await })
     };
     // Behind 101 it asks for two at once. For the first one nothing is there yet, and the second one finds 103.
     for _ in 0..1_000 {

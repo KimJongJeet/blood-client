@@ -116,6 +116,8 @@ fn env_bool(key: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// So many blocks that the engine has just run may wait until the clients are told of them.
+const BLOCKS_JUST_RUN: usize = 32;
 /// So long connections may stay open after the stop signal. Web sockets and streams do not end by themselves, and
 /// systemd kills a process that has not ended after 90 seconds.
 const OPEN_CONNECTIONS_MAY_STAY: Duration = Duration::from_secs(5);
@@ -409,9 +411,11 @@ async fn async_main() -> Result<()> {
     ));
 
     // Asks the engine what the transactions did, and holds it against the chain.
+    let (just_run, blocks_just_run) = std::sync::mpsc::sync_channel(BLOCKS_JUST_RUN);
     let effects_handle = tokio::spawn(db::keep_effects_known(
         Arc::clone(&db),
         node_url.clone(),
+        just_run,
         Arc::clone(&shutdown_flag),
     ));
 
@@ -495,10 +499,10 @@ async fn async_main() -> Result<()> {
         grpc_token,
         shredstream_max_subs,
     );
-    // Tells the gRPC streams and the subscribers of logs what became of the transactions.
+    // Tells the gRPC streams and the subscribers what became of the transactions.
     let results_told = {
         let (db, hub, stop) = (Arc::clone(&db), Arc::clone(&hub), Arc::clone(&shutdown_flag));
-        let tell = move || grpc::keep_results_told(&db, &hub, &stop);
+        let tell = move || grpc::keep_results_told(&db, &hub, blocks_just_run, &stop);
         std::thread::Builder::new().name("results-told".to_string()).spawn(tell)
     };
     if let Err(err) = results_told {

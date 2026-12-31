@@ -389,9 +389,15 @@ impl Stream {
         Ok(())
     }
 
-    /// The transactions of an older block with what became of them.
+    /// What became of the transactions of a block. Whoever wants `processed` hears what the engine says as soon as it has
+    /// run the block, and later the rest. The others hear of all when it is certain.
     fn results(&mut self, block: &StreamBlock) -> Result<(), Status> {
-        for tx in block.txs.iter().flatten() {
+        let is_processed = self.wanted.commitment == PROCESSED;
+        let is_for_others = if is_processed { block.slot <= self.since } else { block.at_once };
+        if is_for_others {
+            return Ok(());
+        }
+        for tx in block.txs.iter().flatten().filter(|tx| !(is_processed && tx.is_told)) {
             let of_transactions = names(&self.wanted.transactions, |filter| filter.failed.is_some() && filter.fits(tx));
             if !of_transactions.is_empty() {
                 self.queue.push(of_transactions, tx.update(block.slot), Some(block))?;

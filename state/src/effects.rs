@@ -5,7 +5,8 @@
 //! block after block. But an engine can be wrong. So a block waits until the next layer of the exact accounts is there,
 //! and then everything between the two exact slots is held against the chain, see `judge.rs`. What does not fit is not
 //! told. What the chain can vouch for are the balances and the result. The units, the log, the calls and what was returned
-//! are the engine's word, of a transaction whose balances are right.
+//! are the engine's word, of a transaction whose balances are right. Whoever wants `processed` gets that word at once, see
+//! `just_run.rs`.
 //!
 //! Every block has one row, in a family of its own for each volume of the history. It goes with the volume at the latest,
 //! and earlier if the disk gets full, see `history.rs`.
@@ -25,10 +26,13 @@ use std::time::Instant;
 mod frame;
 #[path = "effects/judge.rs"]
 mod judge;
+#[path = "effects/just_run.rs"]
+mod just_run;
 #[path = "effects/listen.rs"]
 mod listen;
 #[path = "effects/window.rs"]
 mod window;
+pub use just_run::JustRun;
 pub use listen::keep_effects_known;
 pub(crate) use window::is_same;
 #[cfg(test)]

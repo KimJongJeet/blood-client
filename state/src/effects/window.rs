@@ -21,7 +21,7 @@ use std::hash::{BuildHasher, Hasher};
 /// The runtime makes this account up for every transaction. It has no lamports, and is nowhere on the chain.
 const INSTRUCTIONS_SYSVAR: Key = decode_base58_32("Sysvar1nstructions1111111111111111111111111");
 /// The engine does not know the decimals of the mint.
-const NO_DECIMALS: u8 = 255;
+pub(super) const NO_DECIMALS: u8 = 255;
 const TOKEN_PROGRAMS: [Key; 2] = [SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID];
 /// Jito's. Half of all transactions put a tip into one of its eight accounts, and with every new leader it takes out all but
 /// their rent, for the leader before and for whoever builds the blocks. The new one pays the fee, and his account is
@@ -244,7 +244,9 @@ impl<'a> Window<'a> {
                         effects.push(effect);
                     }
                 }
-                None if has_failed(&ending) => self.judge.pay(&parsed.all_keys[0], paid(parsed, &ending)),
+                None if has_failed(&ending) => {
+                    self.judge.pay(&parsed.all_keys[0], paid(parsed, ending.1.as_deref()));
+                }
                 None => self.judge.miss(parsed.writable.iter()),
             }
             self.next += 1;
@@ -304,13 +306,12 @@ impl<'a> Window<'a> {
             }
             change.made |= is_made(&effect.purses, &purse.mint);
         }
-        // Solana only looks for token accounts if the transaction names one of their programs.
-        if !keys.iter().any(|key| TOKEN_PROGRAMS.contains(key)) {
+        if !names_tokens(parsed) {
             effect.purses.clear();
         }
 
         let sum = |of: fn(&Change) -> u64| changes.iter().map(|change| u128::from(of(change))).sum::<u128>();
-        let fee = paid(parsed, ending);
+        let fee = paid(parsed, ending.1.as_deref());
         let takes_its_fee = effect.fee == fee
             && sum(|change| change.before.lamports) == sum(|change| change.after.lamports) + u128::from(fee);
         let (is_known, err) = ending;
@@ -363,13 +364,18 @@ fn has_failed((is_known, err): &Ending) -> bool {
     *is_known && err.is_some()
 }
 
-/// What a transaction has paid. That is nothing if Solana has refused its payer.
-fn paid(parsed: &ParsedTx, (_, err): &Ending) -> u64 {
-    if has_paid(err.as_deref()) {
+/// What a transaction with this error, or without one, has paid. That is nothing if Solana has refused its payer.
+pub(super) fn paid(parsed: &ParsedTx, err: Option<&str>) -> u64 {
+    if has_paid(err) {
         parsed.fee
     } else {
         0
     }
+}
+
+/// Solana only looks for token accounts if the transaction names one of their programs.
+pub(super) fn names_tokens(parsed: &ParsedTx) -> bool {
+    parsed.all_keys.iter().any(|key| TOKEN_PROGRAMS.contains(key))
 }
 
 /// Whether a transaction calls Jito's program for the tips, and beside it only programs that move nothing.
@@ -390,7 +396,7 @@ pub(crate) fn is_same(one: Option<&str>, other: Option<&str>) -> bool {
 
 /// An effect in the order of Solana. `None` if it does not belong to the transaction, or if the engine does not know
 /// everything.
-fn whole<'e>(mut effect: Effect<'e>, parsed: &ParsedTx, order: Order) -> Option<Effect<'e>> {
+pub(super) fn whole<'e>(mut effect: Effect<'e>, parsed: &ParsedTx, order: Order) -> Option<Effect<'e>> {
     let keys = &parsed.all_keys;
     if effect.before.len() != keys.len() {
         return None;

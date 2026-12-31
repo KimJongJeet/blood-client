@@ -1086,6 +1086,8 @@ pub struct Watched {
     pub transactions: bool,
     /// What became of the transactions of older blocks.
     pub results: bool,
+    /// The same as soon as the engine has run a block.
+    pub at_once: bool,
 }
 
 /// Keeps in the hub what a gRPC stream wants to hear about, until it is dropped.
@@ -1108,6 +1110,7 @@ struct StreamWatches {
     programs: HashMap<[u8; 32], usize>,
     transactions: usize,
     results: usize,
+    at_once: usize,
 }
 
 impl StreamWatches {
@@ -1119,6 +1122,7 @@ impl StreamWatches {
         }
         self.transactions += usize::from(watched.transactions);
         self.results += usize::from(watched.results);
+        self.at_once += usize::from(watched.at_once);
     }
 
     fn remove(&mut self, watched: &Watched) {
@@ -1134,6 +1138,7 @@ impl StreamWatches {
         }
         self.transactions -= usize::from(watched.transactions);
         self.results -= usize::from(watched.results);
+        self.at_once -= usize::from(watched.at_once);
     }
 }
 
@@ -1159,18 +1164,19 @@ struct HubInner {
 }
 
 impl HubInner {
-    /// The subscriptions that want the logs of a transaction, each once, and the way to their clients.
-    fn wanted_logs(&self, tx: &StreamTx) -> Vec<(&Outbox, u64)> {
+    /// The subscriptions that want the logs of a transaction, each once, and the way to their clients. While there is only
+    /// the word of the engine they are those with `processed`, and later all but those who have heard it.
+    fn wanted_logs(&self, tx: &StreamTx, at_once: bool) -> Vec<(&Outbox, u64)> {
         let of_all = self.logs_all_subs.iter().filter(|sub| !tx.is_vote || sub.include_votes);
         let of_all = of_all.map(|sub| (sub.sub_id, sub.client_id, sub.commitment));
         let of_some = tx.keys.iter().filter_map(|key| self.logs_mention_subs.get(key)).flatten();
         let of_some = of_some.map(|sub| (sub.sub_id, sub.client_id, sub.commitment));
-        // Those who want `processed` may have them from the engine already.
-        let is_told = self.early_sigs_set.contains(&tx.signature);
+        let is_told = tx.is_told || self.early_sigs_set.contains(&tx.signature);
+        let fits = |commitment| if commitment == Commitment::Processed { !is_told } else { !at_once };
         let mut seen = HashSet::new();
         of_all
             .chain(of_some)
-            .filter(|(sub, _, commitment)| !(is_told && *commitment == Commitment::Processed) && seen.insert(*sub))
+            .filter(|(sub, _, commitment)| fits(*commitment) && seen.insert(*sub))
             .filter_map(|(sub, client, _)| Some((&self.clients.get(&client)?.sender, sub)))
             .collect()
     }
@@ -2366,6 +2372,7 @@ impl SubscriptionHub {
                 programs: streams.programs.keys().copied().collect(),
                 transactions: streams.transactions > 0,
                 results: streams.results > 0,
+                at_once: streams.at_once > 0,
             }
         };
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
@@ -2423,15 +2430,30 @@ impl SubscriptionHub {
         !inner.logs_all_subs.is_empty() || !inner.logs_mention_subs.is_empty()
     }
 
-    /// Tells the subscribers of logs what became of the transactions of an older block. If it is not certain what one has
-    /// logged, it comes without its logs and says so: many only want to hear that there is one.
+    /// Whether somebody wants to know what the engine says of a block as soon as it has run it.
+    pub fn wants_at_once(&self) -> bool {
+        if self.stream_watches.read().at_once > 0 {
+            return true;
+        }
+        if self.processed_subs.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let of_all = inner.logs_all_subs.iter().map(|sub| sub.commitment);
+        let of_some = inner.logs_mention_subs.values().flatten().map(|sub| sub.commitment);
+        let of_one = inner.signature_subs.values().flatten().map(|sub| sub.commitment);
+        of_all.chain(of_some).chain(of_one).any(|commitment| commitment == Commitment::Processed)
+    }
+
+    /// Tells the subscribers of logs what became of the transactions of a block. If it is not certain what one has logged,
+    /// it comes without its logs and says so: many only want to hear that there is one.
     pub fn publish_logs(&self, block: &StreamBlock) {
         let mut deliveries: Vec<(Outbox, String)> = Vec::new();
         {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
             for tx in block.txs.iter().flatten() {
                 let Some(outcome) = &tx.outcome else { continue };
-                let wanted = inner.wanted_logs(tx);
+                let wanted = inner.wanted_logs(tx, block.at_once);
                 if wanted.is_empty() {
                     continue;
                 }
@@ -2457,7 +2479,7 @@ impl SubscriptionHub {
         let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::ConfirmedBlock { block }));
     }
 
-    /// Tells the gRPC streams what became of the transactions of an older block.
+    /// Tells the gRPC streams what became of the transactions of a block.
     pub fn publish_results(&self, block: StreamBlock) {
         let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::Results { block }));
     }
@@ -2897,6 +2919,29 @@ impl SubscriptionHub {
 
     /// Tells everybody who waits for `signature` how its transaction ended. That ends their subscriptions.
     pub fn publish_signature_result(&self, signature: &[u8; 64], slot: u64, err: Option<&str>) {
+        self.end_signature_subs(signature, slot, err, |_| true);
+    }
+
+    /// Tells those who wait with `processed` how a transaction of this block ended.
+    pub fn publish_signatures(&self, block: &StreamBlock) {
+        let is_processed = |commitment| commitment == Commitment::Processed;
+        let awaited: Vec<&StreamTx> = {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let waits = |tx: &&StreamTx| {
+                let subs = inner.signature_subs.get(&tx.signature);
+                subs.is_some_and(|subs| subs.iter().any(|sub| is_processed(sub.commitment)))
+            };
+            block.txs.iter().flatten().filter(waits).collect()
+        };
+        for tx in awaited {
+            if let Some(outcome) = &tx.outcome {
+                self.end_signature_subs(&tx.signature, block.slot, outcome.err_json.as_deref(), is_processed);
+            }
+        }
+    }
+
+    /// The same for those with a commitment that `fits`. The others go on waiting.
+    fn end_signature_subs(&self, signature: &[u8; 64], slot: u64, err: Option<&str>, fits: impl Fn(Commitment) -> bool) {
         let result = json!({
             "context": { "slot": slot },
             "value": { "err": err_to_json(err) },
@@ -2906,7 +2951,12 @@ impl SubscriptionHub {
         {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             let inner = &mut *guard;
-            for sub in inner.signature_subs.remove(signature).unwrap_or_default() {
+            let subs = inner.signature_subs.remove(signature).unwrap_or_default();
+            let (over, others): (Vec<_>, Vec<_>) = subs.into_iter().partition(|sub| fits(sub.commitment));
+            if !others.is_empty() {
+                inner.signature_subs.insert(*signature, others);
+            }
+            for sub in over {
                 let Some(client) = inner.clients.get_mut(&sub.client_id) else {
                     continue;
                 };

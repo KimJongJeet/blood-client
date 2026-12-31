@@ -893,6 +893,7 @@ mod tests {
             block_height: None,
             tx_count: 1,
             txs: None,
+            at_once: false,
             taken: Arc::default(),
         });
         hub.publish_accounts(&[LiveAccountChange {

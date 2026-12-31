@@ -41,7 +41,7 @@ pub mod lists;
 use lists::{Index, NewRows};
 #[path = "effects.rs"]
 pub(crate) mod effects;
-pub use effects::{keep_effects_known, LastWindow};
+pub use effects::{keep_effects_known, JustRun, LastWindow};
 #[path = "height.rs"]
 mod height;
 pub use height::{BlockhashAge, ChainBlock, Hole, SlotState};

@@ -814,6 +814,7 @@ fn prepare_and_persist_block(
             block_height: db.block_height_at(block.parent_slot).map(|height| height + 1),
             tx_count: block.tx_count,
             txs: stream_txs,
+            at_once: false,
             taken: Arc::default(),
         });
     }

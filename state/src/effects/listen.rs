@@ -6,17 +6,19 @@
 //! The chain only vouches for the balances and the results. For the rest it takes an engine that is right about itself, so
 //! nothing counts that it takes back while the block waits here.
 
-use super::window::{self, Report};
 use super::frame::Head;
-use super::TOLD_WITHIN;
+use super::window::{self, Report};
+use super::{JustRun, TOLD_WITHIN};
 use crate::db::fastload::lower_priority;
 use crate::db::{Picture, StateDb};
 use anyhow::{Context, Result};
+use axum::body::Bytes;
 use futures_util::future::join_all;
 use parking_lot::Mutex;
 use reqwest::{Client, StatusCode};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
@@ -38,8 +40,13 @@ const MOST_WAITING: usize = 512 * 1024 * 1024;
 /// The blocks that wait, each one packed.
 pub(super) type Waiting = Mutex<BTreeMap<u64, Vec<u8>>>;
 
-/// Runs until `stop`, or not at all with `STATE_EFFECTS=0`.
-pub async fn keep_effects_known(db: Arc<StateDb>, node_url: String, stop: Arc<AtomicBool>) {
+/// Runs until `stop`, or not at all with `STATE_EFFECTS=0`. Every block goes to `just_run` as soon as the engine tells it.
+pub async fn keep_effects_known(
+    db: Arc<StateDb>,
+    node_url: String,
+    just_run: SyncSender<JustRun>,
+    stop: Arc<AtomicBool>,
+) {
     if node_url.is_empty() || std::env::var("STATE_EFFECTS").is_ok_and(|v| matches!(v.trim(), "0" | "false")) {
         db.set_judged(u64::MAX);
         return;
@@ -56,10 +63,16 @@ pub async fn keep_effects_known(db: Arc<StateDb>, node_url: String, stop: Arc<At
     if let Err(err) = judge {
         return warn!(error = %err, "nobody can judge what the transactions did");
     }
-    keep_asking(&db, &node_url, &waiting, &stop).await;
+    keep_asking(&db, &node_url, &waiting, &just_run, &stop).await;
 }
 
-pub(super) async fn keep_asking(db: &StateDb, node_url: &str, waiting: &Waiting, stop: &AtomicBool) {
+pub(super) async fn keep_asking(
+    db: &StateDb,
+    node_url: &str,
+    waiting: &Waiting,
+    just_run: &SyncSender<JustRun>,
+    stop: &AtomicBool,
+) {
     let client = Client::builder().connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(20)).build();
     let client = client.unwrap_or_default();
     let (mut newest, mut at_once) = (0, 1);
@@ -76,8 +89,13 @@ pub(super) async fn keep_asking(db: &StateDb, node_url: &str, waiting: &Waiting,
         let mut pause = None;
         for answer in answers {
             match answer {
-                Ok(Some(told)) => {
-                    newest = newest.max(told.head.slot);
+                Ok(Some((told, raw))) => {
+                    let Head { slot, wrong_from } = told.head;
+                    if slot > newest && (wrong_from == 0 || slot < wrong_from) {
+                        // If too many wait already, nobody hears of it before it is judged.
+                        let _ = just_run.try_send(JustRun::new(slot, raw));
+                    }
+                    newest = newest.max(slot);
                     put(&mut waiting.lock(), told, MOST_WAITING);
                 }
                 Ok(None) => pause = Some(NEXT_BLOCK),
@@ -121,8 +139,8 @@ pub(super) fn put(waiting: &mut BTreeMap<u64, Vec<u8>>, told: Told, most: usize)
     }
 }
 
-/// The first block behind `slot`, or `None` if the engine has none yet.
-async fn ask(client: &Client, node_url: &str, slot: u64) -> Result<Option<Told>> {
+/// The first block behind `slot`, also as it came, or `None` if the engine has none yet.
+async fn ask(client: &Client, node_url: &str, slot: u64) -> Result<Option<(Told, Bytes)>> {
     let answer = client.get(format!("{node_url}/market/results/{slot}")).send().await?;
     if answer.status() == StatusCode::NOT_FOUND {
         return Ok(None);
@@ -130,8 +148,11 @@ async fn ask(client: &Client, node_url: &str, slot: u64) -> Result<Option<Told>>
     let raw = answer.error_for_status()?.bytes().await?;
     let head = Head::read(&raw)?;
     anyhow::ensure!(head.slot > slot, "asked for the block behind {slot}, got {}", head.slot);
-    let packed = tokio::task::spawn_blocking(move || zstd::encode_all(&raw[..], 1)).await?;
-    Ok(Some(Told { head, packed: packed.context("failed to pack a block")? }))
+    let packed = {
+        let raw = raw.clone();
+        tokio::task::spawn_blocking(move || zstd::encode_all(&raw[..], 1)).await?
+    };
+    Ok(Some((Told { head, packed: packed.context("failed to pack a block")? }, raw)))
 }
 
 fn keep_judging(db: &StateDb, waiting: &Waiting, stop: &AtomicBool) {

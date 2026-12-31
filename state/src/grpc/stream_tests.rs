@@ -5,19 +5,21 @@ use super::geyser::accounts_filter::{lamports, memcmp, Filter, Lamports, Memcmp}
 use super::geyser::slot_status::{CONFIRMED, DEAD, FINALIZED, FIRST_SHRED_RECEIVED, PROCESSED};
 use super::geyser::subscribe_update::UpdateOneof;
 use super::geyser::*;
-use super::results::tell_new_ones;
+use super::results::{self, tell_at_once, tell_new_ones};
 use super::tests::build_test_legacy_tx;
 use super::*;
-use crate::db::effects::tests::{effect, purse, put_effects};
-use crate::db::effects::Call;
+use crate::db::effects::tests::{effect, frame, purse, put_effects};
+use crate::db::effects::{Call, Effect};
 use crate::db::result_tests::{CUSTOM_1, CUSTOM_1_JSON};
-use crate::events::{Commitment, LiveAccountChange, LogsFilter, MAX_WS_CLIENTS_OF_ONE};
+use crate::db::JustRun;
+use crate::events::{Commitment, Inbox, LiveAccountChange, LogsFilter, MAX_WS_CLIENTS_OF_ONE};
 use crate::jito::{JitoConfig, JitoRelay};
 use crate::schedule::ScheduleManager;
 use crate::spec_shm::SpecRollbackFrame;
 use crate::tap::{process_block, BtapBlock};
 use crate::types::{encode_pubkey, encode_signature, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, VOTE_PROGRAM_ID};
 use futures_util::Stream;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -40,6 +42,8 @@ struct Node {
     _dir: TempDir,
     db: Arc<StateDb>,
     hub: Arc<SubscriptionHub>,
+    /// What the clients have heard of the results.
+    told: Arc<Mutex<results::Told>>,
     address: String,
     channel: Channel,
 }
@@ -69,7 +73,9 @@ impl Node {
         let server = tonic::transport::Server::builder().add_service(service);
         tokio::spawn(server.serve_with_incoming(TcpListenerStream::new(listener)));
         let channel = connect(&address).await;
-        let node = Self { _dir: dir, db, hub, address, channel };
+        let told = Arc::new(Mutex::new(results::Told::default()));
+        told.lock().up_to = FIRST;
+        let node = Self { _dir: dir, db, hub, told, address, channel };
         node.record(FIRST, FIRST - 1, Vec::new());
         node
     }
@@ -87,14 +93,21 @@ impl Node {
         process_block(&self.db, block, false, Some(Arc::clone(&self.hub))).unwrap();
     }
 
-    /// Tells what became of the transactions behind `told`, as the thread beside does it.
-    async fn tell_results(&self, told: &mut u64) {
-        let (db, hub, mut after) = (Arc::clone(&self.db), Arc::clone(&self.hub), *told);
+    /// Tells what is certain, as the thread beside does it. The answer is the slot up to which everything is told.
+    async fn tell_results(&self) -> u64 {
+        let (db, hub, told) = (Arc::clone(&self.db), Arc::clone(&self.hub), Arc::clone(&self.told));
         let tell = move || {
-            tell_new_ones(&db, &hub, &AtomicBool::new(false), &mut after).unwrap();
-            after
+            tell_new_ones(&db, &hub, &told, &AtomicBool::new(false)).unwrap();
+            let up_to = told.lock().up_to;
+            up_to
         };
-        *told = tokio::task::spawn_blocking(tell).await.unwrap();
+        tokio::task::spawn_blocking(tell).await.unwrap()
+    }
+
+    /// The engine has run a block, and this is what it says of the transactions.
+    fn run(&self, slot: u64, txs: &[([u8; 64], Effect<'_>)]) {
+        let block = JustRun::new(slot, frame(2, [slot, slot - 1], [slot as u8; 32], txs));
+        tell_at_once(&self.db, &self.hub, &block, &self.told, &AtomicBool::new(false)).unwrap();
     }
 
     /// A stream that has heard what is asked for.
@@ -326,10 +339,9 @@ async fn what_became_of_a_transaction_is_told_only_when_it_is_known() {
     assert_eq!(now.len(), 5);
     assert!(now.iter().all(|(filters, _, tx)| filters == &["now"] && tx.meta.is_none()));
 
-    let mut told = FIRST;
     node.db.set_judged(slot + 40);
-    node.tell_results(&mut told).await;
-    assert_eq!((client.rest().await, told), (vec![], FIRST));
+    let up_to = node.tell_results().await;
+    assert_eq!((client.rest().await, up_to), (vec![], FIRST));
 
     // Nobody has told the last one.
     node.db.update_tx_verified_status(&signature(0), None).unwrap();
@@ -345,11 +357,11 @@ async fn what_became_of_a_transaction_is_told_only_when_it_is_known() {
     good.log = Some(vec![b"Program log: paid"]);
     good.place = 1;
     put_effects(&node.db, slot, &[good], &[true]);
-    node.tell_results(&mut told).await;
+    node.tell_results().await;
     let results = client.rest().await;
     // It is told once.
-    node.tell_results(&mut told).await;
-    assert_eq!((client.rest().await, told), (vec![], slot + 8));
+    let up_to = node.tell_results().await;
+    assert_eq!((client.rest().await, up_to), (vec![], slot + 8));
 
     let mut seen = Vec::new();
     let mut metas = Vec::new();
@@ -426,7 +438,7 @@ async fn subscribers_of_logs_hear_of_every_transaction_whose_result_is_known() {
     put_effects(&node.db, slot, &[good, bad], &[true, true]);
     node.db.set_judged(slot + 40);
     assert!(inbox.try_recv().is_err());
-    node.tell_results(&mut { FIRST }).await;
+    node.tell_results().await;
 
     let told: Vec<_> = std::iter::from_fn(|| inbox.try_recv().ok())
         .map(|text| {
@@ -447,6 +459,158 @@ async fn subscribers_of_logs_hear_of_every_transaction_whose_result_is_known() {
     let expected = [(all, paid.clone()), (shop, paid), (all, value(1, Some(CUSTOM_1_JSON), &["Program log: no"])), (all, unknown)];
     assert_eq!(told, expected);
     assert!(told.iter().all(|(sub, _)| *sub != nobody));
+}
+
+/// What a socket has been told: of which subscription, and the value.
+fn heard(inbox: &mut Inbox) -> Vec<(u64, serde_json::Value)> {
+    let read = |text: String| {
+        let mut told: serde_json::Value = serde_json::from_str(&text).unwrap();
+        (told["params"]["subscription"].as_u64().unwrap(), told["params"]["result"]["value"].take())
+    };
+    std::iter::from_fn(|| inbox.try_recv().ok()).map(read).collect()
+}
+
+/// Before, everybody had to wait until two others had told the result.
+#[tokio::test]
+async fn whoever_wants_processed_hears_at_once_what_the_engine_is_sure_of() {
+    let node = Node::start().await;
+    let filter = |failed| SubscribeRequestFilterTransactions { failed, ..Default::default() };
+    let request = |commitment| SubscribeRequest {
+        transactions: named([("good", filter(Some(false))), ("bad", filter(Some(true)))]),
+        transactions_status: named([("status", filter(None))]),
+        commitment,
+        ..Default::default()
+    };
+    // Whoever names no commitment wants `processed` here.
+    let (mut first, mut later) = (node.ask(request(None)).await, node.ask(request(Some(CONFIRMED))).await);
+    let (client, mut inbox) = node.hub.register_client().unwrap();
+    let logs = |commitment| node.hub.subscribe_logs_with_commitment(client, LogsFilter::All, commitment).unwrap();
+    let waits = |n, commitment| {
+        node.hub.subscribe_signature_with_commitment(client, signature(n), commitment).unwrap()
+    };
+    let (first_logs, later_logs) = (logs(Commitment::Processed), logs(Commitment::Confirmed));
+    let ends = [waits(0, Commitment::Processed), waits(1, Commitment::Processed)];
+    waits(0, Commitment::Confirmed);
+    waits(2, Commitment::Processed);
+
+    let slot = FIRST + 1;
+    node.record(slot, FIRST, (0..4).map(|n| transfer(n, SHOP)).collect());
+    let mut good = effect(&[10_000_000, 1, 1], &[(0, 9_994_000), (1, 1_001)]);
+    good.log = Some(vec![b"Program log: paid"]);
+    let mut bad = effect(&[9_994_000, 1, 1], &[(0, 9_989_000)]);
+    bad.err = Some(CUSTOM_1_JSON);
+    bad.log = Some(vec![b"Program log: no"]);
+    // It is not sure of the third one, and in the last one something is missing.
+    let wrong = effect(&[9_989_000, 1, 1], &[(0, 9_983_000)]);
+    node.run(slot, &[(signature(0), good.clone()), (signature(1), bad), (signature(3), wrong)]);
+
+    let seen = |told: Vec<Told>| {
+        let one = |(filters, update): Told| match update {
+            UpdateOneof::Transaction(tx) => {
+                let info = tx.transaction.unwrap();
+                let meta = info.meta.unwrap();
+                (filters.join(", "), info.index, meta.err.map(|err| err.err), meta.post_balances)
+            }
+            UpdateOneof::TransactionStatus(status) => {
+                (filters.join(", "), status.index, status.err.map(|err| err.err), Vec::new())
+            }
+            other => panic!("{other:?}"),
+        };
+        told.into_iter().map(one).collect::<Vec<_>>()
+    };
+    let one = |name: &str, place, err: Option<&[u8]>, sums: &[u64]| {
+        (name.to_string(), place, err.map(<[u8]>::to_vec), sums.to_vec())
+    };
+    assert_eq!(
+        seen(first.rest().await),
+        [
+            one("good", 0, None, &[9_994_000, 1_001, 1]),
+            one("status", 0, None, &[]),
+            one("bad", 1, Some(CUSTOM_1), &[9_989_000, 1, 1]),
+            one("status", 1, Some(CUSTOM_1), &[]),
+        ]
+    );
+    assert_eq!(later.rest().await, []);
+    let failed: serde_json::Value = serde_json::from_str(CUSTOM_1_JSON).unwrap();
+    let logged = |n, err: &serde_json::Value, logs: &[&str]| {
+        serde_json::json!({ "signature": encode_signature(&signature(n)), "err": err, "logs": logs })
+    };
+    let (paid, no) = (logged(0, &serde_json::Value::Null, &["Program log: paid"]), logged(1, &failed, &["Program log: no"]));
+    assert_eq!(
+        heard(&mut inbox),
+        [
+            (first_logs, paid.clone()),
+            (first_logs, no),
+            (ends[0], serde_json::json!({ "err": null })),
+            (ends[1], serde_json::json!({ "err": failed })),
+        ]
+    );
+    // Whoever waits for two others goes on waiting, and so does everybody of whose transaction the engine is not sure.
+    let mut awaited = node.hub.awaited_signatures();
+    awaited.sort_unstable();
+    assert_eq!(awaited, [signature(0), signature(2)]);
+
+    // For somebody who comes now the block is an old one.
+    node.record(slot + 40, slot, Vec::new());
+    let mut last = node.ask(request(Some(PROCESSED))).await;
+    for n in 0..4 {
+        let err = (n == 1).then(|| CUSTOM_1_JSON.to_string());
+        node.db.update_tx_verified_status(&signature(n), err).unwrap();
+    }
+    put_effects(&node.db, slot, &[good], &[true]);
+    node.db.set_judged(slot + 40);
+    node.tell_results().await;
+    let rest = [2, 3].map(|place| [one("good", place, None, &[]), one("status", place, None, &[])]).concat();
+    let all = [
+        &[one("good", 0, None, &[9_994_000, 1_001, 1]), one("status", 0, None, &[])][..],
+        &[one("bad", 1, Some(CUSTOM_1), &[]), one("status", 1, Some(CUSTOM_1), &[])],
+        &rest,
+    ];
+    let heard_by = [seen(first.rest().await), seen(later.rest().await), seen(last.rest().await)];
+    assert_eq!(heard_by, [rest.clone(), all.concat(), Vec::new()]);
+    let unknown = |n, err| {
+        let mut value = logged(n, err, &[]);
+        value["blood"] = serde_json::json!({ "logsUnknown": true });
+        value
+    };
+    let [two, three] = [2, 3].map(|n| unknown(n, &serde_json::Value::Null));
+    assert_eq!(
+        heard(&mut inbox),
+        [
+            (later_logs, paid),
+            (later_logs, unknown(1, &failed)),
+            (first_logs, two.clone()),
+            (later_logs, two),
+            (first_logs, three.clone()),
+            (later_logs, three),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn nobody_who_wants_processed_hears_of_a_block_that_was_run_before_he_came() {
+    let node = Node::start().await;
+    let slot = FIRST + 1;
+    let pays = || effect(&[10_000_000, 1, 1], &[(0, 9_994_000), (1, 1_001)]);
+    node.record(slot, FIRST, vec![transfer(0, SHOP)]);
+    node.run(slot, &[(signature(0), pays())]);
+    let (client, mut inbox) = node.hub.register_client().unwrap();
+    let logs = |commitment| node.hub.subscribe_logs_with_commitment(client, LogsFilter::All, commitment).unwrap();
+    let (first, later) = (logs(Commitment::Processed), logs(Commitment::Finalized));
+    // The engine says nothing of the next block.
+    node.record(slot + 1, slot, vec![transfer(1, SHOP)]);
+    node.record(slot + 40, slot + 1, Vec::new());
+    for n in 0..2 {
+        node.db.update_tx_verified_status(&signature(n), None).unwrap();
+    }
+    node.db.set_judged(slot + 40);
+    node.tell_results().await;
+    let told: Vec<_> = heard(&mut inbox).into_iter().map(|(sub, value)| (sub, value["signature"].clone())).collect();
+    let [old, new] = [0, 1].map(|n| serde_json::Value::from(encode_signature(&signature(n))));
+    assert_eq!(told, [(later, old), (first, new.clone()), (later, new)]);
+    // Too late for the engine: it is told already.
+    node.run(slot + 1, &[(signature(1), pays())]);
+    assert_eq!(heard(&mut inbox), []);
 }
 
 #[tokio::test]
