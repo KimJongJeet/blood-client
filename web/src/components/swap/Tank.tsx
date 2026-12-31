@@ -28,8 +28,8 @@ interface Props {
   dollars: string;
 }
 
-/** Where everything stands on the glass, on a phone and on a wider screen. */
-const PLACES = "grid grid-cols-[auto_minmax(0,1fr)_auto] grid-rows-[45px_54px_21px] [grid-template-areas:'name_name_token'_'amount_amount_held'_'worth_worth_worth'] sm:grid-rows-[36px_63px] sm:[grid-template-areas:'name_worth_held'_'amount_amount_token']";
+/** Where everything stands on the glass, on a phone and on a wider screen. On a phone an amount has the whole row, or a long one would be cut off. */
+const PLACES = "grid grid-cols-[auto_minmax(0,1fr)_auto] grid-rows-[45px_54px_30px] [grid-template-areas:'name_name_token'_'amount_amount_amount'_'worth_worth_held'] sm:grid-rows-[36px_63px] sm:[grid-template-areas:'name_worth_held'_'amount_amount_token']";
 
 /** What stands on the glass of a tank: an amount, its token, and what it is worth. */
 export function Tank({ name, ref, token, onPick, text, onType, field, held, onAll, dollars }: Props) {
@@ -52,7 +52,7 @@ export function Tank({ name, ref, token, onPick, text, onType, field, held, onAl
         <output className={`${FIGURE} ${sizeOf(text)} flex items-center ${text === "0" || text === "…" ? "text-white/40" : ""}`}>{text}</output>
       )}
       {held && (
-        <button type="button" onClick={onAll} aria-label={`Use all of it: ${held} ${token?.symbol}`} className={`${WORDS} group flex h-9 items-center gap-2 text-[23px] tabular-nums text-white/90 [grid-area:held] hover:text-white`}>
+        <button type="button" onClick={onAll} aria-label={`Use all of it: ${held} ${token?.symbol}`} className={`${WORDS} group flex h-[30px] items-center gap-2 justify-self-end text-[23px] tabular-nums text-white/90 [grid-area:held] hover:text-white sm:h-9 sm:justify-self-auto`}>
           <Pixels art={PURSE} className="h-[18px] w-[22px] max-sm:hidden" /> {held}
           <span className={`${KEY} ml-1 h-7 px-2 text-[21px] group-hover:[--edge:#df2f34]`}>Max</span>
         </button>
