@@ -1988,7 +1988,7 @@ priv fn Run.settle(mut r: Run, mut store: Store, keep: bool, doubt: bool) {
                 if held.guess || doubt && !store.whole { store.mark_guessed(held.key) }
             }
             if code_changed { invalidate_loaded_code(mut store, held.key) }
-            if bloated { store.remove(held.key) }
+            if bloated { store.drop(held.key) }
         } else if keep && held.writable && held.lamports > 0 {
             let unverified_wallet = held.owner == SYSTEM && held.data.len() == 0 && held.version == 0
             let mark = held.guess || doubt || unverified_wallet

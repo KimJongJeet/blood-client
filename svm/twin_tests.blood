@@ -953,6 +953,35 @@ test "a second run that is in doubt about more than two accounts in a hundred is
     }
 }
 
+test "whoever was forgotten is not taken for what he was before the blocks that have named him" {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL), (who(3), 30 * SOL)])
+    let l = fake_live()?
+    for i in 0u8..10 {
+        // Slot 104 is the last one that is about wallet 3.
+        f.sends(if i == 3 { who(3) } else { who(1) }, who(2), SOL, 1 + i, false)
+        l.receive(f.shut())
+    }
+    f.serves(mut l, true)
+    assert l.fill.at == 110 && l.bank.store.sure(who(3))
+    l.bank.store.full = l.bank.store.len()
+    l.fill_turn()
+    assert !l.bank.store.knows(who(3)) && l.bank.store.swept >= 104
+    l.bank.store.full = std.u64.MAX / 4
+    // The server has younger and younger snapshots, and somebody always asks it for something.
+    let i: u8 = 0
+    for at in [100u64, 102, 103, 112] {
+        i += 1
+        f.at = at
+        f.sends(who(1), who(2), SOL, 30 + i, false)
+        l.receive(f.shut())
+        l.later(who(3))
+        l.later(who(60 + i))
+        for _ in 0..3 { f.serves(mut l, true) }
+        assert l.fill.newest == at && l.bank.store.knows(who(3)) && l.bank.store.sure(who(3)) == (at == 112)
+    }
+    assert l.bank.store.balance(who(3)) == f.has(112, who(3))
+}
+
 test "whom the store has forgotten nobody compares with the snapshot" {
     let (f, l) = hundred()?
     f.at += 1

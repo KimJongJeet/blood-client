@@ -502,13 +502,13 @@ test "a replay ends before its store would have to forget anything" {
     provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
         let world = world_then()?
         let has: u64 = 0
-        for (room, forgets) in [(std.u64.MAX, false), (1, false), (0, true)] {
+        for room in [std.u64.MAX, 1, 0] {
             let l = woken(market_before())
             for i in 0u64..100 { l.doubts.first.push(synth_key(i, 9)) }
             if room < std.u64.MAX { l.scale.store_full = has + room }
             let why = try { l.replays(world.store, blocks)?; "" } catch { NoReplay { why } => why, _ => ? }
             if has == 0 { has = l.bank.store.len() }
-            assert why.contains("the store is full with") == (room < std.u64.MAX) && (l.bank.store.swept > 0) == forgets
+            assert why.contains("the store is full with") == (room < std.u64.MAX) && l.bank.store.swept == 0
             // Whatever has run by then is right.
             assert l.market.slot == l.fill.at
         }

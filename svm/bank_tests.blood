@@ -483,6 +483,29 @@ test "where every transaction runs, the bank itself forgets nobody at the beginn
     }
 }
 
+test "whom the store forgets nobody has named for long, however it was, and whoever comes back may have been named until then" {
+    let b = small_bank()
+    b.store.whole = true
+    b.store.slot = 10
+    for i in 95u8..98 { b.store.put(who(i), Account { owner: SYSTEM, lamports: SOL, data: [], executable: false }) }
+    b.store.slot = 100
+    // The fees of a block go to this one, and no transaction names him.
+    b.store.touch(who(95))
+    b.store.full = b.store.len()
+    b.store.sweep()
+    assert b.store.knows(who(95)) && !b.store.knows(who(96)) && b.store.swept < 100
+    b.store.put_at(who(96), Account { owner: SYSTEM, lamports: SOL, data: [], executable: false }, 20)
+    b.store.put(who(97), Account { owner: SYSTEM, lamports: SOL, data: [], executable: false })
+    for one in [who(96), who(97)] { assert b.store.touched(one) == b.store.swept && b.store.swept > 20 }
+
+    // There is no room at all: nobody knows of the next one that it is there now, and that it was not before.
+    b.store.full = 0
+    b.store.margin = 0
+    b.store.slot = 200
+    b.store.put(who(98), Account { owner: SYSTEM, lamports: SOL, data: [], executable: false })
+    assert !b.store.knows(who(98)) && b.store.swept == 200
+}
+
 test "a bundle leaves every mark of an account as it was" {
     let b = small_bank()
     let (a, second, third) = (who(1), who(95), who(96))

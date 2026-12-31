@@ -434,13 +434,13 @@ pub fn Store.put(mut s: Store, key: Key, move account: Account) {
         s.reread(place, was)
         return
     }
-    if s.stuffed() { return }
+    if s.no_room() { return }
     if s.track_lthash {
         let new_h = account_lthash(key, account)
         s.lthash.mix_in(new_h)
     }
     s.weigh(0, account.data.len())
-    let kept = Kept { key, account: move account, code: .Unread, used: s.slot, changed: s.slot, stale: false, guessed: false }
+    let kept = Kept { key, account: move account, code: .Unread, used: s.slot, changed: s.slot, stale: false, guessed: false, touched: s.swept }
     match s.free.try_pop() {
         .Some(at) => { s.kept[at] = move kept; s.places.insert(key, at); },
         .None => { s.places.insert(key, s.kept.len()); s.kept.push(move kept) },
@@ -466,14 +466,14 @@ pub fn Store.put_at(mut s: Store, key: Key, move account: Account, slot: u64) {
         s.reread(place, was)
         return
     }
-    if s.stuffed() { return }
+    if s.no_room() { return }
     if s.track_lthash {
         let new_h = account_lthash(key, account)
         s.lthash.mix_in(new_h)
     }
     s.weigh(0, account.data.len())
     let kept = Kept {
-        key, account: move account, code: .Unread, used: std.num.max(s.slot, slot), changed: slot, stale: false, guessed: false,
+        key, account: move account, code: .Unread, used: std.num.max(s.slot, slot), changed: slot, stale: false, guessed: false, touched: s.swept,
     }
     match s.free.try_pop() {
         .Some(at) => { s.kept[at] = move kept; s.places.insert(key, at); },
@@ -517,15 +517,32 @@ fn Store.vacant(s: Store) -> Vec<bool> {
     out
 }
 
-/// Makes room if it is crowded: forgets those that nobody has used for the longest time. Not while a transaction runs, and where every transaction runs only
-/// between two blocks (`Live.make_room`).
+/// Whether nobody else comes in. That whoever is left out was named in this slot, nobody here knows later on.
+fn Store.no_room(mut s: Store) -> bool {
+    if !s.stuffed() { return false }
+    s.swept = std.num.max(s.swept, s.slot)
+    true
+}
+
+/// Forgets an account that has grown too large in this slot.
+fn Store.drop(mut s: Store, key: Key) {
+    s.remove(key)
+    s.swept = std.num.max(s.swept, s.slot)
+}
+
+/// When the account was last needed: a transaction has run with it, or something was paid into it or taken out of it without one that names it.
+priv fn Kept.last(one: Kept) -> u64 { std.num.max(one.used, one.touched) }
+
+/// Makes room if it is crowded: forgets those that nobody has needed for the longest time. Up to `swept` some may have been named of whom we no longer know
+/// it: what the server says of a stranger counts only if it is from later on, and whoever comes back begins as one named then. Not while a transaction runs,
+/// and where every transaction runs only between two blocks (`Live.make_room`).
 pub fn Store.sweep(mut s: Store) {
     if !s.crowded() { return }
     let oldest = s.slot
-    for one in s.kept { oldest = less(oldest, one.used) }
+    for one in s.kept { oldest = less(oldest, one.last()) }
     let line = oldest + (s.slot - oldest) / 2
     s.swept = std.num.max(s.swept, line)
-    for i in 0..s.kept.len() { if s.kept[i].used <= line { s.remove(s.kept[i].key) } }
+    for i in 0..s.kept.len() { if s.kept[i].last() <= line { s.remove(s.kept[i].key) } }
 }
 
 /// The account that the code of the program at `place` stands in, if that is another one. No transaction that calls the program names it.
