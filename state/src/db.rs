@@ -5520,7 +5520,7 @@ impl StateDb {
             let (closed, lost, silent) = self.judge_unlisted(&old, &layer, &last, &runtime, report.told)?;
             report.closed = closed.len();
             report.silent = silent;
-            report.as_before = self.leave_out_as_before(&old, &mut layer, &last)?;
+            report.as_before = self.leave_out_as_before(&old, &mut layer, &last, &runtime)?;
             closed.into_iter().for_each(|key| layer.close(key));
             view.lost = Arc::new(lost);
         } else if old.slot == 0 || start_over_from == Some(old.slot) {
@@ -5619,18 +5619,29 @@ impl StateDb {
     }
 
     /// Looks at the accounts that no layer on this base has listed before. Takes those out of `layer` that are as they
-    /// were at its base, and returns how many. Notes those that were not there at the exact slot.
-    fn leave_out_as_before(&self, old: &View, layer: &mut Layer, last: &LastLayer) -> Result<usize> {
+    /// were at its base, and returns how many. Notes those that were not there at the exact slot. If the base is higher
+    /// than that, the recorded blocks have to be known, as for every layer that follows.
+    fn leave_out_as_before(
+        &self,
+        old: &View,
+        layer: &mut Layer,
+        last: &LastLayer,
+        runtime: &HashSet<Key>,
+    ) -> Result<usize> {
+        let before_base = match layer.base > old.slot {
+            true => self.touched_between(old.slot, layer.base, runtime)?,
+            false => HashMap::new(),
+        };
         let left = self.exact.left.lock().clone();
         let on_its_base = |own: &&LastLayer| own.base == layer.base && own.slot > 0;
         let known = std::iter::once(last).chain(left.iter().map(Arc::as_ref));
         let own = known.filter(|own| own.slot <= old.slot).find(on_its_base);
         // Whether an account had this value at the base of the layer. It has it at the exact slot.
-        let is_from_base = |key: &Key, row: &StoredAccount| {
-            layer.base == old.slot
-                || own.is_some_and(|own| {
-                    row.slot <= own.slot && !own.of.contains_key(key) && !own.lost.contains_key(key)
-                })
+        let is_from_base = |key: &Key, row: &StoredAccount| match layer.base >= old.slot {
+            true => !before_base.contains_key(key),
+            false => own.is_some_and(|own| {
+                row.slot <= own.slot && !own.of.contains_key(key) && !own.lost.contains_key(key)
+            }),
         };
         // Half of them are the traces of accounts that were closed long ago. These say nothing new.
         let is_new = |key: &&Key| {
@@ -5638,7 +5649,7 @@ impl StateDb {
         };
         let keys: Vec<Key> = layer.keys().filter(is_new).copied().collect();
         let mut as_before: Vec<Key> = Vec::new();
-        let mut opened: Vec<Key> = Vec::new();
+        let mut opened: Vec<(Key, u64)> = Vec::new();
         for part in keys.chunks(LAYER_WRITE_BATCH) {
             let rows = layer_pool().install(|| self.stored_rows(CF_ACCOUNTS, part))?;
             for (key, raw) in part.iter().zip(rows) {
@@ -5647,7 +5658,8 @@ impl StateDb {
                     continue;
                 }
                 match row.filter(|row| row.lamports > 0) {
-                    None => opened.push(*key),
+                    None if before_base.contains_key(key) => opened.push((*key, old.slot)),
+                    None => opened.push((*key, old.slot.max(layer.base))),
                     Some(row) if is_from_base(key, &row) => {
                         let now = layer.find(key).expect("the layer has its own keys");
                         let is_same = (row.lamports, row.owner, row.executable) == (now.lamports, now.owner, now.executable)
@@ -5664,7 +5676,7 @@ impl StateDb {
         let oldest = bases.min().unwrap_or(0);
         let mut noted = self.exact.opened.lock();
         noted.retain(|key, before| *before >= oldest && layer.find(key).is_none_or(|a| a.lamports > 0));
-        noted.extend(opened.into_iter().map(|key| (key, old.slot)));
+        noted.extend(opened);
         Ok(as_before.len())
     }
 
@@ -6379,7 +6391,7 @@ impl StateDb {
     #[cfg(test)]
     pub fn write_half_a_layer_for_tests(&self, mut layer: Layer) {
         let last = Arc::clone(&self.exact.last.lock());
-        self.leave_out_as_before(&self.exact.view.load(), &mut layer, &last).unwrap();
+        self.leave_out_as_before(&self.exact.view.load(), &mut layer, &last, &HashSet::new()).unwrap();
         let listed = |key: &&Key| layer.base == last.base && last.of.contains_key(*key);
         let new: Vec<Key> = layer.keys().filter(|key| !listed(key)).copied().collect();
         self.keep_layer_keys(layer.base, layer.slot, &new).unwrap();

@@ -1090,6 +1090,25 @@ fn what_one_validator_lists_as_it_was_is_not_closed_by_the_silence_of_the_next_o
 }
 
 #[test]
+fn over_a_gap_the_blocks_tell_what_was_there_at_the_new_base() {
+    let (_dir, db) = with_full(&[(A, 1), (B, 2)]);
+    db.apply_layer(layer(100, 200, &[(E, sol(5))]), false).unwrap();
+    // No layer leads from 200 to 300. A, C and D are named after that, B before it.
+    record(&db, 300, 200, &[B]);
+    record(&db, 310, 300, &[A, C, D]);
+    let first = [(A, sol(1)), (B, sol(2)), (C, sol(3)), (D, sol(4)), (E, sol(5))];
+    let report = db.apply_layer(layer(300, 310, &first), false).unwrap();
+    assert_eq!((report.told, report.as_before, report.lost), (true, 2, 0));
+    // The next one is silent about all of them. C was not there at 300, and B may have had another value then.
+    record(&db, 320, 310, &[A, B, C, E]);
+    let report = db.apply_layer(layer(300, 320, &[(D, sol(4))]), false).unwrap();
+    assert_eq!((report.closed, report.silent, report.lost), (1, 1, 1));
+    let now = [A, B, C, D, E].map(|key| right(&db, key));
+    let is = [(Some(1), 320), (Some(2), 310), (None, 320), (Some(4), 320), (Some(5), 320)].map(Some);
+    assert_eq!(now, is);
+}
+
+#[test]
 fn what_an_older_version_has_closed_by_silence_is_in_doubt_until_somebody_knows_it() {
     let (dir, db) = with_full(&[(A, 1), (B, 2), (C, 3)]);
     db.set_snapshot_ready(100).unwrap();

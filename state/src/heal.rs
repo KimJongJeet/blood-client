@@ -1324,14 +1324,14 @@ mod tests {
     async fn a_link_may_start_from_any_base_that_we_have_followed() {
         let peer = Peer::start().await;
         let mut bench = bench(&[&peer]);
-        bench.load_full(100, &[has(A, 1), has(B, 1), has(C, 1)]);
+        bench.load_full(100, &[has(A, 1), has(B, 1)]);
         peer.keep(100, 110, &[has(A, 2)]);
         peer.offer(110, 112, &[has(C, 2)]);
         while bench.round().await.unwrap() {}
         assert_eq!(bench.exact(&[A, B, C]), (112, vec![Some(2), Some(1), Some(2)]));
 
-        // The peer has a link to its next full snapshot, but it starts from the first one. The layer does not
-        // list C, which was closed. What the blocks have touched is known up to the new base.
+        // The peer has a link to its next full snapshot, but it starts from the first one. The layer does not list C,
+        // which was opened after that and is closed again. What the blocks have touched is known up to the new base.
         for slot in 113..=122 {
             bench.record(slot, if slot == 114 { &[B, C] } else { &[] });
         }
