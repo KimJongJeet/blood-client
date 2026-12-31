@@ -168,6 +168,25 @@ fn Store.only_stake(s: Store, place: u64) -> bool {
     place != NO_PLACE && s.kept[place].stale && s.kept[place].votes && !s.kept[place].guessed && s.kept[place].account.owner == STAKE
 }
 
+/// Whether what stands in an account of this owner is for nobody but his program, and says nothing of what a coin costs.
+priv fn opaque(owner: Key) -> bool {
+    for one in [SYSTEM, SYSVAR, VOTE, STAKE, TOKEN, TOKEN_2022, FIRST_LOADER, SECOND_LOADER, THIRD_LOADER, FOURTH_LOADER, PUMP, BLOOD_AMM] { if owner == one { return false } }
+    !is_pad(owner) && !is_venue_program(owner)
+}
+
+/// Whether nothing of the account at `place` is in doubt but whether what stands in it is not `other`, and its lamports if it is vague as well.
+fn Store.only_other(s: Store, place: u64) -> bool {
+    place != NO_PLACE && s.kept[place].stale && s.kept[place].votes && !s.kept[place].guessed && s.kept[place].other.len() > 0 && opaque(s.kept[place].account.owner)
+}
+
+/// In the account at `place` may stand `other` just as well. All else about it is as certain as before.
+fn Store.part(mut s: Store, place: u64, move other: Vec<u8>) {
+    s.sicken(place)
+    s.kept[place].votes = s.only_other(place) || !s.kept[place].stale && !s.kept[place].guessed
+    s.kept[place].stale = true
+    s.kept[place].other = move other
+}
+
 /// Nobody knows what stands in the account at `place`, somebody's stake. All else about it is as certain as before.
 fn Store.doubt_stake(mut s: Store, place: u64) {
     s.sicken(place)
@@ -188,6 +207,7 @@ fn Store.settle_coins(mut s: Store, key: Key) {
     if place == NO_PLACE || !s.kept[place].votes || s.kept[place].account.owner == VOTE && s.kept[place].account.lamports > 0 { return }
     s.kept[place].stale = false
     s.kept[place].votes = false
+    s.kept[place].other = []
 }
 
 /// The same account with another sum.
@@ -216,7 +236,7 @@ fn Store.loose(s: Store, t: Transaction, raw: [u8], keys: [Key]) -> Vec<Stake> {
     for i in 0..keys.len() {
         let place = s.place(keys[i])
         if place == NO_PLACE || keys[i].native() { continue }
-        if !s.kept[place].vague && !s.only_votes(place) && !s.only_coins(place) && !s.only_epoch(place) && !s.only_stake(place) { continue }
+        if !s.kept[place].vague && !s.only_votes(place) && !s.only_coins(place) && !s.only_epoch(place) && !s.only_stake(place) && !s.only_other(place) { continue }
         if !t.uses(raw, keys, i) { continue }
         let at = sum_at(s.kept[place].account.owner, s.kept[place].account.data)
         out.push(Stake { key: keys[i], lamports: s.kept[place].account.lamports, coins: if at == NO_PLACE { 0 } else { std.bytes.load_u64_le(s.kept[place].account.data, at) } })
@@ -261,10 +281,20 @@ priv fn Bank.tries(mut b: Bank, raw: [u8], other: [Stake]) -> Option<Tried> {
             if r.held[i].key != one.key { continue }
             r.held[i].lamports = one.lamports
             r.held[i].was_lamports = one.lamports
-            let (votes, epoch, stake) = (b.store.only_votes(r.held[i].place), b.store.only_epoch(r.held[i].place), b.store.only_stake(r.held[i].place))
-            if !votes && !epoch && !stake && !b.store.only_coins(r.held[i].place) { continue }
-            let other = if votes { other_votes(r.held[i].data) } else if epoch { other_epoch(one.key, r.held[i].data, known) } else if stake { other_stake(r.held[i].data) } else { with_sum(r.held[i].owner, r.held[i].data, one.coins) }
-            r.held[i].was = .Some(std.mem.replace(mut r.held[i].data, move other))
+            let place = r.held[i].place
+            let (votes, epoch, stake) = (b.store.only_votes(place), b.store.only_epoch(place), b.store.only_stake(place))
+            let is = if votes {
+                other_votes(r.held[i].data)
+            } else if epoch {
+                other_epoch(one.key, r.held[i].data, known)
+            } else if stake {
+                other_stake(r.held[i].data)
+            } else if b.store.only_other(place) {
+                b.store.kept[place].other.clone()
+            } else if b.store.only_coins(place) {
+                with_sum(r.held[i].owner, r.held[i].data, one.coins)
+            } else { continue }
+            r.held[i].was = .Some(std.mem.replace(mut r.held[i].data, move is))
         }
     }
     let refusal = r.charge_payer(b.store, prep.fee)
@@ -324,29 +354,51 @@ fn Bank.tries_both(mut b: Bank, raw: [u8], loose: [Stake]) -> Option<Tried> {
     .Some(move low)
 }
 
-/// Whether it ended like that when it really ran, and left the same behind. Of a sum in doubt the same has to have come in or gone out. `loose` is what the
-/// accounts in doubt had before it. Whose lamports came out differently comes into `hung`, who has the same again into `even`, and the account of a stake
-/// in which something else stands into `staked`.
-fn Tried.like(p: Tried, o: Outcome, store: Store, loose: [Stake], mut hung: Vec<Key>, mut even: Vec<Key>, mut staked: Vec<Key>) -> bool {
-    if p.refusal != o.refusal { return false }
+/// What came out differently when a transaction was tried than when it really ran.
+struct Apart {
+    /// Whoever has more or fewer lamports.
+    hung: Vec<Key> = []
+    /// Whoever has the same again, whatever he had before.
+    even: Vec<Key> = []
+    /// Stakes in whose account something else stands.
+    staked: Vec<Key> = []
+    /// Accounts with more or fewer coins in them, and coins of which there are more or fewer.
+    summed: Vec<Key> = []
+    /// Accounts that only their program can read, and what stood in them.
+    parted: Vec<(Key, Vec<u8>)> = []
+}
+
+/// Whether it ended like that when it really ran, and in what it came out differently then. `None` if nobody can say how it ended, or if some account is not
+/// what it was. Of a sum in doubt the same may have come in or gone out, then nothing has changed about it. `loose` is what the accounts in doubt had before.
+fn Tried.like(p: Tried, o: Outcome, store: Store, loose: [Stake]) -> Option<Apart> {
+    if p.refusal != o.refusal { return .None }
+    let out = Apart {}
     for one in p.stands {
         let place = store.place(one.key)
-        if place == NO_PLACE { if one.lamports > 0 { return false }; continue }
+        if place == NO_PLACE { if one.lamports > 0 { return .None }; continue }
         let is: view Account = store.kept[place].account
-        if (is.lamports == 0) != (one.lamports == 0) { return false }
-        if is.lamports == 0 { even.push(one.key); continue }
-        if is.owner != one.owner { return false }
-        if !store.only_votes(place) && !is.data.view_of().eq(one.data) {
-            let known = for s in loose { if s.key == one.key { break false } } else { true }
-            if known && is.owner == STAKE && is.lamports == one.lamports && is.data.len() == one.data.len() { staked.push(one.key); continue }
-            if !only_other_sum(one.owner, is.data, one.data) { return false }
-            let same = for i in 0..loose.len() {
-                if loose[i].key == one.key { break sum_moved(is.owner, is.data, loose[i].coins) == sum_moved(one.owner, one.data, p.before[i].coins) && is.lamports.wrapping_sub(loose[i].lamports) == one.lamports.wrapping_sub(p.before[i].lamports) }
-            } else { false }
-            if !same { return false }
+        if (is.lamports == 0) != (one.lamports == 0) { return .None }
+        if is.lamports == 0 { out.even.push(one.key); continue }
+        if is.owner != one.owner { return .None }
+        if store.only_votes(place) || is.data.view_of().eq(one.data) {
+            if is.lamports != one.lamports { out.hung.push(one.key) } else { out.even.push(one.key) }
             continue
         }
-        if is.lamports != one.lamports { hung.push(one.key) } else { even.push(one.key) }
+        if is.data.len() == one.data.len() && (is.owner == STAKE || opaque(is.owner)) {
+            if is.owner == STAKE { out.staked.push(one.key) } else { out.parted.push((one.key, one.data.clone())) }
+            if is.lamports != one.lamports { out.hung.push(one.key) }
+            continue
+        }
+        if !only_other_sum(one.owner, is.data, one.data) { return .None }
+        let before = for i in 0..loose.len() { if loose[i].key == one.key { break i } } else { NO_PLACE }
+        if before == NO_PLACE {
+            // If the coins are SOL, its lamports are others as well.
+            if is.lamports != one.lamports { return .None }
+            out.summed.push(one.key)
+            continue
+        }
+        let same = sum_moved(is.owner, is.data, loose[before].coins) == sum_moved(one.owner, one.data, p.before[before].coins)
+        if !same || is.lamports.wrapping_sub(loose[before].lamports) != one.lamports.wrapping_sub(p.before[before].lamports) { return .None }
     }
-    true
+    .Some(move out)
 }

@@ -283,6 +283,7 @@ priv fn Store.doubt_like(mut s: Store, place: u64, other: view Kept) {
     s.kept[place].guessed = other.guessed
     s.kept[place].vague = other.vague
     s.kept[place].votes = other.votes
+    s.kept[place].other = other.other.clone()
 }
 
 /// Puts another account in the place of one that the store has.

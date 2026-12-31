@@ -180,7 +180,7 @@ test "a program that looks how much somebody has whose lamports are in doubt cou
     }
 }
 
-test "whoever gets a part of what is in doubt is in doubt about his lamports as well, and about more if his data say it" {
+test "whoever gets a part of what is in doubt is in doubt about his lamports as well, and about what stands in his account if somebody writes it there" {
     // It gives half of the lamports of the first account to the second one.
     let (f, l) = with_program([
         word(0x79, 6, 1, 80, 0), word(0xbf, 7, 6, 0, 0), word(0x77, 7, 0, 0, 1), word(0x1f, 6, 7, 0, 0), word(0x7b, 1, 6, 80, 0),
@@ -197,7 +197,8 @@ test "whoever gets a part of what is in doubt is in doubt about his lamports as 
     f.calls(who(20), who(21), 3)
     l.receive(f.shut())
     f.serves(mut l, false)
-    assert l.fill.tried == 1 && l.fill.hung == 1 && l.fill.shaky == 1 && !l.bank.store.firm(who(21))
+    assert l.fill.tried == 1 && l.fill.hung == 0 && l.fill.fine == 1 && l.bank.store.sure(who(3))
+    assert l.bank.store.only_other(l.bank.store.place(who(21))) && !l.bank.store.vague(who(21))
 }
 
 /// Leaves the first account with what an account without data costs and gives the rest to the second one. Fails if there is less than that.
@@ -341,13 +342,15 @@ test "whoever delegates his stake leaves nobody else in doubt, and neither does 
         f.serves(mut l, false)
         let place = l.bank.store.place(who(72))
         assert l.fill.at == 6_001 && l.bank.store.is_stale(who(72)) && l.bank.store.only_votes(l.bank.store.place(who(71)))
+        assert l.fill.fine == 3 && l.fill.tried == 1 && l.fill.hung + l.fill.shaky + l.fill.shaky_failed + l.fill.unknown == 0
         if pays {
-            assert l.fill.fine == 0 && l.fill.shaky == 3 && !l.bank.store.only_stake(place) && !l.bank.store.sure(who(2)) && !l.bank.store.sure(who(5))
+            // Nor does anybody know how much the stake and whoever got something out of it have now.
+            assert l.bank.store.only_stake(place) && l.bank.store.vague(who(72)) && l.bank.store.vague(who(4)) && l.bank.store.firm(who(4))
+            for one in [who(1), who(2), who(3), who(5)] { assert l.bank.store.sure(one) && l.bank.store.balance(one) == f.has(6_001, one) }
             continue
         }
-        assert l.fill.fine == 3 && l.fill.tried == 1 && l.fill.hung + l.fill.shaky + l.fill.shaky_failed + l.fill.unknown == 0
         for one in [who(1), who(2), who(3), who(4), who(5)] { assert l.bank.store.sure(one) && l.bank.store.balance(one) == f.has(6_001, one) }
-        // What stands in the account is in doubt, and only that. Whoever does more with it is in doubt as well.
+        // What stands in the account is in doubt, and only that. Whoever does more with it leaves it like that.
         assert l.bank.store.only_stake(place) && !l.bank.store.vague(who(72)) && l.bank.store.balance(who(72)) == SOL + 1
         // A second run is as sure as the first one.
         let .Some(hand) = f.over_again()? else { assert false; return }
@@ -356,7 +359,7 @@ test "whoever delegates his stake leaves nobody else in doubt, and neither does 
         f.costs(who(3), 0)
         l.receive(f.shut())
         f.serves(mut l, false)
-        assert l.fill.at == 6_002 && l.fill.shaky == 1 && !l.bank.store.only_stake(place) && !l.bank.store.sure(who(3))
+        assert l.fill.at == 6_002 && l.fill.fine == 4 && l.fill.tried == 2 && l.fill.shaky + l.fill.hung == 0 && l.bank.store.only_stake(place) && l.bank.store.sure(who(3))
     }
 }
 
@@ -567,11 +570,14 @@ test "a try says nothing if a sum that was certain comes out as another, or one 
     let o = Outcome { refusal: .None, units: 10, events: [], holdings: [], doubt: false, origin: ORIGIN_EMPTY, log: [] }
     // It has 1,000 now, ten more than before. In the try it had 495.
     for one in [(505u64, true), (504, false), (1_000, true)] {
-        let (hung, even, staked): (Vec<Key>, Vec<Key>, Vec<Key>) = ([], [], [])
         let p = Tried { refusal: .None, before: [Stake { key: who(43), lamports: SOL, coins: 495 }], stands: [left_with(one.0)] }
-        assert p.like(o, l.bank.store, loose, mut hung, mut even, mut staked) == one.1 && hung.len() == 0 && even.len() == (if one.0 == 1_000 { 1 } else { 0 })
-        // Nobody was in doubt about it before.
-        assert p.like(o, l.bank.store, [], mut hung, mut even, mut staked) == (one.0 == 1_000) && staked.len() == 0
+        match p.like(o, l.bank.store, loose) {
+            .Some(a) => assert one.1 && a.hung.len() + a.summed.len() + a.staked.len() + a.parted.len() == 0 && a.even.len() == (if one.0 == 1_000 { 1 } else { 0 }),
+            .None => assert !one.1,
+        }
+        // Nobody was in doubt about it before. Then its sum is now, unless it is the same.
+        let .Some(a) = p.like(o, l.bank.store, []) else { assert false; return }
+        assert a.summed.len() == (if one.0 == 1_000 { 0 } else { 1 }) && a.hung.len() + a.staked.len() + a.parted.len() == 0
     }
 }
 

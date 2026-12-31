@@ -33,8 +33,8 @@ priv enum Code {
 /// last transaction that may have written to it, whatever became of that one. `vague`: only its lamports may differ a little from what we think, all
 /// else about it is right. The transactions that it takes part in end in the same way nevertheless. `proven`: up to this slot what we have of it goes
 /// back to what the chain said, or was compared with that (`twin.blood`). `votes`: it is stale, but for nothing else than what a validator votes, or than how
-/// many coins are in it, or than what stands in the account of a stake (`tries.blood`).
-priv struct Kept { key: Key, account: Account, code: Code, used: u64, changed: u64, stale: bool, guessed: bool, touched: u64 = 0, vague: bool = false, proven: u64 = 0, votes: bool = false }
+/// many coins are in it, or than what stands in the account of a stake, or than whether that is not `other` (`tries.blood`).
+priv struct Kept { key: Key, account: Account, code: Code, used: u64, changed: u64, stale: bool, guessed: bool, touched: u64 = 0, vague: bool = false, proven: u64 = 0, votes: bool = false, other: Vec<u8> = [] }
 
 /// A program that is ready to run. The younger loader keeps its bytes in a second account, `home`; `size` is what loading that
 /// one counts for.
@@ -312,6 +312,7 @@ fn Store.fresh(mut s: Store, key: Key) {
         s.kept[place].stale = false
         s.kept[place].guessed = false
         s.kept[place].vague = false
+        s.kept[place].other = []
     }
 }
 
@@ -457,6 +458,7 @@ pub fn Store.put_at(mut s: Store, key: Key, move account: Account, slot: u64) {
         s.kept[place].stale = false
         s.kept[place].guessed = false
         s.kept[place].vague = false
+        s.kept[place].other = []
         s.kept[place].changed = slot
         if s.kept[place].used != FOREVER { s.kept[place].used = std.num.max(s.kept[place].used, slot) }
         s.reread(place, was)
@@ -493,6 +495,7 @@ pub fn Store.remove(mut s: Store, key: Key) {
     let _ = s.places.remove(key)
     s.weigh(s.kept[place].account.data.len(), 0)
     s.kept[place].account = Account { owner: SYSTEM, lamports: 0, data: [], executable: false }
+    s.kept[place].other = []
     s.kept[place].stale = false
     s.kept[place].guessed = false
     s.kept[place].vague = false

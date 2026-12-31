@@ -1370,6 +1370,14 @@ fn Live.hold_off(mut l: Live, keys: [Key], writes: [bool]) {
     }
 }
 
+/// Whether something came out differently that says what a coin costs. Then nobody knows how the transaction ended.
+priv fn Live.weighs(mut l: Live, a: Apart) -> bool {
+    let all = a.summed.clone()
+    for one in a.parted { all.push(one.0) }
+    for one in all { if l.cares_coin(one) || l.cares_venue(one) || l.market.venues.pool_with(one) is .Some(_) || l.coin_in(one) != NO_PLACE { return true } }
+    false
+}
+
 /// A transaction, while every one of them runs here.
 fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [bool], blind: bool, mut acc: ExpBlockAcc, mut stats: BlockExecStats) {
     if is_vote_only(t, keys) {
@@ -1410,8 +1418,11 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
         let stake = l.bank.store.only_stake(place)
         // Bots also name what says how an epoch has begun, and do not read it.
         let epoch = l.bank.store.only_epoch(place)
+        // And some look at what stands in the account of a stake, and write something in their own accounts that hangs on it. What that would be otherwise we
+        // know from the try.
+        let other = l.bank.store.only_other(place)
         if certain && (place == NO_PLACE || !no_doubt(l.bank.store.kept[place]) && (!ballots || l.bank.store.kept[place].vague)) { certain = false }
-        if sure && (!certain && !l.bank.store.firm(one) && !ballots && !purse && !stake && !epoch || l.bank.store.recoded(place)) { certain = false; sure = false; l.fill.taint(one); unknown = place == NO_PLACE; first = i }
+        if sure && (!certain && !l.bank.store.firm(one) && !ballots && !purse && !stake && !epoch && !other || l.bank.store.recoded(place)) { certain = false; sure = false; l.fill.taint(one); unknown = place == NO_PLACE; first = i }
         if !want_coin && l.cares_coin(one) { want_coin = true }
         if !want_venue && l.cares_venue(one) { want_venue = true }
     }
@@ -1454,16 +1465,19 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     if sure && !known { l.told_odd(keys, seal, o) }
     if known && loose.len() > 0 {
         l.fill.tried += 1
-        let (hung, even, staked): (Vec<Key>, Vec<Key>, Vec<Key>) = ([], [], [])
-        known = if tried is .Some(p) { p.like(o, l.bank.store, loose, mut hung, mut even, mut staked) } else { false }
-        if known {
+        let apart: Option<Apart> = if tried is .Some(p) { p.like(o, l.bank.store, loose) } else { .None }
+        if apart is .Some(a) { if l.weighs(a) { apart = .None } }
+        known = apart is .Some(_)
+        if apart is .Some(a) {
             // Not whoever was only given something: he had the same each time.
             for one in loose {
-                if holds(even, one.key) { l.bank.store.even(one.key) }
-                if holds(even, one.key) || holds(hung, one.key) { l.bank.store.settle_coins(one.key) }
+                if holds(a.even, one.key) { l.bank.store.even(one.key) }
+                if holds(a.even, one.key) || holds(a.hung, one.key) { l.bank.store.settle_coins(one.key) }
             }
-            for one in hung { l.bank.store.blur(l.bank.store.place(one)) }
-            for one in staked { l.bank.store.doubt_stake(l.bank.store.place(one)) }
+            for one in a.hung { l.bank.store.blur(l.bank.store.place(one)) }
+            for one in a.staked { l.bank.store.doubt_stake(l.bank.store.place(one)) }
+            for one in a.summed { l.bank.store.doubt_coins(l.bank.store.place(one)) }
+            for one in a.parted { l.bank.store.part(l.bank.store.place(one.0), one.1.clone()) }
         } else {
             l.fill.hung += 1
             sure = false

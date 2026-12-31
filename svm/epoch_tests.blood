@@ -149,6 +149,70 @@ test "of a stake that the chain pays only what is in there is in doubt, how much
     }
 }
 
+/// A program that writes byte `at` of what stands in the second account into the first byte of its own account, the first one. Both have 200 bytes.
+priv fn copies(at: i64) -> Account {
+    let code = [word(0x71, 6, 1, 10_632 + at, 0), word(0x73, 1, 6, 96, 0), word(0xb7, 0, 0, 0, 0), LEAVE]
+    Account { owner: SECOND_LOADER, lamports: SOL, data: trace_build_v3_elf(code), executable: true }
+}
+
+/// Wallet 3 has such a program write into account `to` what stands in `from`.
+priv fn copying(mut f: Fake, program: Key, to: Key, from: Key, mark: u8) {
+    f.open.push(spec_t_tx_with_sig(who(3), [Step { program, accounts: [(to, false, true), (from, false, false)], data: [] }], who(99), mark))
+    f.costs(who(3), 0)
+}
+
+test "whoever writes down what stands in a stake in doubt leaves nobody else in doubt, and nor does whoever reads that" {
+    let f = Fake.new(4_061, [(who(3), 30 * SOL), (who(4), SOL)])
+    staked(mut f, 1)
+    let pools = venue_program(1)
+    for one in [(who(80), 156i64), (who(81), 0), (pools, 156)] { f.others.put(one.0, copies(one.1)) }
+    for one in [(who(82), who(80)), (who(83), who(80)), (who(84), who(81)), (who(85), pools)] { f.others.put(one.0, of_program(one.1, SOL, 200)) }
+    let l = second_live(EPOCH_WORLD, std.crypto.SipKey.from_bytes([9; 16]), 1)?
+    let second = second_live(EPOCH_WORLD, std.crypto.SipKey.from_bytes([8; 16]), 1)?
+    l.fill.heard = 0
+    for slot in 4_062u64..=4_064 {
+        if slot == 4_064 {
+            // One writes down how much is at stake, one reads something else there, and one reads just that.
+            copying(mut f, who(80), who(82), who(60), 1)
+            copying(mut f, who(80), who(83), who(82), 2)
+            copying(mut f, who(81), who(84), who(82), 3)
+        }
+        let frame = f.shut()
+        l.receive(frame)
+        second.receive(frame)
+    }
+    f.serves(mut l, true)
+    f.serves(mut second, false)
+    assert l.fill.at == 4_064 && l.fill.fine == 3 && l.fill.tried == 3 && l.fill.hung == 0 && l.bank.store.sure(who(3)) && l.bank.store.sure(who(83))
+    for one in [who(82), who(84)] {
+        let place = l.bank.store.place(one)
+        assert l.bank.store.only_other(place) && !l.bank.store.vague(one) && l.bank.store.kept[place].account.data[0] == 1 && l.bank.store.kept[place].other[0] != 1
+    }
+    // The other engine knows as much, and hands it over.
+    let .Some(hand) = second.hand_over() else { assert false; return }
+    let place = l.bank.store.place(who(84))
+    l.bank.store.kept[place].other = []
+    l.take_over(mut hand)
+    assert l.bank.store.only_other(place) && l.bank.store.kept[place].other.len() == 200 && l.bank.store.sure(who(83))
+    // Something is written over it that nobody is in doubt about.
+    copying(mut f, who(80), who(82), who(61), 4)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.fine == 4 && l.fill.hung == 0 && l.bank.store.sure(who(82)) && l.bank.store.kept[l.bank.store.place(who(82))].other.len() == 0
+    // If it stands in the account of a pool, nobody knows what a coin costs there.
+    copying(mut f, pools, who(85), who(60), 5)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.fine == 4 && l.fill.hung == 1 && l.fill.shaky == 1 && !l.bank.store.sure(who(3)) && !l.bank.store.firm(who(85))
+    // The server knows what stands there.
+    f.others.put(who(84), of_program(who(81), 2 * SOL, 200))
+    f.at = 4_066
+    f.sends(who(4), who(9), 1, 6, false)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.at == 4_067 && l.bank.store.sure(who(84)) && l.bank.store.balance(who(84)) == 2 * SOL && l.bank.store.kept[place].other.len() == 0
+}
+
 test "when an epoch has begun the chain pays rewards, and the history of all stakes has one more in front" {
     let rewards = Vec.zeroed_u8(81)
     rewards.put_u64_le(72, 7)
