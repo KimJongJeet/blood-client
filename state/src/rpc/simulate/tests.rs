@@ -204,7 +204,10 @@ async fn nothing_is_written_into_the_engine_for_a_simulation() {
     let missing = Arc::new(Mutex::new(Vec::<String>::new()));
     let (heard, lacks) = (Arc::clone(&asked), Arc::clone(&missing));
     let answer = move |uri: Uri| {
-        heard.lock().unwrap().push(uri.path().to_string());
+        // Only the engine's doors count, not what is asked of the node beside them.
+        if uri.path().starts_with("/market/") {
+            heard.lock().unwrap().push(uri.path().to_string());
+        }
         let ran = json!({ "err": null, "logs": [], "unitsConsumed": 150 });
         let mut said = json!({
             "slot": SLOT, "sure": false, "doubt": false, "results": [ran],

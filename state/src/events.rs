@@ -3586,13 +3586,17 @@ mod tests {
             })
         );
 
+        assert_eq!(hub.stats().notifications_sent, 1);
+
         // Slot < 32 saturates root to 0 without underflow.
+        let hub = SubscriptionHub::new();
+        let (c1, mut rx1) = hub.register_client().unwrap();
+        hub.subscribe_slot(c1).unwrap();
         hub.publish_block(&make_block(10), &[]);
         let low = parse_frame(&mut rx1);
         assert_eq!(low["params"]["result"]["parent"], 9);
         assert_eq!(low["params"]["result"]["root"], 0);
         assert_eq!(low["params"]["result"]["slot"], 10);
-        assert_eq!(hub.stats().notifications_sent, 2);
     }
 
     #[test]

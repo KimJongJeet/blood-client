@@ -409,10 +409,14 @@ mod tests {
                 },
             ])
         );
-        for slot in SLOT + 4..SLOT + 50 {
+        for slot in SLOT + 4..SLOT + 34 {
             put(&db, slot, slot - 1, &[]);
         }
         assert_eq!(ask().await["result"]["value"][1]["confirmations"], 31);
+        put(&db, SLOT + 34, SLOT + 33, &[]);
+        let answer = ask().await;
+        assert_eq!(answer["result"]["value"][1]["confirmations"], Value::Null, "32 blocks later it is final in any case");
+        assert_eq!(answer["result"]["value"][1]["confirmationStatus"], "finalized");
 
         let none = call(&engine, "getSignatureStatuses", json!([[]])).await;
         assert_eq!(none["result"]["value"], json!([]));
