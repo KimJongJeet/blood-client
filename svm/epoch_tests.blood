@@ -128,6 +128,27 @@ test "whoever names what says how an epoch has begun is in doubt only if a progr
     }
 }
 
+test "of a stake that the chain pays only what is in there is in doubt, how much of it counts, and for which votes it has been paid" {
+    // One program looks at which validator it is with, the others at one of those three. They refuse if they see anything else than before.
+    for (at, is, counts) in [(96u64 + 124, 1u8, true), (80 + 3, 0x3b, false), (96 + STAKED_AT, 1, false), (96 + CREDITS_AT, 1, false)] {
+        let f = Fake.new(4_061, [(who(3), 30 * SOL), (who(4), SOL)])
+        staked(mut f, 1)
+        let looks = [word(0x71, 6, 1, at.to_i64(), 0), word(0xb7, 0, 0, 0, 77), word(0x55, 6, 0, 1, is.to_i64()), word(0xb7, 0, 0, 0, 0), LEAVE]
+        f.others.put(who(70), Account { owner: SECOND_LOADER, lamports: SOL, data: trace_build_v3_elf(looks), executable: true })
+        let l = second_live(EPOCH_WORLD, std.crypto.SipKey.from_bytes([9; 16]), 1)?
+        l.fill.heard = 0
+        for mark in 1u8..=2 {
+            f.open.push(spec_t_tx_with_sig(who(3), [Step { program: who(70), accounts: [(who(60), false, false), (who(4), false, true)], data: [] }], who(99), mark))
+            f.costs(who(3), 0)
+            l.receive(f.shut())
+            if mark == 1 { l.receive(f.shut()) }
+            f.serves(mut l, true)
+        }
+        assert l.fill.at == 4_064 && l.fill.tried == 1 && l.fill.hung == (if counts { 0 } else { 1 }) && l.fill.fine == (if counts { 2 } else { 1 })
+        assert l.bank.store.sure(who(4)) == counts && l.bank.store.only_stake(l.bank.store.place(who(60)))
+    }
+}
+
 test "when an epoch has begun the chain pays rewards, and the history of all stakes has one more in front" {
     let rewards = Vec.zeroed_u8(81)
     rewards.put_u64_le(72, 7)
@@ -357,6 +378,37 @@ test "an engine that starts when everybody has been paid is certain of it, and s
     let .Some(hand) = second.hand_over() else { assert false; return }
     l.take_over(mut hand)
     assert sure_of_stakes(l) == 3 && l.bank.store.balance(who(60)) == 2 * SOL && l.bank.store.paying.over == 4_072 && l.bank.store.paying.parts == 6
+}
+
+test "if the chain still pays though we took it to be over, only its own word ends it" {
+    let f = Fake.new(4_300, [(who(1), 500 * SOL), (who(2), 20 * SOL)])
+    staked(mut f, 1)
+    refuses(mut f)
+    f.others.put(REWARDS, paying(237, true, 7))
+    f.others.put(SLOT_HISTORY, slots_up_to(4_300, []))
+    let l = second_live(EPOCH_WORLD, std.crypto.SipKey.from_bytes([9; 16]), 1)?
+    l.fill.heard = 0
+    names_stake(mut f, 1)
+    for _ in 4_301u64..=4_310 { l.receive(f.shut()) }
+    f.serves(mut l, true)
+    assert l.fill.at == 4_310 && l.bank.store.paying.over == 4_301 && l.bank.store.paying.on() == .Some(false)
+    // It is none of what we think, but it is what the chain says.
+    f.others.put(REWARDS, paying(250, true, 8))
+    f.at = 4_310
+    f.sends(who(1), who(3), SOL, 2, false)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.at == 4_311 && l.bank.store.paying.over == 0 && l.bank.store.paying.on() is .None && noted(l, "the chain still pays in slot 4310, and we took it to be over since slot 4301") == 1
+    stakes(mut f, who(2), 3, true)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.at == 4_312 && l.fill.shaky + l.fill.shaky_failed == 1 && !l.bank.store.sure(who(1))
+    f.others.put(REWARDS, paying(250, false, 9))
+    f.at = 4_312
+    f.sends(who(1), who(4), SOL, 4, false)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.at == 4_313 && l.bank.store.paying.over == 4_312 && l.bank.store.sure(REWARDS)
 }
 
 test "a program that asks how the paying goes on is in doubt as long as nobody knows" {
