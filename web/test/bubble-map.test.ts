@@ -7,6 +7,7 @@ import { besides, fit, keep, lay, type Map2D, radius } from "../src/lib/forensic
 import { holdingOf } from "../src/lib/forensics/holdings.ts";
 import { MAYHEM_AGENT, MAYHEM_NAME, whoIs } from "../src/lib/forensics/known.ts";
 import { asReport, bundledOf, isNew, newOnes, standingOf } from "../src/lib/forensics/report.ts";
+import type { Stranger } from "../src/lib/forensics/strangers.ts";
 import { bandsOf, momentAt, momentSays, pastOf, placeAt, sharesAt } from "../src/lib/forensics/time.ts";
 import { didSays, how, isEmpty, line, part, rest, tell, verdict, why } from "../src/lib/forensics/words.ts";
 import { KNOWN_FUNDERS } from "../src/lib/forensics-read.ts";
@@ -186,6 +187,19 @@ test("a bundle in which only one is a person proves nothing about anybody", () =
   // One that only got coins has bundled nothing itself.
   const [group] = see({ groups: [bundle], transfers }, holders).groups;
   assert.deepEqual([group.wallets.length, group.buyers, line(group)], [3, 2, "2 wallets bundled 10%"]);
+});
+
+test("the creator of a coin is never taken for a service, no matter how many wallets it has paid", () => {
+  const sent = [1, 2, 3].map((to) => ({ from: MAKER, to: W(to), coins: 100_000, times: 1, at: LAUNCH + 60, signature: TX(to) }));
+  const paid = [4, 5].map((to) => funded(to, MAKER, { children: 400 }));
+  const holders = [has(MAKER, 400_000), ...[1, 2, 3, 4, 5].map((who) => has(who, 90_000))];
+  const by = (what: Stranger, some: Record<string, unknown> = {}) => judge(readBooks(page({ transfers: sent, funders: paid, ...some }))!, holders, true, new Map([[MAKER, what]]));
+  const { groups, places, makerHeld } = by("service");
+  assert.deepEqual([groups.map(({ wallets, maker }) => [wallets.length, maker]), places, makerHeld], [[[6, true]], [], 40]);
+  assert.equal(standingOf(by("unknown")).top1, 40);
+  // A program that made it has no friends, and whoever has started thousands ties nobody by that alone.
+  assert.deepEqual([by("program").groups, by("program").places[0].kind], [[], "program"]);
+  assert.deepEqual(by("service", { funders: [4, 5].map((to) => funded(to, MAKER, { children: 4_000, hub: 1 })) }).groups.map(({ wallets }) => wallets.length), [4]);
 });
 
 test("what nobody knows of a wallet is a dash and never 0 %", () => {

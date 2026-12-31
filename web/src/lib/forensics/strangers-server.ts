@@ -62,7 +62,7 @@ export async function strangersIn(books: Books, holdings: readonly Holding[]): P
   const ties = (address: string) => partners.get(address) ?? 0;
   const suspects = [...new Set([...seats.filter(isPerson).slice(0, LARGEST), ...[...partners.keys()].sort((a, b) => ties(b) - ties(a))])].slice(0, READ);
   const purses = await bloodGetMultipleAccounts(suspects, "once").then(({ value }) => new Map(suspects.map((one, i) => [one, value[i]?.lamports ?? 0])), () => new Map<string, number>());
-  const asked = suspects.filter((one) => ties(one) >= SEVERAL || (purses.get(one) ?? 0) >= RICH).sort((a, b) => ties(b) - ties(a)).slice(0, LOOKED_UP);
+  const asked = suspects.filter((one) => one !== books.maker && (ties(one) >= SEVERAL || (purses.get(one) ?? 0) >= RICH)).sort((a, b) => ties(b) - ties(a)).slice(0, LOOKED_UP);
   const answers = await Promise.all(asked.map((one) => inTime(lookUp(one), PATIENCE_MS, null)));
   asked.forEach((one, i) => {
     const what = strangerBy(answers[i], purses.get(one) ?? 0, ties(one));

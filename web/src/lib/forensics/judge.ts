@@ -153,9 +153,11 @@ export function partnersIn(books: Books, isPerson: (address: string) => boolean)
 }
 
 /** The picture out of the engine's books and the holders' accounts. `exact`: whoever is not among these has nothing. The `strangers` tie nobody:
- *  what went through the till of a program or the purse of an exchange came from somebody else. */
-export function judge(books: Books, holdings: readonly Holding[], exact = false, strangers: ReadonlyMap<string, Stranger> = new Map()): Picture {
+ *  what went through the till of a program or the purse of an exchange came from somebody else. The creator of the coin is never one of them,
+ *  no matter how many wallets it has paid, unless a program made it. */
+export function judge(books: Books, holdings: readonly Holding[], exact = false, others: ReadonlyMap<string, Stranger> = new Map()): Picture {
   const { supply } = books;
+  const strangers = new Map([...others].filter(([address, what]) => address !== books.maker || what === "program"));
   const percent = (coins: number) => (coins / supply) * 100;
   const places = new Map(holdings.flatMap((one) => {
     const stranger = strangers.get(one.address);
@@ -239,7 +241,7 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
   for (const wallet of new Set([...holds.keys(), ...members, ...traders.keys()])) {
     if (!isPerson(wallet)) continue;
     let at = payer.get(wallet);
-    for (let step = 0; at && step < 3 && isPurse(at, at.funder) && isPerson(at.funder); step++) {
+    for (let step = 0; at && step < 3 && (isPurse(at, at.funder) || (at.funder === books.maker && !at.hub)) && isPerson(at.funder); step++) {
       paidFor.set(at.funder, (paidFor.get(at.funder) ?? new Set()).add(wallet));
       at = payer.get(at.funder);
     }
