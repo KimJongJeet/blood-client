@@ -25,6 +25,13 @@ export function newOnes({ bubbles, launch }: Picture): { wallets: string[]; held
   return known.length ? { wallets: them.map(({ address }) => address), held: them.reduce((sum, { held }) => sum + (held ?? 0), 0) } : null;
 }
 
+/** What was bought in bundles, at the launch and ever since, by how many, and what these have now. Zero if nobody did, and null if nobody can tell. */
+export function bundledOf({ groups, searched }: Picture): { wallets: number; took: number; held: number } | null {
+  const proven = groups.filter((group) => group.proven);
+  const all = (of: (group: Group) => number) => proven.reduce((sum, group) => sum + of(group), 0);
+  return proven.length || searched ? { wallets: all(({ wallets }) => wallets.length), took: all(({ took }) => took), held: all(({ held }) => held) } : null;
+}
+
 /** Whoever bought within so many slots of the coin's own one was there before anybody could have seen it. The engine counts them the same way. */
 export const AT_ONCE = 4;
 
@@ -58,7 +65,7 @@ export function asReport(picture: Picture): ForensicsReport {
 
   const got = new Map<string, number>();
   for (const { to, tie, coins } of links) if (tie === "coins") got.set(to, (got.get(to) ?? 0) + (coins ?? 0));
-  const together = bubbles.filter(({ took }) => took > 0);
+  const together = bubbles.filter(({ took, group }) => took > 0 && group);
   const atLaunch = together.filter((one) => groupOf(one)?.launch);
   const later = together.filter((one) => !groupOf(one)?.launch);
   const hidden = bubbles.filter(({ address, took }) => took === 0 && got.has(address));

@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { elsewhere } from "@/lib/block";
 import type { Group, Picture } from "@/lib/forensics/judge";
 import { whoIs } from "@/lib/forensics/known";
-import { LIMITS, newOnes, standingOf } from "@/lib/forensics/report";
+import { bundledOf, LIMITS, newOnes, standingOf } from "@/lib/forensics/report";
 import { usePicture } from "@/lib/forensics/use";
 import { EMPTY, how, isEmpty, isGone, line, part, rest, wallets } from "@/lib/forensics/words";
 import { hasLeft } from "@/lib/left-curve";
@@ -145,9 +145,7 @@ function Figures({ market, safety, picture }: { market: Market | null; safety: S
   const maker = standing?.maker ?? safety?.devPct ?? null;
   const snipers = standing ? standing.snipers : (market?.snipers ?? safety?.snipersPct ?? null);
   const payer = picture?.origin.map(({ address }) => whoIs(address)).find(Boolean) ?? null;
-  const found = picture?.verdict ?? null;
-  // Whoever got the coins from those who bundled holds them for them.
-  const left = found && found.held + found.passed;
+  const bundled = picture && bundledOf(picture);
   const groups = picture?.groups ?? [];
   // Where nobody looked for bundles, finding no group does not mean that there is none.
   const linked = groups.length || picture?.searched ? groups.reduce((sum, { held }) => sum + held, 0) : null;
@@ -166,11 +164,11 @@ function Figures({ market, safety, picture }: { market: Market | null; safety: S
       <Figure name="Snipers" value={part(snipers)} ink={tone(snipers, LIMITS.snipers)} says="What those who bought in the first moments still hold" />
       <Figure
         name="Bundled"
-        value={found ? part(found.took) : picture?.searched ? "0%" : "-"}
-        ink={found ? "text-white" : picture?.searched ? "text-up" : "text-white/35"}
-        more={left !== null ? `holds ${rest(left)}` : picture?.searched ? "nobody" : "-"}
-        moreInk={left !== null ? tone(left, LIMITS.left) : undefined}
-        says={found ? `${wallets(found.wallets)} bundled ${part(found.took)} at the launch, and this is what they hold of it now` : "Bought together at the launch"}
+        value={part(bundled?.took)}
+        ink={bundled ? (bundled.wallets ? "text-white" : "text-up") : "text-white/35"}
+        more={bundled ? (bundled.wallets ? `holds ${rest(bundled.held)}` : "nobody") : "-"}
+        moreInk={bundled?.wallets ? tone(bundled.held, LIMITS.left) : undefined}
+        says={bundled?.wallets ? `${wallets(bundled.wallets)} bundled ${part(bundled.took)}, and this is what they hold now` : "Bought in one transaction or in one bundle"}
       />
       <Figure name="Linked" value={rest(linked)} ink={tone(linked, LIMITS.linked)} more={linked === null ? "-" : `${groups.length} ${groups.length === 1 ? "group" : "groups"}`} says="What all wallets hold that belong together" />
       <Figure name="New wallets" value={rest(fresh?.held ?? null)} ink={tone(fresh?.held ?? null, LIMITS.fresh)} more={fresh ? wallets(fresh.wallets.length) : "-"} says="Holders that got their first SOL less than a day before they bought" />

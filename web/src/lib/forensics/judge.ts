@@ -343,9 +343,9 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
       proofs: [...proofs.values()].sort((a, b) => (a.at ?? 0) - (b.at ?? 0)),
     };
   });
-  // What two wallets with a crumb each do to one another is nobody's business.
+  // What two wallets with a crumb each do to one another is nobody's business, not even if a bot lands its small trades in one bundle.
   const weight = (group: Group) => Math.max(group.took, group.held, ...group.wallets.map(peakOf));
-  const worth = groups.filter((group) => group.proven || group.held >= CRUMB * 2 || weight(group) >= 1);
+  const worth = groups.filter((group) => (group.proven ? group.launch || Math.max(weight(group), group.sent.share) >= CRUMB : group.held >= CRUMB * 2 || weight(group) >= 1));
   groups.length = 0;
   groups.push(...worth.sort((a, b) => weight(b) - weight(a) || (a.id < b.id ? -1 : 1)));
   const inks = { true: [...PROVEN], false: [...LINKED] };

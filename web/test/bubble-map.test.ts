@@ -6,7 +6,7 @@ import { type Holding, judge, type Picture } from "../src/lib/forensics/judge.ts
 import { besides, fit, keep, lay, type Map2D, radius } from "../src/lib/forensics/lay.ts";
 import { holdingOf } from "../src/lib/forensics/holdings.ts";
 import { MAYHEM_AGENT, MAYHEM_NAME, whoIs } from "../src/lib/forensics/known.ts";
-import { asReport, isNew, newOnes, standingOf } from "../src/lib/forensics/report.ts";
+import { asReport, bundledOf, isNew, newOnes, standingOf } from "../src/lib/forensics/report.ts";
 import { bandsOf, momentAt, momentSays, pastOf, placeAt, sharesAt } from "../src/lib/forensics/time.ts";
 import { didSays, how, isEmpty, line, part, rest, tell, verdict, why } from "../src/lib/forensics/words.ts";
 import { KNOWN_FUNDERS } from "../src/lib/forensics-read.ts";
@@ -213,6 +213,22 @@ test("the sentence says how much was bundled, by how many, for how much, and wha
   assert.equal(says(see({ transfers: many(MAKER, 13) }, holders(13))), "The creator sent 26% to 13 wallets. Together they hold 28.3%.");
   assert.equal(says(see({ transfers: many(W(1), 13), groups: later }, [...holders(13), has(2, 3_000)])), "One wallet sent 26% to 13 wallets. Together they hold 27.6%.");
   assert.equal(says(see({ transfers: many(MAKER, 12) }, holders(12))), "Nobody bundled the launch. 13 wallets in 1 group belong together. They hold 26.2%.");
+});
+
+test("all bundles count, at the launch and later, but not the small change of a bot, and without any it is nobody or not known", () => {
+  const later = { slot: BORN + 900, at: LAUNCH + 360 };
+  const [first, second] = [together("tx", 1, [1], [[1, 80_000, 3, 0], [2, 40_000, 1, 0]]), together("bundle", 2, [2, 3], [[4, 30_000, 1, 0], [5, 30_000, 1, 1]], later)];
+  const dust = (some: Record<string, unknown>) => together("bundle", 3, [4, 5], [[7, 200, 0.01, 0], [8, 100, 0.01, 1]], some);
+  const holders = [has(1, 31_000), has(4, 5_000), has(9, 50_000)];
+  const old = { seen: { tx: 1, bundle: 0, slot: 1 } };
+  assert.deepEqual(bundledOf(see({ groups: [first, second] }, holders)), { wallets: 4, took: 18, held: 3.6 });
+  assert.deepEqual(bundledOf(see({ ...old, groups: [second] }, holders)), { wallets: 2, took: 6, held: 0.5 });
+  assert.deepEqual([bundledOf(see({}, holders)), bundledOf(see(old, holders))], [{ wallets: 0, took: 0, held: 0 }, null]);
+  // Somebody with a crumb that it bundled later is a holder like the others. At the launch nobody could say "nobody" any more.
+  const picture = see({ groups: [dust(later)] }, [...holders, has(7, 200)]);
+  assert.deepEqual([picture.groups.length, picture.links.length, picture.bubbles.find(({ address }) => address === W(7))?.group], [0, 0, null]);
+  assert.deepEqual(asReport(picture).nodes.flatMap(({ roles }) => roles), []);
+  assert.equal(see({ groups: [dust({})] }, holders).verdict?.wallets, 2);
 });
 
 test("a group says first how much it is about, and one that splits its coins is told apart from two that pass them to and fro", () => {
