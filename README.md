@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://bloodclient.app/verify"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fbloodclient.app%2Fapi%2Flive&query=%24.passed&label=blocks%20verified&color=d3202b&labelColor=111111" alt="Blocks verified since the node's last start"></a>
   <a href="https://bloodclient.app/nodes"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fbloodclient.app%2Fapi%2Flive&query=%24.nodes&label=nodes%20seen&color=d3202b&labelColor=111111" alt="Solana nodes seen"></a>
-  <img src="https://img.shields.io/badge/core-Blood%200.0.23%20%2B%20Rust-d3202b?labelColor=111111" alt="Written in Blood 0.0.23 and Rust">
+  <img src="https://img.shields.io/badge/written%20in-Blood%200.0.23-d3202b?labelColor=111111" alt="Written in Blood 0.0.23">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-d3202b?labelColor=111111" alt="MIT license"></a>
 </p>
 
@@ -20,7 +20,7 @@
 
 # Blood Client
 
-A Solana client written in [Blood](https://github.com/anomalyco/blood) and Rust. It reads every block from the network itself and checks it, keeps the accounts, runs the transactions, and serves a site, a screener and an RPC from that.
+A Solana client written in [Blood](https://github.com/anomalyco/blood). It reads every block from the network itself and checks it, keeps the accounts, runs the transactions, and serves a site, a screener and an RPC from that. The node and the engine, which read, check and run every block, are Blood from the first line to the last.
 
 No RPC provider, no indexer and no price API stands behind any of it. Blocks, accounts and prices come from Solana's own peer-to-peer network. Only the MEV Shield needs somebody else: Jito.
 
