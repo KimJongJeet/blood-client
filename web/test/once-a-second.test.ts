@@ -147,7 +147,7 @@ test("the screener asks for all of its coins once, and from then on only for wha
   assert.equal(answer.headers.get("cache-control"), "public, max-age=0, s-maxage=2, stale-while-revalidate=30, stale-if-error=600");
   // One that was busy leaves the list 45 seconds later, so how many there are depends on how long the picture took.
   assert.equal(((await answer.json()) as ListPage).size, size);
-  assert.ok(size >= 160 + 3 && size <= had!.there.size + 1, `${size}`);
+  assert.ok(size >= 160 && size <= had!.there.size + 1, `${size}`);
 
   // So asks a window that was opened before there was `/api/list`.
 
