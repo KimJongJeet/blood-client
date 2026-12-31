@@ -267,7 +267,7 @@ test("a launch with a wallet that signs the long kind: one question, one transac
   assert.equal(out!.mint, mintIn(sent[0]));
   assert.ok(both(sent[0]));
   assert.deepEqual(posted.map(({ path }) => path), ["/shelf/picture", "/shelf/coin"]);
-  assert.deepEqual(posted[1].body, { name: TEXT.name, symbol: TEXT.symbol, description: "A coin.", image: `https://node.bloodclient.app/i/${"0".repeat(40)}.png`, website: "", twitter: "https://x.com/coin", telegram: "" });
+  assert.deepEqual(posted[1].body, { mint: out!.mint, name: TEXT.name, symbol: TEXT.symbol, description: "A coin.", image: `https://node.bloodclient.app/i/${"0".repeat(40)}.png`, website: "", twitter: "https://x.com/coin", telegram: "" });
   // What it used in the trial, and room for the checks of the wallet.
   assert.ok(Buffer.from(sent[0].message.serialize()).includes(Buffer.from(new Uint32Array([500_000]).buffer)));
 });
@@ -319,17 +319,51 @@ test("another try takes up what the last one has left with our server", async ()
 
   const same = await launched({ versions: [1], form, signs: says(true, false, false), more: [{}, {}] });
   assert.deepEqual(same.tries.map(({ error }) => error?.message), ["You said no in your wallet.", undefined, undefined]);
-  assert.deepEqual(paths(same.posted), ["/shelf/picture", "/shelf/coin", "/pad/wallet", "/pad/wallet", "/pad/wallet"]);
+  assert.deepEqual(paths(same.posted), ["/shelf/picture", "/shelf/coin", "/pad/wallet", "/pad/wallet", "/shelf/coin", "/pad/wallet"]);
   const [first, second, third] = mints(same.posted);
   assert.equal(first, second, "the wallet that is there already is taken");
   assert.deepEqual(same.sent.map(mintIn), [second, third]);
   assert.notEqual(second, third, "a coin that was sent has its address for itself");
 
-  // Another name is another text, and another choice for the fees another wallet. The picture stays.
+  // The text says which coin it is for, so another coin brings it again.
+  assert.deepEqual(same.posted.filter(({ path }) => path === "/shelf/coin").map(({ body }) => (body as { mint: string }).mint), [first, third]);
+
+  // Another name is another text, and another choice for the fees another wallet and another coin. The picture stays.
   const other = await launched({ versions: [1], form, signs: says(true, true, false), more: [{ name: "Another" }, { fees: "burn", burn: BLOOD }] });
-  assert.deepEqual(paths(other.posted), ["/shelf/picture", "/shelf/coin", "/pad/wallet", "/shelf/coin", "/pad/wallet", "/pad/wallet"]);
+  assert.deepEqual(paths(other.posted), ["/shelf/picture", "/shelf/coin", "/pad/wallet", "/shelf/coin", "/pad/wallet", "/shelf/coin", "/pad/wallet"]);
   const [one, two, three] = mints(other.posted);
   assert.deepEqual([one === two, two === three], [true, false]);
+});
+
+test("what was handed in is not sent again for ten minutes, and after that it is", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_798_700_000_000 });
+  const { keepFiles } = (await import(`${new URL("../src/lib/pad/files.ts", import.meta.url).href}?copy=files`)) as typeof import("../src/lib/pad/files.ts");
+  const sent: string[] = [];
+  let refuses = false;
+  t.mock.method(globalThis, "fetch", (async (url: string) => {
+    const what = url.slice(url.lastIndexOf("/") + 1);
+    sent.push(what);
+    if (what === "picture") return Response.json({ picture: "https://node.bloodclient.app/i/a.png" });
+    return refuses ? Response.json({ error: "The picture has to be uploaded here first." }, { status: 400 }) : Response.json({ uri: TEXT.uri });
+  }) as typeof fetch);
+  const form: LaunchForm = { name: "a", symbol: "b", description: "", website: "", x: "", telegram: "", picture: new File(["a"], "a.png"), sol: 0, pair: SOL, fees: "creator", burn: null };
+  const now = async (mint = "one") => {
+    sent.length = 0;
+    const where = await keepFiles(form, mint).catch((error: Error) => error.message);
+    return [where, ...sent];
+  };
+  assert.deepEqual(await now(), [TEXT.uri, "picture", "coin"]);
+  assert.deepEqual(await now(), [TEXT.uri]);
+  t.mock.timers.setTime(1_798_700_000_000 + 599_000);
+  assert.deepEqual(await now(), [TEXT.uri]);
+  assert.deepEqual(await now("two"), [TEXT.uri, "coin"], "another coin");
+  t.mock.timers.setTime(1_798_700_000_000 + 600_000);
+  assert.deepEqual(await now(), [TEXT.uri, "picture", "coin"]);
+  // Our server may have lost the picture. Then the next try brings everything.
+  refuses = true;
+  assert.deepEqual(await now("three"), ["The picture has to be uploaded here first.", "coin"]);
+  refuses = false;
+  assert.deepEqual(await now("three"), [TEXT.uri, "picture", "coin"]);
 });
 
 test("a wallet may add checks of its own: the coin signs what comes back", async () => {

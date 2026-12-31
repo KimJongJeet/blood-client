@@ -44,10 +44,10 @@ export async function launch(form: LaunchForm, tell: (step: "signing" | "sending
     const paper = { user: new PublicKey(address), large: signsLarge(), adds: !instant, tables: await readTables(), price: priceNow() };
     const memo = fees === "creator" ? null : ["blood:pad", fees, ...(burn ? [burn] : [])].join(" ");
     const wish = { form, mint: key.publicKey, memo, paper };
-    // What our server gets, it keeps for good. So it gets nothing before a launch of the same length has shown that this wallet
-    // signs it and can pay for it. There the launcher stands in for the coin's wallet, and nothing of it is signed.
+    // Our server gets nothing before a launch of the same length has shown that this wallet signs it and can pay for it. There the
+    // launcher stands in for the coin's wallet, and nothing of it is signed.
     await prepare({ ...wish, uri: ANY_TEXT, rest: address });
-    const uri = await keepFiles(form);
+    const uri = await keepFiles(form, mint);
     const rest = fees === "creator" ? address : await walletFor({ mint, pair, fees, burn });
     const ready = await prepare({ ...wish, uri, rest });
     if (wallet.get().address !== address) throw new Said("Another wallet was chosen in the meantime. Try again.");
