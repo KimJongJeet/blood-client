@@ -196,7 +196,8 @@ pub fn Key.native(k: Key) -> bool {
 pub fn Transaction.settle_terms(t: Transaction, raw: [u8]) -> Result<Terms, Refusal> {
     if t.kind == 2 {
         if !good_heap(t.terms.heap) { return .Err(MALFORMED) }
-        if t.terms.loaded == 0 { return .Err(BAD_LIMIT) }
+        // One that does not say how much it may load may load nothing, and only the older kinds are turned away for that. Solana takes this one into a block:
+        // it pays, its nonce is used up, and it fails before anything of it has run (`LOADED_TOO_MUCH`).
         return .Ok(Terms { units: less(t.terms.units, UNITS_MOST), loaded: less(t.terms.loaded, LOADED_MOST), ..t.terms })
     }
     let heap: Option<u64> = .None

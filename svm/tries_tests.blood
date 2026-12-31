@@ -458,6 +458,60 @@ test "a validator who takes out what his account has got leaves nobody in doubt,
     }
 }
 
+test "one of the youngest kind that does not say how much it may load pays, uses up its nonce, and leaves nobody in doubt" {
+    // The program gives half of what the first account has to the second one. So whatever is in doubt of the first one is in doubt of both after it.
+    let gives = [
+        word(0x79, 6, 1, 80, 0), word(0xbf, 7, 6, 0, 0), word(0x77, 7, 0, 0, 1), word(0x1f, 6, 7, 0, 0), word(0x7b, 1, 6, 80, 0),
+        word(0x79, 8, 1, 10_416, 0), word(0x0f, 8, 7, 0, 0), word(0x7b, 1, 8, 10_416, 0), word(0xb7, 0, 0, 0, 0), LEAVE,
+    ]
+    // It says how many units it wants, and either nothing of what it may load or that this is nothing. The third one may load enough, and goes through.
+    let cases: [(u32, Vec<u32>, bool); 3] = [(4, [200_000], false), (12, [200_000, 0], false), (12, [200_000, 1_000_000], true)]
+    for (settings, values, goes) in cases {
+        let f = Fake.new(100, [(who(1), 50 * SOL), (who(3), 30 * SOL), (who(4), SOL)])
+        f.others.put(who(70), Account { owner: SECOND_LOADER, lamports: SOL, data: trace_build_v3_elf(gives), executable: true })
+        f.others.put(who(20), of_program(who(70), 10 * SOL, 0))
+        f.others.put(who(21), of_program(who(70), SOL, 0))
+        // Wallet 1 has a nonce account, and the transaction is good for as long as that says so.
+        let nonce: Vec<u8> = [1, 0, 0, 0, 1, 0, 0, 0]
+        nonce.push_bytes(who(1).bytes)
+        nonce.push_bytes(durable(who(90)).bytes)
+        nonce.push_u64_le(5_000)
+        f.others.put(who(40), Account { owner: SYSTEM, lamports: 1_500_000, data: move nonce, executable: false })
+        let l = fake_live()?
+        let names = [who(1), who(40), who(20), who(21), who(4), BLOCKHASHES, SYSTEM, who(70)]
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_bytes([0x81, 1, 0, 3])
+        out.push_u32_le(settings)
+        out.push_bytes(durable(who(90)).bytes)
+        out.push_bytes([3, 8])
+        for one in names { out.push_bytes(one.bytes) }
+        for one in values { out.push_u32_le(one) }
+        // It uses up the nonce, calls the program, and gives wallet 4 one SOL.
+        out.push_bytes([6, 3, 4, 0, 7, 2, 0, 0, 6, 2, 12, 0])
+        out.push_bytes([1, 5, 0, 4, 0, 0, 0, 2, 3, 0, 4])
+        out.push_bytes([2, 0, 0, 0])
+        out.push_u64_le(SOL)
+        for _ in 0..64 { out.push_byte(1) }
+        f.open.push(out.into_vec())
+        f.costs(who(1), 0)
+        if goes { f.moves(who(1), 0, SOL); f.moves(who(4), SOL, 0) }
+        f.calls(who(20), who(21), 2)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        assert l.fill.at == 101 && l.fill.unknown + l.fill.odd + l.fill.hung + l.fill.shaky + l.fill.shaky_failed == 0
+        assert l.fill.failed == (if goes { 0 } else { 1 }) && l.fill.fine == (if goes { 2 } else { 1 })
+        for one in [who(1), who(3), who(4), who(20), who(21), who(40)] { assert l.bank.store.sure(one) }
+        for one in [who(1), who(3), who(4)] { assert l.bank.store.balance(one) == f.has(101, one) }
+        assert l.bank.store.balance(who(20)) == (if goes { 5 * SOL / 2 } else { 5 * SOL })
+        // The nonce is another one either way: the one that the last block before this one makes.
+        let .Some(after) = l.bank.store.account(who(40)) else { assert false; return }
+        assert key_at(after.data, 40) == durable(Key { bytes: [100; 32] }) && after.lamports == 1_500_000
+        // A second run is as sure as the first one.
+        let .Some(hand) = f.over_again()? else { assert false; return }
+        assert hand.at == 101 && hand.store.sure(who(20)) && hand.store.sure(who(40)) && hand.store.balance(who(1)) == f.has(101, who(1))
+    }
+}
+
 test "of a vote account that was read late only the votes are in doubt, unless somebody has done more than to vote since" {
     for votes in [true, false] {
         let (f, l) = with_voter([word(0xb7, 0, 0, 0, 0), LEAVE])?
