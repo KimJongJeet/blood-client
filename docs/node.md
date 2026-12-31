@@ -421,6 +421,7 @@ A row on a tape:
 | [`tap.blood`](../node/tap.blood), [`shm_ring.blood`](../node/shm_ring.blood) | Whole blocks for the state server, over HTTP or through shared memory |
 | [`dig.blood`](../node/dig.blood), [`dig_main.blood`](../node/dig_main.blood) | A program of its own that asks other validators for old blocks |
 | [`shelf.blood`](../node/shelf.blood), [`shelf_main.blood`](../node/shelf_main.blood) | A server of its own that keeps the pictures and texts of the launchpad's coins |
+| [`shelf_keeper.blood`](../node/shelf_keeper.blood) | Asks the state server which of those coins are out, and lets go what nobody launched with |
 | [`votor.blood`](../node/votor.blood), [`bls12381.blood`](../node/bls12381.blood) | The certificates of Alpenglow and their signatures. Tested, and nothing brings it a live one yet |
 | [`rotor.blood`](../node/rotor.blood) | Alpenglow's way of spreading shreds, reckoned with the round trips we measure |
 | [`watch.blood`](../node/watch.blood) | The time of day |
@@ -429,7 +430,7 @@ A row on a tape:
 | [`package.blood`](../node/package.blood) | Name, version and entry of the package |
 | [`blood.sh`](../node/blood.sh) | Runs `test`, `check`, `lint` and `build` on a copy of the package |
 
-The 253 tests run with `npm test`:
+The 269 tests run with `npm test`:
 
 | File | What it tests |
 |---|---|
@@ -449,7 +450,7 @@ The 253 tests run with `npm test`:
 | [`ws_tests.blood`](../node/ws_tests.blood), [`physics_tests.blood`](../node/physics_tests.blood) | The WebSocket, the page of the last slots |
 | [`pipe_tests.blood`](../node/pipe_tests.blood), [`tap_tests.blood`](../node/tap_tests.blood), [`shm_ring_tests.blood`](../node/shm_ring_tests.blood) | Blocks on their way to the engine and the state server |
 | [`dig_tests.blood`](../node/dig_tests.blood), [`dig_main_tests.blood`](../node/dig_main_tests.blood) | Asking for old blocks |
-| [`shelf_tests.blood`](../node/shelf_tests.blood) | Pictures and texts that come in whole, cut, slowly, too long or many at once |
+| [`shelf_tests.blood`](../node/shelf_tests.blood) | Pictures and texts that come in whole, cut, slowly, too long or many at once, and which of them stay |
 | [`votor_tests.blood`](../node/votor_tests.blood), [`rotor_tests.blood`](../node/rotor_tests.blood) | Alpenglow's certificates and relays |
 | [`main_tests.blood`](../node/main_tests.blood) | The node hears that it is to end |
 | [`watch_tests.blood`](../node/watch_tests.blood) | The clock |

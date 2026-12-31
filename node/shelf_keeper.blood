@@ -1,0 +1,360 @@
+/// The keeper of the shelf. Anybody can hand files in, so they wait for their coin at first. Once a minute the keeper asks
+/// our own node which of these coins are on the chain by now. The files of those stay for good, and what nobody launches
+/// with goes again.
+///
+/// It only says what is to be done. The thread that writes does it, between two files that somebody hands in. So nothing
+/// can go in the very moment in which somebody hands it in again.
+namespace bloodclient.shelf
+
+priv const HOUR_NS: i64 = 3_600_000_000_000
+
+/// So long files wait if there is nothing at the address of their coin, and so long if there is something else.
+priv const NOBODY_NS: i64 = 72 * HOUR_NS
+priv const OTHER_NS: i64 = 720 * HOUR_NS
+
+/// So long they wait in any case, however many there are. Whoever launches has signed by then.
+priv const SURE_NS: i64 = HOUR_NS / 2
+
+/// What a file counts for at least. Without that, there could be any number of small ones.
+priv const FILE_LEAST: u64 = 1_000_000
+
+/// If the node is further behind than this, a coin that it does not know may be out already. This has to be much less than
+/// `SURE_NS`, or the files of a coin could go that has just come out.
+priv const BEHIND_NS: i64 = HOUR_NS / 6
+
+/// So many accounts it can be asked for at once. All that we want to know is at their beginning.
+priv const AT_ONCE: u64 = 100
+priv const ACCOUNT_MAX: u64 = 2048
+
+priv const ROUND_NS: u64 = 60_000_000_000
+priv const ANSWER_NS: u64 = 10_000_000_000
+priv const ANSWER_MAX: u64 = 1 << 24
+
+/// How much the one who writes is asked for at once. Whoever hands something in waits that long.
+priv const CHORES: u64 = 64
+
+/// Something that waits: its path in `new`, its size, and when somebody last handed it in.
+struct Waiting {
+    path: str
+    size: u64
+    since_ns: i64
+}
+
+/// Says which coin a text and its picture are for. That is all in the name of the file.
+@derive(Eq)
+struct Mark {
+    path: str
+    mint: str
+    text: str
+    picture: str
+    since_ns: i64
+}
+
+/// What the chain says about a mark.
+@derive(Copy, Eq)
+enum Word {
+    /// The coin is out, and its link leads to this text for good.
+    Yes
+    /// There is nothing at its address.
+    Nobody
+    /// There is something else.
+    Other
+    /// Nobody knows, or it is so now and can still be changed.
+    Open
+}
+
+/// What the one who writes is asked for.
+enum Chore {
+    /// The files of this mark stay for good.
+    Stay(Mark)
+    /// This goes, unless somebody has handed it in again since then.
+    Go { path: str, since_ns: i64 }
+    /// The chain could be seen.
+    Seen
+}
+
+fn Mark.of(w: Waiting) -> Option<Mark> {
+    if !w.path.starts_with("/c/") { return .None }
+    let name = w.path[3..w.path.len()].clone()
+    let parts = name.split(".")
+    if parts.len() != 4 { return .None }
+    .Some(Mark { path: w.path.clone(), mint: parts[0].clone(), text: parts[1].clone(), picture: "${parts[2]}.${parts[3]}", since_ns: w.since_ns })
+}
+
+/// Everything that waits.
+fn all_waiting(root: str) -> Vec<Waiting> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Waiting> = []
+    for kind in ["c", "m", "i"] {
+        for entry in std.sys.Fs.list("$root/new/$kind")? {
+            let path = "/$kind/${entry.name}"
+            match (try std.sys.Fs.stat("$root/new$path")) {
+                .Ok(found) => out.push(Waiting { path, size: found.len, since_ns: found.modified.ns }),
+                // The one who writes goes on while we look.
+                .Err(why) => if why.kind != .NotFound { fail why },
+            }
+        }
+    }
+    out
+}
+
+/// The question for the accounts of these coins.
+fn question(marks: [Mark]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getMultipleAccounts\",\"params\":[[")
+    for i in 0..marks.len() {
+        if i > 0 { out.push_str(",") }
+        std.json.push_str(mut out, marks[i].mint)
+    }
+    out.push_str("],{\"encoding\":\"base64\",\"commitment\":\"confirmed\",\"dataSlice\":{\"offset\":0,\"length\":$ACCOUNT_MAX}}]}")
+    out.into_str() ?? ""
+}
+
+/// What the answer to that says about each of them, and up to which slot the node knows the chain.
+fn words_of(answer: [u8], marks: [Mark], url: str) -> (Vec<Word>, u64) fails { std.json.Bad } {
+    let result = std.json.Cursor.new(answer).field("result")?
+    let slot = result.field("context")?.field("slot")?.as_u64()?
+    let accounts = result.field("value")?
+    let out: Vec<Word> = []
+    for mark in marks {
+        out.push(if accounts.next_elem()? is .Some(account) { word_of(account, mark, "$url/m/${mark.text}")? } else { .Open })
+    }
+    (out, slot)
+}
+
+priv fn word_of(account: std.json.Cursor, mark: Mark, link: str) -> Word fails { std.json.Bad } {
+    if account.kind()? == .Null { return .Nobody }
+    // The program that makes the coins of pump.fun.
+    if account.field("owner")?.as_str()? != "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" { return .Other }
+    let data = account.field("data")?.index(0)?.as_str()?
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? return .Open
+    let mint = bloodclient.key_from(std.bytes.of_str(mark.mint)) ?? return .Open
+    match link_of(bytes, mint) {
+        .Some((said, for_good)) => if said != link { .Other } else if for_good { .Yes } else { .Open },
+        .None => .Other,
+    }
+}
+
+/// The link that a coin carries in its own account, and whether nobody can change it any more. After the 165 bytes of every
+/// token and one that says what this is, there are parts: two bytes for their kind, two for their length.
+fn link_of(account: [u8], mint: [u8; 32]) -> Option<(str, bool)> {
+    if account.len() < 166 || account[165] != 1 { return .None }
+    let nobody: [u8; 32] = [0; 32]
+    let points_here = false
+    let for_good = true
+    let link = ""
+    let at: u64 = 166
+    while at + 4 <= account.len() {
+        let kind = std.bytes.load_u16_le(account, at)
+        let end = at + 4 + std.bytes.load_u16_le(account, at + 2).to_u64()
+        if end > account.len() { break }
+        let part = account[at + 4..end]
+        at = end
+        // Who may close the coin, who may let it point to another description, and who may change this one.
+        if kind != 3 && kind != 18 && kind != 19 { continue }
+        if part.len() < 32 { return .None }
+        for_good = for_good && part[0..32].eq(nobody)
+        if kind == 3 { continue }
+        if part.len() < 64 || !part[32..64].eq(mint) { return .None }
+        if kind == 18 {
+            points_here = true
+            continue
+        }
+        // The name, the symbol and the link, each with its length in front of it.
+        let from: u64 = 64
+        for _ in 0..3 {
+            if from + 4 > part.len() { return .None }
+            let to = from + 4 + std.bytes.load_u32_le(part, from).to_u64()
+            if to > part.len() { return .None }
+            link = std.text.from_utf8_slice(part[from + 4..to]) ?? ""
+            from = to
+        }
+    }
+    if points_here && !link.is_empty() { .Some((link, for_good)) } else { .None }
+}
+
+/// What is older than this has to go, so that what waits takes no more than `most` bytes. Nothing is, as long as there is
+/// room, and nobody loses the time to sign.
+fn pressed(all: [Waiting], now_ns: i64, most: u64) -> i64 {
+    let ages: Vec<(i64, u64)> = []
+    for w in all { ages.push((w.since_ns, std.num.max(w.size, FILE_LEAST))) }
+    ages.sort_by(|a, b| std.Ord.cmp(b.0, a.0))
+    let sum: u64 = 0
+    for (since_ns, size) in ages {
+        sum += size
+        if sum > most { return std.num.min(since_ns + 1, now_ns - SURE_NS) }
+    }
+    0
+}
+
+/// What is to be done, now that we know what the chain says about every mark.
+fn chores_of(all: [Waiting], marks: [Mark], words: [Word], now_ns: i64, most: u64) -> Vec<Chore> {
+    let out: Vec<Chore> = []
+    let pressed_ns = pressed(all, now_ns, most)
+    // What a mark names stays as long as the mark does.
+    let named: Set<str> = Set.new()
+    for i in 0..marks.len() {
+        let mark = marks[i].clone()
+        let is_over = match words[i] {
+            .Yes | .Open => false,
+            .Nobody => mark.since_ns < std.num.max(pressed_ns, now_ns - NOBODY_NS),
+            .Other => mark.since_ns < std.num.max(pressed_ns, now_ns - OTHER_NS),
+        }
+        if is_over {
+            out.push(.Go { path: mark.path, since_ns: mark.since_ns })
+            continue
+        }
+        named.insert("/m/${mark.text}")
+        named.insert("/i/${mark.picture}")
+        if words[i] == .Yes { out.push(.Stay(mark)) }
+    }
+    for w in all {
+        if Mark.of(w) is .Some(_) || named.contains(w.path) { continue }
+        if w.since_ns < std.num.max(pressed_ns, now_ns - NOBODY_NS) { out.push(.Go { path: w.path.clone(), since_ns: w.since_ns }) }
+    }
+    out
+}
+
+/// Does what the keeper asks for. The one who writes calls this.
+fn Chore.do(c: Chore, root: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    match c {
+        // The picture goes first. So whoever finds a text among those that stay finds its picture there too.
+        .Stay(mark) => {
+            for path in ["/i/${mark.picture}", "/m/${mark.text}"] {
+                match (try std.sys.Fs.rename("$root/new$path", "$root$path")) {
+                    .Ok(_) => (),
+                    // Another coin has the same one, and it is there already.
+                    .Err(why) => if why.kind != .NotFound { fail why },
+                }
+            }
+            std.sys.Fs.remove("$root/new${mark.path}")?
+        },
+        .Go { path, since_ns } => if std.sys.Fs.stat("$root/new$path")?.modified.ns == since_ns { std.sys.Fs.remove("$root/new$path")? },
+        .Seen => {
+            std.sys.Fs.write("$root/new/seen", [])?
+            std.sys.Fs.set_times("$root/new/seen", .Omit, .At { value: std.sys.Clock.wall() })?
+        },
+    }
+}
+
+/// The keeper's end of the lines to the others.
+linear struct Keeper {
+    rules: Rules
+    /// Where our node answers.
+    node: std.sys.SocketAddr
+    jobs: std.sync.Sink<Job>
+    /// Says that a job is done, and closes when all is over.
+    done: std.sync.Channel<bool>
+}
+
+/// Our own node, as far as the keeper asks it.
+service Node {
+    /// The body of its answer.
+    fn ask(node: std.sys.SocketAddr, question: str) -> Vec<u8> fails { std.sys.IoError };
+}
+
+fn Keeper.close(move k: Keeper) {
+    let Keeper { rules: _, node: _, jobs, done } = move k
+    std.sync.Sink.release(move jobs)
+    std.sync.Channel.release(move done)
+}
+
+/// Looks at once and then every minute, or less often if a look takes long.
+fn Keeper.work(move k: Keeper) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let rest_ns = SECOND_NS
+    while k.done.recv_timeout(rest_ns) is .Err(.Timeout) {
+        let began_ns = std.sys.Clock.now()
+        try {
+            provide { Node.Live } { k.order(k.look()?) }
+        } catch {
+            std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("the keeper cannot read what waits ($kind): $path"),
+        }
+        rest_ns = std.num.max(ROUND_NS, 10 * (std.sys.Clock.now() - began_ns))
+    }
+    k.close()
+}
+
+/// Looks at everything that waits, and says what is to be done.
+fn Keeper.look(k: Keeper) -> Vec<Chore> needs { Node, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let all = all_waiting(k.rules.root)?
+    let marks: Vec<Mark> = []
+    for w in all {
+        if Mark.of(w) is .Some(mark) { marks.push(mark) }
+    }
+    let (words, is_seen) = k.ask_about(marks)
+    let chores = chores_of(all, marks, words, std.sys.Clock.wall().ns, k.rules.waiting_max)
+    let stay: u64 = 0
+    for chore in chores {
+        if chore is .Stay(_) { stay += 1 }
+    }
+    if !chores.is_empty() { std.sys.Stdio.eprintln("${all.len()} files wait. $stay coins are out, ${chores.len() - stay} files go") }
+    if is_seen { chores.push(.Seen) }
+    chores
+}
+
+/// Has it done by the one who writes.
+priv fn Keeper.order(k: Keeper, move chores: Vec<Chore>) {
+    let some: Vec<Chore> = []
+    while chores.try_pop() is .Some(chore) {
+        some.push(move chore)
+        if some.len() < CHORES && !chores.is_empty() { continue }
+        // One job at a time. So there is always a place for what somebody hands in.
+        if k.jobs.send(.Chores(std.mem.replace(mut some, []))) is .Err(_) || (try k.done.recv()) is .Err(_) { return }
+    }
+}
+
+/// What the chain says about every mark, and whether it could be seen at all.
+priv fn Keeper.ask_about(k: Keeper, marks: [Mark]) -> (Vec<Word>, bool) needs { Node, std.sys.Clock, std.sys.Stdio } {
+    let words: Vec<Word> = []
+    let is_seen = try {
+        let slot = u64.MAX
+        // One question goes out in any case, because somebody wants to know whether it is answered.
+        while true {
+            let some = marks[words.len()..std.num.min(words.len() + AT_ONCE, marks.len())]
+            let (said, known) = words_of(Node.ask(k.node, question(some))?, some, k.rules.url)?
+            for word in said { words.push(word) }
+            slot = std.num.min(slot, known)
+            if words.len() == marks.len() { break }
+        }
+        let time = std.json.Cursor.new(Node.ask(k.node, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getBlockTime\",\"params\":[$slot]}")?).field("result")?.as_i64()?
+        std.sys.Clock.wall().ns - time * 1_000_000_000 < BEHIND_NS
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("the keeper gets no answer from the node ($kind)")
+            false
+        },
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("the keeper does not understand the node")
+            false
+        },
+    }
+    while words.len() < marks.len() { words.push(.Open) }
+    // What is there is there. But what the node does not see may only be too new for it.
+    if !is_seen {
+        for i in 0..words.len() { if words[i] != .Yes { words[i] = .Open } }
+    }
+    (words, is_seen)
+}
+
+/// The one that answers on this machine.
+priv layer Node.Live: Node needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn ask(node: std.sys.SocketAddr, question: str) -> Vec<u8> fails { std.sys.IoError } {
+        let socket = std.sys.Net.connect(node, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.send(socket, std.bytes.of_str("POST /state/rpc HTTP/1.0\r\nhost: ${node.text()}\r\ncontent-type: application/json\r\ncontent-length: ${question.len()}\r\n\r\n$question"))?
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        std.sys.Poll.register_fd(mut poll, socket.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        let answer = std.bytes.Bytes.new()
+        let until_ns = std.sys.Clock.now() + ANSWER_NS
+        while true {
+            let now_ns = std.sys.Clock.now()
+            if now_ns >= until_ns || answer.len() > ANSWER_MAX { fail std.sys.io(.TimedOut, node.text()) }
+            if std.sys.Poll.wait(mut poll, mut events, .Some(until_ns - now_ns))? == 0 { continue }
+            if std.sys.Net.recv_upto(socket, mut answer, 1 << 18)? == 0 { break }
+        }
+        let end = std.bytes.find(answer, 0, answer.len(), b"\r\n\r\n")
+        if end == answer.len() { fail std.sys.io(.UnexpectedEof, node.text()) }
+        answer.view_range(end + 4, answer.len()).to_vec()
+    }
+}

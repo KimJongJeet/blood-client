@@ -2,13 +2,22 @@
 /// to stand behind Caddy, which says in `X-Blood-Real-Peer` who is asking.
 ///
 ///   node/blood.sh shelf   builds it to ~/.cache/blood-client/bin/shelf
-///   SHELF=<folder>        where the files lie, /data/shelf unless set
+///   SHELF=<folder>        where the files lie, /var/lib/bloodshelf unless set
 ///   PORT=<number>         where it listens on 127.0.0.1, 8098 unless set
+///   NODE=<ip:port>        where our node answers, 127.0.0.1:8090 unless set
 ///   URL=<address>         how it is called from outside, https://node.bloodclient.app unless set
 ///   OPEN=1                it takes files. Without it they can only be read
 ///   LOCAL=1               the page on http://localhost:4725 may hand something in too
 ///
-/// One thread talks with everybody, and another one writes, so nobody who reads has to wait for the disk.
+/// One thread talks with everybody, and another one writes, so nobody who reads has to wait for the disk. The third one is
+/// the keeper (shelf_keeper.blood).
+///
+/// Nobody who launches a coin should ever meet a limit here, and nobody else should be able to keep them from it:
+///   - Who is silent for a minute is cut. Who is only slow is not, for half an hour.
+///   - If there are too many at once, or if they need too much memory, those go whose network has the most of it. After them it
+///     is the slowest, or the ones who have had their memory for the longest time.
+///   - The disk is there for one at a time, and the network that has handed in the least comes first.
+///   - A network can hand in as much in an hour as 300 coins need.
 namespace bloodclient.shelf
 
 priv const SECOND_NS: u64 = 1_000_000_000
@@ -17,19 +26,37 @@ priv const SECOND_NS: u64 = 1_000_000_000
 priv const LISTENER: u64 = 0
 
 priv const HEAD_MAX: u64 = 16_384
-priv const CALLERS_MAX: u64 = 1024
 
-/// How many files may be in memory at once, and how many one address may hand in within a minute.
-const BODIES_MAX: u64 = 16
-const PER_MINUTE: u64 = 60
-
-/// So much of the disk stays free for the node and the state server.
+/// So much of the disk stays free for what else is on it, and so much of it is for files that wait for their coins.
 priv const MIN_FREE: u64 = 100_000_000_000
+priv const WAITING_MAX: u64 = 300_000_000_000
 
-/// How long a request may take, or an answer that does not get on. Every piece of `PACE` bytes that came gives a body
-/// one more second, so only who is slower than that for a whole minute is cut.
+/// So many may be connected at once. Caddy has 28,000 ports to come to us from, and it always has to find a free one.
+priv const PLACES: u64 = 20_000
+
+/// So much memory is for all of them. A line of 1 Gbit/s needs 48 seconds to fill it, and before that nobody has to go for it.
+priv const ROOM: u64 = 6_000_000_000
+
+/// What a connection takes of that if it says nothing.
+const CALLER_LEAST: u64 = 65_536
+
+/// How much of both a network has for sure as long as another one has more. This is enough for the biggest picture.
+const SURE_PLACES: u64 = 64
+const SURE: u64 = 1 << 24
+
+/// How many bytes one network can hand in within an hour. A file counts for `FILE_COST` at least, because the small ones
+/// also need their turn at the disk. The bigger network around it can hand in `AROUND` times as much.
+const PER_HOUR: u64 = 2_400_000_000
+priv const PER_MS: u64 = PER_HOUR / 3_600_000
+const FILE_COST: u64 = 4_000_000
+priv const AROUND: u64 = 8
+
+/// How many files are with the one who writes at once.
+const AWAY_MAX: u64 = 2
+
+/// How long a connection may be silent, and how long all of a body may take.
 const PATIENCE_NS: u64 = 60 * SECOND_NS
-priv const PACE: u64 = 32_768
+const BODY_NS: u64 = 1800 * SECOND_NS
 
 /// How long we go on listening after an answer that could not wait for the end of its body.
 priv const REST_NS: u64 = 10 * SECOND_NS
@@ -38,21 +65,29 @@ priv const REST_NS: u64 = 10 * SECOND_NS
 priv const ENDLESS: u64 = 1 << 60
 
 /// How much is read from a socket or a file at once, and how much of it for one caller before the next one gets a turn.
-priv const PIECE: u64 = 262_144
-priv const TURN: u64 = 4 * PIECE
+const PIECE: u64 = 65_536
+priv const TURN: u64 = 16 * PIECE
 
-/// How much room a disk has. The standard library does not tell.
-extern service Disk {
+/// How much the kernel may keep for one connection on its way out and on its way in. It takes twice as much itself.
+priv const OUT_BUFFER: i32 = 65_536
+priv const IN_BUFFER: i32 = 131_072
+
+/// How many are let in before the others get a turn.
+priv const WELCOME: u64 = 256
+
+/// What the standard library does not pass on: how much room a disk has, and how much the kernel keeps for a socket.
+extern service Kernel {
     fn statvfs(path: std.ffi.CStr, @ptr mut out: [u64]) -> i32 fails { std.os.Errno } = "statvfs";
+    fn setsockopt(socket: i32, level: i32, option: i32, @ptr value: [i32], length: u32) -> i32 fails { std.os.Errno } = "setsockopt";
 }
 
 /// How many bytes can still be written to the disk of a folder, or 0 if it does not say.
-fn free_on(folder: str) -> u64 needs { Disk } {
+fn free_on(folder: str) -> u64 needs { Kernel } {
     provide { std.mem.Arena } {
         // The numbers of `struct statvfs` in glibc: the second is the size of a block, the fifth how many are left for us.
         let out: [u64; 16] = [0; 16]
         try {
-            Disk.statvfs(std.ffi.CStr.from_str(folder)?, mut out)?
+            Kernel.statvfs(std.ffi.CStr.from_str(folder)?, mut out)?
             out[1] * out[4]
         } catch {
             std.os.Errno { .. } => 0,
@@ -61,13 +96,33 @@ fn free_on(folder: str) -> u64 needs { Disk } {
     }
 }
 
+/// Listens on this port. Everybody who comes gets the buffers of the listener.
+fn listen(port: u16) -> std.os.Fd from {} needs { std.sys.Net, Kernel } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 4096 })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let raw = std.os.into_raw(move listener)
+    let is_small = try {
+        // SOL_SOCKET, and then SO_SNDBUF and SO_RCVBUF.
+        for (option, size) in [(7i32, OUT_BUFFER), (8, IN_BUFFER)] { Kernel.setsockopt(raw, 1, option, [size], 4)? }
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    listener = std.os.from_raw(raw)
+    if !is_small { fail std.sys.io(.Invalid, "the buffers of the listener") }
+    listener
+}
+
 @derive(Copy, Eq)
 priv enum Stage {
     /// The head is coming.
     Head
     /// The body is coming. It lies in the inbox between these two places.
     Body { door: Door, from: u64, to: u64 }
-    /// The body is with the thread that writes.
+    /// It is whole and waits for its turn at the disk.
+    Whole { door: Door, from: u64, to: u64 }
+    /// It is with the thread that writes.
     Away
     /// A body that is not wanted is coming, and it is thrown away. The answer goes out after it, because a browser that is
     /// answered while it still sends may take that for a broken connection. Only if the body is too long, or does not say
@@ -81,13 +136,19 @@ priv struct Caller {
     /// Its number. Descriptors are used again, numbers are not.
     number: u64
     stage: Stage = .Head
-    /// When it came, or when it last got on with its answer.
-    since_ns: u64
+    /// When it came, and when our patience ends unless it gets on.
+    came_ns: u64
+    until_ns: u64
+    /// How many bytes it has sent or taken.
+    moved: u64 = 0
+    /// The network that it comes from, the bigger one of the two, and when all is forgotten that this one has handed in.
+    around: str = ""
+    due_ns: u64 = 0
     inbox: std.bytes.Bytes
     outbox: std.bytes.Bytes
     sent: u64 = 0
-    /// What follows the outbox: these bytes of this file.
-    file: str = ""
+    /// What follows the outbox: these bytes of the file with this path.
+    path: str = ""
     at: u64 = 0
     to: u64 = 0
     /// How much of a body that is not wanted is still to come.
@@ -97,63 +158,109 @@ priv struct Caller {
     is_writing: bool = false
 }
 
-/// A body on its way to the disk, and the answer on its way back.
-struct Job {
-    fd: i32
-    number: u64
-    door: Door
-    inbox: std.bytes.Bytes
-    from: u64
-    to: u64
-    more: str
+/// What the thread that writes is asked for.
+enum Job {
+    /// Puts a body on the shelf.
+    Keep { fd: i32, number: u64, door: Door, inbox: std.bytes.Bytes, from: u64, to: u64, more: str }
+    /// Does what the keeper says.
+    Chores(Vec<Chore>)
 }
 
+/// The answer for somebody who has handed something in.
 struct Done {
     fd: i32
     number: u64
     answer: std.bytes.Bytes
 }
 
-/// Our end of the line to the one who writes, and their end.
+/// Our end of the lines to the other two threads, and the end of the one who writes. The keeper's is in shelf_keeper.blood.
 linear struct Line {
     jobs: std.sync.Sink<Job>
     done: std.sync.Channel<Done>
+    keeper: std.sync.Sink<bool>
 }
 
 linear struct Writer {
     rules: Rules
     jobs: std.sync.Channel<Job>
     done: std.sync.Sink<Done>
+    keeper: std.sync.Sink<bool>
 }
 
-fn Line.to_writer(rules: Rules) -> (Line, Writer) {
-    let jobs = std.sync.Channel.new<Job>(BODIES_MAX)
-    let done = std.sync.Channel.new<Done>(BODIES_MAX)
-    let (to_writer, from_writer) = (jobs.sink(), done.sink())
-    (Line { jobs: move to_writer, done: move done }, Writer { rules: rules.clone(), jobs: move jobs, done: move from_writer })
+fn lines(rules: Rules, node: std.sys.SocketAddr) -> (Line, Writer, Keeper) {
+    // The keeper has one job there at a time, so there is always a place for ours.
+    let jobs = std.sync.Channel.new<Job>(AWAY_MAX + 1)
+    let done = std.sync.Channel.new<Done>(AWAY_MAX)
+    let keeper = std.sync.Channel.new<bool>(1)
+    let line = Line { jobs: jobs.sink(), done: move done, keeper: keeper.sink() }
+    let writer_done = line.done.sink()
+    let keeper_jobs = line.jobs.share()
+    (move line, Writer { rules: rules.clone(), jobs: move jobs, done: move writer_done, keeper: keeper.sink() }, Keeper { rules: rules.clone(), node, jobs: move keeper_jobs, done: move keeper })
 }
 
+/// Ends the other two: the keeper at once, and the one who writes after it.
 fn Line.close(move l: Line) {
-    let Line { jobs, done } = move l
+    let Line { jobs, done, keeper } = move l
+    keeper.close()
+    std.sync.Sink.release(move keeper)
     std.sync.Sink.release(move jobs)
     std.sync.Channel.release(move done)
 }
 
 fn Writer.close(move w: Writer) {
-    let Writer { rules: _, jobs, done } = move w
+    let Writer { rules: _, jobs, done, keeper } = move w
     std.sync.Channel.release(move jobs)
     std.sync.Sink.release(move done)
+    std.sync.Sink.release(move keeper)
 }
 
-fn Writer.write(w: Writer, job: Job) needs { std.sys.Fs, std.sys.Stdio } {
-    let answer = keep(job.door, job.inbox.view_range(job.from, job.to), job.more, w.rules)
-    let _ = w.done.send(Done { fd: job.fd, number: job.number, answer: move answer })
+fn Writer.write(w: Writer, move job: Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match move job {
+        .Keep { fd, number, door, inbox, from, to, more } => {
+            let answer = keep(door, inbox.view_range(from, to), more, w.rules)
+            let _ = w.done.send(Done { fd, number, answer: move answer })
+        },
+        .Chores(chores) => {
+            for chore in chores {
+                try { chore.do(w.rules.root)? } catch {
+                    std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("a file cannot be put away ($kind): $path"),
+                }
+            }
+            let _ = w.keeper.try_send(true)
+        },
+    }
 }
 
-/// Writes whatever is asked for until our end of the line is closed.
-priv fn Writer.work(move w: Writer) needs { std.sys.Fs, std.sys.Stdio } {
-    while (try w.jobs.recv()) is .Ok(job) { w.write(job) }
+/// Writes whatever is asked for until nobody can ask any more.
+priv fn Writer.work(move w: Writer) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    while (try w.jobs.recv()) is .Ok(job) { w.write(move job) }
     w.close()
+}
+
+/// How much a network has handed in. It gets less with the time.
+@derive(Copy)
+priv struct Level {
+    bytes: u64
+    at_ns: u64
+}
+
+priv fn Level.now(l: Level, now_ns: u64) -> u64 { l.bytes - std.num.min(l.bytes, (now_ns - l.at_ns) / 1_000_000 * PER_MS) }
+
+/// The networks that an address belongs to: the one that somebody has for himself, and the bigger one around it. With IPv6
+/// that is not one address but 2^64 of them, and whoever has a server often gets 65,536 such networks.
+fn networks_of(who: str) -> (str, str) {
+    let ip = try std.sys.IpAddr.parse(who)
+    let octets: Vec<u8> = match ip {
+        .Ok(.V4(ip)) => ip.octets().to_vec(),
+        .Ok(.V6(ip)) => {
+            let all = ip.octets()
+            // An IPv4 address that is written as one of IPv6.
+            if all[0..12].eq([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]) { all[12..16].to_vec() } else { all[0..8].to_vec() }
+        },
+        .Err(_) => return (who.clone(), ""),
+    }
+    let around = if octets.len() == 4 { 3 } else { 6 }
+    (std.enc.hex_str(octets), std.enc.hex_str(octets[0..around]))
 }
 
 /// Everybody who is connected, by descriptor.
@@ -162,75 +269,138 @@ struct Desk {
     callers: Map<i32, Caller>
     /// How many have ever come.
     came: u64
-    /// How many bodies are with the thread that writes.
+    /// How much memory they count for.
+    held: u64
+    /// Who waits for a turn at the disk, and how many have it. The one whose network has handed in the least is the first.
+    whole: std.BTreeMap<(u64, u64), i32>
     away: u64
-    /// How many files every address has handed in this minute.
-    minute: u64
-    handed_in: std.SecureMap<str, u64>
+    /// What the networks have handed in.
+    levels: std.SecureMap<str, Level>
     swept_ns: u64
 }
 
 fn Desk.new(rules: Rules) -> Desk needs { std.sys.Random } fails { std.sys.IoError } {
-    Desk { rules: rules.clone(), callers: Map.new(), came: 0, away: 0, minute: 0, handed_in: std.SecureMap.new()?, swept_ns: 0 }
+    Desk { rules: rules.clone(), callers: Map.new(), came: 0, held: 0, whole: std.BTreeMap.new(), away: 0, levels: std.SecureMap.new()?, swept_ns: 0 }
+}
+
+/// Puts a connection to the others, and takes it out again.
+priv fn Desk.put(mut d: Desk, fd: i32, move c: Caller) {
+    d.held += c.weight()
+    d.callers.insert(fd, move c)
+}
+
+priv fn Desk.take(mut d: Desk, fd: i32) -> Option<Caller> {
+    let c = d.callers.remove(fd)?
+    d.held -= c.weight()
+    .Some(move c)
 }
 
 /// One round: waits until something happens, but no longer than `wait_ns`, and does what there is to do.
-fn Desk.turn(mut d: Desk, listener: std.os.Fd, mut poll: std.sys.Poller, line: Line, wait_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, Disk } fails { std.sys.IoError } {
+fn Desk.turn(mut d: Desk, listener: std.os.Fd, mut poll: std.sys.Poller, line: Line, wait_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, Kernel } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = []
     // The thread that writes cannot wake us.
     std.sys.Poll.wait(mut poll, mut events, .Some(if d.away > 0 { SECOND_NS / 500 } else { wait_ns }))?
     let now_ns = std.sys.Clock.now()
     for event in events {
-        if event.token.raw == LISTENER { d.welcome(listener, mut poll, now_ns) } else { d.serve(event.token.raw.to_i32(), mut poll, line, now_ns) }
+        if event.token.raw == LISTENER { d.welcome(listener, mut poll, now_ns) } else { d.serve(event.token.raw.to_i32(), mut poll, now_ns) }
     }
     while line.done.try_recv() is .Ok(done) {
         d.away -= 1
         let Done { fd, number, answer } = move done
-        let .Some(c) = d.callers.remove(fd) else { continue }
+        let .Some(c) = d.take(fd) else { continue }
         // It cannot have gone, because nobody listens to it while its body is away. The number is for the day that changes.
         if c.number == number {
-            c.outbox = move answer
-            c.stage = .Answer
-            c.since_ns = now_ns
+            c.reply(move answer, 0, now_ns)
             c.is_writing = true
             std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Writable)) ?? ()
         }
-        d.callers.insert(fd, move c)
-        d.serve(fd, mut poll, line, now_ns)
+        d.put(fd, move c)
+        d.serve(fd, mut poll, now_ns)
     }
+    d.pass_on(line)
+    d.make_room(mut poll, now_ns)
     if now_ns - d.swept_ns < SECOND_NS { return }
     d.swept_ns = now_ns
     for fd in d.callers.keys() {
         let .Some(c) = d.callers.get_view(fd) else { continue }
-        let patience = match c.stage {
-            .Away => continue,
-            .Head | .Body { .. } => PATIENCE_NS + c.inbox.len() / PACE * SECOND_NS,
-            .Answer => PATIENCE_NS,
-            .Rest => if c.sent == 0 { PATIENCE_NS } else { REST_NS },
+        // Who waits for the disk waits for us.
+        if c.stage is .Whole { .. } || c.stage == .Away { continue }
+        if now_ns >= c.until_ns { d.give_up(fd, mut poll, now_ns) }
+    }
+    d.levels.retain(|_, level| level.now(now_ns) > 0)
+}
+
+/// Gives what is whole to the one who writes. The network that has handed in the least comes first, so somebody who hands
+/// in a lot only waits for himself.
+priv fn Desk.pass_on(mut d: Desk, line: Line) {
+    while d.away < AWAY_MAX {
+        let .Some(((_, number), fd)) = d.whole.pop_first() else { return }
+        let .Some(c) = d.take(fd) else { continue }
+        // It may be gone by now, and somebody else has its descriptor.
+        if c.number == number && c.stage is .Whole { door, from, to } {
+            c.stage = .Away
+            d.away += 1
+            let inbox = std.mem.replace(mut c.inbox, std.bytes.Bytes.new())
+            let _ = line.jobs.send(.Keep { fd, number, door, inbox: move inbox, from, to, more: c.more.clone() })
         }
-        if now_ns >= c.since_ns + patience { d.give_up(fd, mut poll, now_ns) }
+        d.put(fd, move c)
+    }
+}
+
+/// If too many are connected, or if they need more memory than there is, this hangs up on some. As long as a network has more
+/// than it has for sure, its own go. After that the two are not the same. A place costs nobody anything, so there the slowest
+/// go. But whoever fills the memory has a fast line. So there it is the ones who have been here for the longest time, and
+/// everybody has as long as it takes to fill all of it.
+priv fn Desk.make_room(mut d: Desk, mut poll: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    let is_crowded = d.callers.len() > d.rules.places
+    if !is_crowded && d.held <= d.rules.room { return }
+    let all: Vec<(str, u64, u64, i32)> = []
+    for fd in d.callers.keys() {
+        let .Some(c) = d.callers.get_view(fd) else { continue }
+        if c.stage == .Away { continue }
+        // How much there is to be said for it, and what it takes of what its network has for sure.
+        let (merit, part) = if is_crowded { (c.pace(now_ns), SURE / SURE_PLACES) } else { (c.came_ns, c.weight()) }
+        all.push((c.around.clone(), merit, part, fd))
+    }
+    all.sort_by(|a, b| if a.0 == b.0 { std.Ord.cmp(b.1, a.1) } else { std.Ord.cmp(a.0, b.0) })
+    // How often its network has that already with everybody who is better. Whose head is not here yet has no network, and is new.
+    let order: Vec<(u64, u64, i32)> = []
+    let (network, used) = ("", 0u64)
+    for (around, merit, part, fd) in all {
+        used = if around == network { used + part } else { part }
+        network = around.clone()
+        order.push((if around.is_empty() { 0 } else { used / SURE }, merit, fd))
+    }
+    order.sort_by(|a, b| if a.0 == b.0 { std.Ord.cmp(a.1, b.1) } else { std.Ord.cmp(b.0, a.0) })
+    for (_, _, fd) in order {
+        // A little more than needed, so that this is not to be done for everybody who comes.
+        if (if is_crowded { d.callers.len() <= d.rules.places / 16 * 15 } else { d.held <= d.rules.room / 16 * 15 }) { return }
+        if d.take(fd) is .Some(_) {
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+            hang_up(fd)
+        }
     }
 }
 
 /// Lets in whoever is waiting.
 priv fn Desk.welcome(mut d: Desk, listener: std.os.Fd, mut poll: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
-    while (try std.sys.Net.accept_nonblocking(listener)) is .Ok(client) {
+    for _ in 0..WELCOME {
+        let .Ok(client) = try std.sys.Net.accept_nonblocking(listener) else { return }
         let fd = std.os.into_raw(move client)
-        let token = std.sys.Token { raw: fd.to_u64() }
-        if d.callers.len() >= CALLERS_MAX || (try std.sys.Poll.register(mut poll, fd, token, std.sys.Interest.of(.Readable))) is .Err(_) {
+        if (try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))) is .Err(_) {
             hang_up(fd)
             continue
         }
         d.came += 1
-        d.callers.insert(fd, Caller { number: d.came, since_ns: now_ns, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new() })
+        d.put(fd, Caller { number: d.came, came_ns: now_ns, until_ns: now_ns + PATIENCE_NS, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new() })
     }
 }
 
 /// Reads or writes as far as the socket allows.
-priv fn Desk.serve(mut d: Desk, fd: i32, mut poll: std.sys.Poller, line: Line, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Disk } {
-    let .Some(c) = d.callers.remove(fd) else { return }
-    if d.go_on(fd, mut c, mut poll, line, now_ns) {
-        d.callers.insert(fd, move c)
+priv fn Desk.serve(mut d: Desk, fd: i32, mut poll: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, Kernel } {
+    let .Some(c) = d.take(fd) else { return }
+    if d.go_on(fd, mut c, mut poll, now_ns) {
+        d.put(fd, move c)
     } else {
         std.sys.Poll.deregister(mut poll, fd) ?? ()
         hang_up(fd)
@@ -239,16 +409,16 @@ priv fn Desk.serve(mut d: Desk, fd: i32, mut poll: std.sys.Poller, line: Line, n
 
 /// Tells somebody who took too long, if there is still something to tell, and hangs up.
 priv fn Desk.give_up(mut d: Desk, fd: i32, mut poll: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    let .Some(c) = d.callers.remove(fd) else { return }
+    let .Some(c) = d.take(fd) else { return }
     if c.stage != .Answer && c.sent == 0 {
         if c.stage != .Rest {
             let missing = if c.stage is .Body { to, .. } { to - c.inbox.len() } else { 0 }
             c.reply(refuse(No { status: "408 Request Timeout", why: "This took too long. Please try again." }, c.more), missing, now_ns)
         }
         c.stage = .Answer
-        c.since_ns = now_ns
+        c.until_ns = now_ns + PATIENCE_NS
         if c.push(fd, d.rules.root, mut poll, now_ns) {
-            d.callers.insert(fd, move c)
+            d.put(fd, move c)
             return
         }
     }
@@ -257,7 +427,7 @@ priv fn Desk.give_up(mut d: Desk, fd: i32, mut poll: std.sys.Poller, now_ns: u64
 }
 
 /// Takes a connection as far as it gets now. False if it is over.
-priv fn Desk.go_on(mut d: Desk, fd: i32, mut c: Caller, mut poll: std.sys.Poller, line: Line, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Disk } {
+priv fn Desk.go_on(mut d: Desk, fd: i32, mut c: Caller, mut poll: std.sys.Poller, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, Kernel } {
     if c.stage == .Head {
         let is_there = c.take_in(fd, HEAD_MAX)
         let end = std.bytes.find(c.inbox, 0, c.inbox.len(), b"\r\n\r\n")
@@ -271,13 +441,13 @@ priv fn Desk.go_on(mut d: Desk, fd: i32, mut c: Caller, mut poll: std.sys.Poller
     }
     if c.stage is .Body { door, from, to } {
         // What comes after the length that was announced is not even read.
-        let is_there = c.take_in(fd, std.num.min(to, c.inbox.len() + TURN))
+        let before = c.inbox.len()
+        let is_there = c.take_in(fd, std.num.min(to, before + TURN))
+        c.got_on(c.inbox.len() - before, now_ns)
         if c.inbox.len() < to { return is_there }
         std.sys.Poll.deregister(mut poll, fd) ?? ()
-        c.stage = .Away
-        d.away += 1
-        let inbox = std.mem.replace(mut c.inbox, std.bytes.Bytes.new())
-        let _ = line.jobs.send(Job { fd, number: c.number, door, inbox: move inbox, from, to, more: c.more.clone() })
+        c.stage = .Whole { door, from, to }
+        d.whole.insert((c.due_ns, c.number), fd)
         return true
     }
     if c.stage == .Rest {
@@ -285,38 +455,41 @@ priv fn Desk.go_on(mut d: Desk, fd: i32, mut c: Caller, mut poll: std.sys.Poller
         let is_there = c.take_in(fd, std.num.min(c.rest, PIECE))
         c.rest -= c.inbox.len()
         if !is_there || c.rest == 0 && c.sent > 0 { return false }
-        if c.rest > 0 {
-            // The same patience as with a body that is wanted.
-            if c.sent == 0 { c.since_ns += c.inbox.len() * SECOND_NS / PACE }
-            return true
-        }
+        // The same patience as with a body that is wanted, as long as there is something to tell.
+        if c.sent == 0 { c.got_on(c.inbox.len(), now_ns) }
+        if c.rest > 0 { return true }
         c.stage = .Answer
-        c.since_ns = now_ns
+        c.until_ns = now_ns + PATIENCE_NS
     }
     if c.stage == .Answer { return c.push(fd, d.rules.root, mut poll, now_ns) }
     true
 }
 
 /// Decides what a request gets, now that its head is there up to `end`.
-priv fn Desk.decide(mut d: Desk, mut c: Caller, end: u64, now_ns: u64) needs { std.sys.Fs, Disk } {
+priv fn Desk.decide(mut d: Desk, mut c: Caller, end: u64, now_ns: u64) needs { std.sys.Clock, std.sys.Fs, Kernel } {
     let from = end + 4
     let head = c.inbox.view_range(0, end)
     let more = readers(head, d.rules)
+    let (a, b) = bloodclient.header(head, b"x-blood-real-peer") ?? (0, 0)
+    let (own, around) = networks_of(std.text.from_utf8_slice(head[a..b]) ?? "")
     let (a, b) = bloodclient.header(head, b"content-length") ?? (0, 0)
     let size = if bloodclient.header(head, b"transfer-encoding") is .Some(_) { ENDLESS } else { digits(head[a..b]) ?? 0 }
     let rest = size - std.num.min(size, c.inbox.len() - from)
+    let due_ns: u64 = 0
     let got: std.Result<Plan, No> = try {
         let what = plan(head, more, d.rules)?
-        if what is .Take { .. } { d.may_hand_in(head, now_ns)? }
+        if what is .Take { size, .. } { due_ns = d.may_hand_in(own, around, size, now_ns)? }
         what
     }
     let is_head = head.starts_with(b"HEAD ")
+    c.around = move around
+    c.due_ns = due_ns
     match move got {
         .Ok(.Say(answer)) => c.reply(move answer, rest, now_ns),
         .Err(no) => c.reply(refuse(no, more), rest, now_ns),
-        .Ok(.Show { head, file, from, to }) => {
+        .Ok(.Show { head, path, from, to }) => {
             c.reply(move head, rest, now_ns)
-            c.file = move file
+            c.path = move path
             c.at = from
             c.to = to
         },
@@ -329,26 +502,37 @@ priv fn Desk.decide(mut d: Desk, mut c: Caller, end: u64, now_ns: u64) needs { s
     if is_head { c.outbox.truncate(std.bytes.find(c.outbox, 0, c.outbox.len(), b"\r\n\r\n") + 4) }
 }
 
-/// Whether there is room for one more file, from this address, in memory and on the disk.
-priv fn Desk.may_hand_in(mut d: Desk, head: [u8], now_ns: u64) needs { Disk } fails { No } {
-    let minute = now_ns / (60 * SECOND_NS)
-    if minute != d.minute {
-        d.minute = minute
-        d.handed_in.clear()
-    }
-    let (from, to) = bloodclient.header(head, b"x-blood-real-peer") ?? (0, 0)
-    let who = std.text.from_utf8_slice(head[from..to]) ?? ""
-    let before = d.handed_in.get_cloned(who) ?? 0
-    if before >= PER_MINUTE { fail No { status: "429 Too Many Requests", why: "These were many files. Please wait a minute." } }
-    d.handed_in.insert(who.clone(), before + 1)
-    let bodies = d.away
-    for fd in d.callers.keys() {
-        if d.callers.get_view(fd) is .Some(c) && c.stage is .Body { .. } { bodies += 1 }
-    }
-    if bodies >= BODIES_MAX { fail No { status: "503 Service Unavailable\r\nretry-after: 2", why: "Many files are coming in right now. Please try again." } }
+/// How much this network has handed in, as far as that still counts.
+priv fn Desk.level(d: Desk, network: str, now_ns: u64) -> u64 {
+    if d.levels.get_cloned(network) is .Some(level) { level.now(now_ns) } else { 0 }
+}
+
+/// Whether somebody from this network may hand in one more file, and whether the disk has room for it. Gives the moment in
+/// which all is forgotten that the bigger network has handed in, with this file.
+fn Desk.may_hand_in(mut d: Desk, own: str, around: str, size: u64, now_ns: u64) -> u64 needs { Kernel } fails { No } {
+    let cost = std.num.max(size, FILE_COST)
+    let (mine, ours) = (d.level(own, now_ns) + cost, d.level(around, now_ns) + cost / AROUND)
+    if mine > PER_HOUR || ours > PER_HOUR { fail No { status: "429 Too Many Requests", why: "These were many files. Please wait a minute." } }
     if d.rules.min_free > 0 && free_on(d.rules.root) < d.rules.min_free {
         fail No { status: "507 Insufficient Storage", why: "There is no room for more files at the moment." }
     }
+    d.levels.insert(around.clone(), Level { bytes: ours, at_ns: now_ns })
+    d.levels.insert(own.clone(), Level { bytes: mine, at_ns: now_ns })
+    now_ns + ours / PER_MS * 1_000_000
+}
+
+/// How much memory it needs. Who gets a file has one piece of it here, and the next ones are with the kernel.
+priv fn Caller.weight(c: Caller) -> u64 { CALLER_LEAST + c.inbox.len() + if c.to > 0 { PIECE + 2 * OUT_BUFFER.to_u64() } else { 0 } }
+
+/// How many bytes a second it has moved since it came. Everybody gets some for a start, so that nobody has to go who has only
+/// just come.
+priv fn Caller.pace(c: Caller, now_ns: u64) -> u64 { (16_384 + c.moved) * 1000 / ((now_ns - c.came_ns) / 1_000_000 + 1) }
+
+/// So many bytes of a body have come. Our patience starts anew, but all of the body has its time.
+priv fn Caller.got_on(mut c: Caller, bytes: u64, now_ns: u64) {
+    if bytes == 0 { return }
+    c.moved += bytes
+    c.until_ns = std.num.min(now_ns + PATIENCE_NS, c.came_ns + BODY_NS)
 }
 
 /// Lays an answer out. `rest`: how much of a body is still on its way to us. If it is no longer than what we take anyway,
@@ -357,7 +541,7 @@ priv fn Caller.reply(mut c: Caller, move answer: std.bytes.Bytes, rest: u64, now
     c.outbox = move answer
     c.rest = rest
     c.stage = if rest > 0 && rest <= BODY_MAX { .Rest } else { .Answer }
-    c.since_ns = now_ns
+    c.until_ns = now_ns + PATIENCE_NS
 }
 
 /// Reads until so many bytes are there, or until nothing more comes for now. False if the other side is gone.
@@ -380,10 +564,10 @@ priv fn Caller.take_in(mut c: Caller, fd: i32, most: u64) -> bool needs { std.sy
 /// Sends what the socket takes. False if the connection is over, because everything is said or because the other side is gone.
 priv fn Caller.push(mut c: Caller, fd: i32, root: str, mut poll: std.sys.Poller, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let socket = std.os.from_raw(fd)
-    let before = c.at + c.sent
-    let sent = try c.send_some(socket)
+    let before = c.moved
+    let sent = try c.send_some(socket, root)
     let _ = std.os.into_raw(move socket)
-    if c.at + c.sent != before { c.since_ns = now_ns }
+    if c.moved != before { c.until_ns = now_ns + PATIENCE_NS }
     let is_done = match sent {
         .Ok(is_done) => is_done,
         .Err(why) => if why.kind == .WouldBlock { false } else { return false },
@@ -391,7 +575,7 @@ priv fn Caller.push(mut c: Caller, fd: i32, root: str, mut poll: std.sys.Poller,
     if is_done {
         if c.rest == 0 { return false }
         c.stage = .Rest
-        c.since_ns = now_ns
+        c.until_ns = now_ns + REST_NS
     }
     if c.is_writing != is_done { return true }
     c.is_writing = !is_done
@@ -399,16 +583,21 @@ priv fn Caller.push(mut c: Caller, fd: i32, root: str, mut poll: std.sys.Poller,
 }
 
 /// Sends the outbox, and then the file piece by piece. True if everything is out.
-priv fn Caller.send_some(mut c: Caller, socket: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+priv fn Caller.send_some(mut c: Caller, socket: std.os.Fd, root: str) -> bool needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
     for _ in 0..TURN / PIECE {
-        while c.sent < c.outbox.len() { c.sent += std.sys.Net.send_from(socket, c.outbox, c.sent)? }
+        while c.sent < c.outbox.len() {
+            let n = std.sys.Net.send_from(socket, c.outbox, c.sent)?
+            c.sent += n
+            c.moved += n
+        }
         if c.at == c.to { return true }
         c.outbox.clear()
         c.sent = 0
-        let file = std.sys.Fs.open(c.file, .Read)?
+        // It may have moved since the last piece, but only in this direction.
+        let file = std.sys.Fs.open("$root/new${c.path}", .Read) ?? std.sys.Fs.open("$root${c.path}", .Read)?
         defer std.sys.Fs.close_quiet(move file)
         let n = std.sys.Fs.read_at(file, c.at, std.num.min(PIECE, c.to - c.at), mut c.outbox)?
-        if n == 0 { fail std.sys.io(.UnexpectedEof, c.file) }
+        if n == 0 { fail std.sys.io(.UnexpectedEof, c.path) }
         c.at += n
     }
     false
@@ -419,27 +608,41 @@ priv fn hang_up(fd: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move socket)
 }
 
-priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads, Disk } fails { std.sys.IoError } {
+priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads, Kernel } fails { std.sys.IoError } {
     let origins: Vec<str> = ["https://bloodclient.app"]
     if std.sys.Env.var_non_empty("LOCAL") == .Some("1") { origins.push("http://localhost:4725") }
     let rules = Rules {
-        root: std.sys.Env.var_non_empty("SHELF") ?? "/data/shelf"
+        root: std.sys.Env.var_non_empty("SHELF") ?? "/var/lib/bloodshelf"
         url: std.sys.Env.var_non_empty("URL") ?? "https://node.bloodclient.app"
         is_open: std.sys.Env.var_non_empty("OPEN") == .Some("1")
         origins: move origins
         min_free: MIN_FREE
+        waiting_max: WAITING_MAX
+        places: PLACES
+        room: ROOM
     }
-    std.sys.Fs.make_dir_all("${rules.root}/i")?
-    std.sys.Fs.make_dir_all("${rules.root}/m")?
+    let where = std.sys.Env.var_non_empty("NODE") ?? "127.0.0.1:8090"
+    let node = std.sys.SocketAddr.parse(where) ?? fail std.sys.io(.Invalid, where)
+    for folder in ["i", "m", "new/i", "new/m", "new/c"] { std.sys.Fs.make_dir_all("${rules.root}/$folder")? }
     let port = (digits(std.bytes.of_str(std.sys.Env.var_non_empty("PORT") ?? "")) ?? 8098).to_u16()
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 256 })?
+    let listener = listen(port)?
     defer std.sys.Net.close_quiet(move listener)
-    std.sys.Net.set_nonblocking(listener, true)?
     let poll = std.sys.Poll.open()?
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     let desk = Desk.new(rules)?
-    let (line, writer) = Line.to_writer(rules)
-    let thread = match std.sys.Thread.spawn(move writer, std.sys.Thread.Options {}, { move w => w.work() }) {
+    let (line, writer, keeper) = lines(rules, node)
+    let writing = match std.sys.Thread.spawn(move writer, std.sys.Thread.Options {}, { move w => w.work() }) {
+        .Ok(thread) => move thread,
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.close()
+            keeper.close()
+            line.close()
+            fail error
+        },
+    }
+    defer writing.join()
+    let keeping = match std.sys.Thread.spawn(move keeper, std.sys.Thread.Options {}, { move k => k.work() }) {
         .Ok(thread) => move thread,
         .Err(refused) => {
             let std.sys.Thread.SpawnError { arg, error } = move refused
@@ -448,7 +651,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, 
             fail error
         },
     }
-    defer thread.join()
+    defer keeping.join()
     defer line.close()
     let state = if rules.is_open { "open" } else { "closed, it can only be read" }
     std.sys.Stdio.eprintln("the shelf is $state. ${rules.root} has ${free_on(rules.root) / 1_000_000_000} GB of room, port $port")
@@ -456,7 +659,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, 
 }
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
-    provide { Disk } {
+    provide { Kernel } {
         try { run()? } catch {
             std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("the shelf stopped, a socket or a file failed ($kind): $path"),
         }

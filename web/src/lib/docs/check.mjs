@@ -11,7 +11,7 @@ const node = read("node");
 const files = { ...node };
 for (const folder of ["amm/", "svm/", "state/src/", "web/src/lib/"]) Object.assign(files, read(folder, folder));
 // These are programs of their own, with constants of the same names as the node's.
-const ALONE = ["dig_main.blood", "shelf_main.blood"];
+const ALONE = ["dig_main.blood", "shelf_main.blood", "shelf_keeper.blood"];
 const source = Object.entries(node).filter(([name]) => !ALONE.includes(name)).map(([, text]) => text).join("\n");
 const wrong = [];
 

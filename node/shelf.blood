@@ -1,17 +1,25 @@
-/// The shelf: the pictures and the texts of the coins that come out on our launchpad. They lie on our own disk for
-/// good, and pump.fun and every terminal read them from there. shelf_main.blood is the server around it.
+/// The shelf: the pictures and the texts of the coins that come out on our launchpad. They lie on our own disk, and
+/// pump.fun and every terminal read them from there. shelf_main.blood is the server around it.
 ///
 ///   POST /shelf/picture   a png, jpg, gif or webp as it is         {"picture":"<url>/i/<40 hex of its hash>.<ending>"}
 ///   POST /shelf/coin      what a coin says about itself, as JSON   {"uri":"<url>/m/<8 signs of its hash>"}
 ///   GET  /i/<name>        a picture, whole or a part of it
 ///   GET  /m/<name>        the text of a coin, as pump.fun writes it for its own
-///   GET  /shelf/health    whether it takes files
+///   GET  /shelf/health    whether it takes files, and whether it sees which coins are out
 ///
 /// A name is made out of what it names. So what lies behind it never changes, and everybody may keep it for good.
+///
+/// Anybody can hand something in. So it waits in `new` at first, where everybody can read it already, and a mark says which
+/// coin it is for. When that coin is on the chain, its files move to those that stay for good. What nobody launches with
+/// goes again (shelf_keeper.blood).
 namespace bloodclient.shelf
 
 /// The biggest body that is taken. pump.fun itself takes no bigger picture.
 const BODY_MAX: u64 = 15 * 1_048_576
+
+/// The longest text of a coin. Our own pages read no more of one. What the launch page sends may be longer, because JSON
+/// can write one sign as six.
+const TEXT_MAX: u64 = 65_536
 
 /// How many signs the name of a text has, and how many more it can get.
 priv const SHORT: u64 = 8
@@ -24,7 +32,7 @@ priv const KEPT: str = "cache-control: public, max-age=31536000, immutable\r\nac
 
 /// What the one who runs the shelf decides.
 struct Rules {
-    /// The folder. Pictures lie in `i`, texts in `m`.
+    /// The folder. Pictures lie in `i`, texts in `m`. What waits for its coin is in `new/i` and `new/m`, its marks in `new/c`.
     root: str
     /// What stands before /i/ and /m/ when somebody asks from outside.
     url: str
@@ -34,6 +42,11 @@ struct Rules {
     origins: Vec<str>
     /// So many bytes have to stay free on the disk. 0: it does not look.
     min_free: u64
+    /// So many bytes may wait for their coins. If it is more, the oldest go earlier.
+    waiting_max: u64
+    /// So many may be connected at once, and so much memory is for them.
+    places: u64
+    room: u64
 }
 
 /// Why something is not done: the status, and one sentence for whoever asked.
@@ -45,6 +58,17 @@ struct No {
 /// Where something can be handed in.
 @derive(Copy, Eq)
 enum Door { Picture, Coin }
+
+/// What the launch page says about a coin.
+struct Coin {
+    /// Its address.
+    mint: str
+    /// What everybody gets to read, and how many signs its name shall have.
+    text: std.bytes.Bytes
+    length: u64
+    /// The name of its picture.
+    picture: str
+}
 
 /// Which bytes of a file somebody wants.
 @derive(Copy, Eq)
@@ -59,19 +83,69 @@ enum Part {
 enum Plan {
     /// This answer.
     Say(std.bytes.Bytes)
-    /// This head, and then these bytes of this file.
-    Show { head: std.bytes.Bytes, file: str, from: u64, to: u64 }
+    /// This head, and then these bytes of the file with this path.
+    Show { head: std.bytes.Bytes, path: str, from: u64, to: u64 }
     /// Its body comes first.
     Take { door: Door, size: u64 }
 }
 
-/// The ending for a picture, out of its first bytes. What the browser calls it does not count.
+/// The ending for a picture, out of its own bytes. What the browser calls it does not count. A picture says how wide and how
+/// high it is, and what does not is none.
 fn ending_of(bytes: [u8]) -> Option<str> {
-    if bytes.starts_with([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) { return .Some("png") }
-    if bytes.starts_with([0xff, 0xd8, 0xff]) { return .Some("jpg") }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { return .Some("gif") }
-    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && bytes[8..12].eq(b"WEBP") { return .Some("webp") }
+    if bytes.starts_with([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) && is_png(bytes) { return .Some("png") }
+    if bytes.starts_with([0xff, 0xd8, 0xff]) && is_jpg(bytes) { return .Some("jpg") }
+    if (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) && is_gif(bytes) { return .Some("gif") }
+    if bytes.starts_with(b"RIFF") && is_webp(bytes) { return .Some("webp") }
     .None
+}
+
+priv fn is_png(bytes: [u8]) -> bool {
+    bytes.len() >= 33 && bytes[12..16].eq(b"IHDR") && std.bytes.load_u32_be(bytes, 16) > 0 && std.bytes.load_u32_be(bytes, 20) > 0
+}
+
+/// A jpg is made of parts: ff, their kind, how long they are. The size is in the one that comes before the picture itself.
+priv fn is_jpg(bytes: [u8]) -> bool {
+    let at: u64 = 2
+    while at + 9 <= bytes.len() {
+        let kind = bytes[at + 1]
+        if bytes[at] != 0xff || kind == 0xff {
+            // Something between two parts. Browsers skip it as well.
+            at += 1
+            continue
+        }
+        if kind >= 0xc0 && kind <= 0xcf && kind != 0xc4 && kind != 0xc8 && kind != 0xcc {
+            return std.bytes.load_u16_be(bytes, at + 5) > 0 && std.bytes.load_u16_be(bytes, at + 7) > 0
+        }
+        if kind == 0xd9 || kind == 0xda { return false }
+        // These few have no length.
+        at += if kind <= 0x01 || kind >= 0xd0 && kind <= 0xd8 { 2 } else { 2 + std.bytes.load_u16_be(bytes, at + 2).to_u64() }
+    }
+    false
+}
+
+/// A gif can say a lot before its first picture, in pieces that begin with their length.
+priv fn is_gif(bytes: [u8]) -> bool {
+    if bytes.len() < 13 { return false }
+    // The colours: three bytes each, 2 to 256 of them.
+    let at: u64 = 13 + if bytes[10] >= 0x80 { 6 << (bytes[10] % 8).to_u64() } else { 0 }
+    while at + 10 <= bytes.len() {
+        if bytes[at] == 0x2c { return std.bytes.load_u16_le(bytes, at + 5) > 0 && std.bytes.load_u16_le(bytes, at + 7) > 0 }
+        if bytes[at] == 0x3b { return false }
+        if bytes[at] == 0x21 {
+            at += 2
+            while at < bytes.len() && bytes[at] > 0 { at += 1 + bytes[at].to_u64() }
+        }
+        at += 1
+    }
+    false
+}
+
+/// There are three kinds of webp. Two of them write their size less one, so it is never nothing.
+priv fn is_webp(bytes: [u8]) -> bool {
+    if bytes.len() < 30 || !bytes[8..12].eq(b"WEBP") { return false }
+    let kind = bytes[12..16]
+    if kind.eq(b"VP8 ") { return bytes[23..26].eq([0x9d, 0x01, 0x2a]) && std.bytes.load_u16_le(bytes, 26) % 0x4000 > 0 && std.bytes.load_u16_le(bytes, 28) % 0x4000 > 0 }
+    kind.eq(b"VP8X") || kind.eq(b"VP8L") && bytes[20] == 0x2f
 }
 
 priv fn is_hex(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'f' }
@@ -118,14 +192,35 @@ fn short_name(text: [u8], length: u64, turn: u64) -> str {
     out.to_str() ?? ""
 }
 
+/// Where the file with this path is, and how long it is. It may move from those that wait to those that stay while somebody
+/// looks, so this is the order.
+fn place_of(path: str, root: str) -> Option<(str, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for place in ["$root/new$path", "$root$path"] {
+        match (try std.sys.Fs.stat(place)) {
+            .Ok(found) => return .Some((place.clone(), found.len)),
+            .Err(why) => if why.kind != .NotFound { fail why },
+        }
+    }
+    .None
+}
+
+/// What waits does so from now on. What stays for good does not care.
+priv fn renew(path: str, root: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    match (try std.sys.Fs.set_times("$root/new$path", .Omit, .At { value: std.sys.Clock.wall() })) {
+        .Ok(_) => (),
+        .Err(why) => if why.kind != .NotFound { fail why },
+    }
+}
+
 /// Puts a picture on the shelf and says its name. If it lies there already, that one stays.
-fn keep_picture(bytes: [u8], root: str) -> str needs { std.sys.Fs } fails { No, std.sys.IoError } {
+fn keep_picture(bytes: [u8], root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { No, std.sys.IoError } {
     let .Some(ending) = ending_of(bytes) else {
         fail No { status: "415 Unsupported Media Type", why: "The picture has to be a png, jpg, gif or webp." }
     }
     let hash = std.crypto.sha256(bytes)
     let name = "${std.enc.hex_str(hash[0..20])}.$ending"
-    if !std.sys.Fs.exists("$root/i/$name")? { std.sys.Fs.write_durable("$root/i/$name", bytes, .Stable)? }
+    if place_of("/i/$name", root)? is .None { std.sys.Fs.write_durable("$root/new/i/$name", bytes, .Stable)? }
+    renew("/i/$name", root)?
     name
 }
 
@@ -134,19 +229,31 @@ fn keep_picture(bytes: [u8], root: str) -> str needs { std.sys.Fs } fails { No, 
 fn keep_text(text: [u8], length: u64, root: str) -> str needs { std.sys.Fs } fails { No, std.sys.IoError } {
     for turn in 0..TURNS {
         let name = short_name(text, length, turn)
-        if !std.sys.Fs.exists("$root/m/$name")? {
-            std.sys.Fs.write_durable("$root/m/$name", text, .Stable)?
+        let .Some((place, _)) = place_of("/m/$name", root)? else {
+            std.sys.Fs.write_durable("$root/new/m/$name", text, .Stable)?
             return name
         }
-        if std.bytes.eq(std.sys.Fs.read("$root/m/$name")?, text) { return name }
+        if std.bytes.eq(std.sys.Fs.read(place)?, text) { return name }
     }
     fail No { status: "500 Internal Server Error", why: "There is no free name for this coin." }
 }
 
-/// The text of a coin out of what the launch page sends, and how long its name shall be. What is empty is left out.
-fn coin_text(body: [u8], rules: Rules) -> (std.bytes.Bytes, u64) needs { std.sys.Fs } fails { No, std.sys.IoError } {
-    let out = std.bytes.Bytes.new()
-    let pad: u64 = try {
+/// Puts the text of a coin on the shelf, with a mark that says which coin and which picture it belongs to, and says its name.
+fn keep_coin(coin: Coin, root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { No, std.sys.IoError } {
+    let name = keep_text(coin.text.view_of(), coin.length, root)?
+    // A coin with the same words and the same picture is out already. Then both stay anyway.
+    if std.sys.Fs.exists("$root/m/$name")? { return name }
+    let mark = "/c/${coin.mint}.$name.${coin.picture}"
+    if !std.sys.Fs.exists("$root/new$mark")? { std.sys.Fs.write_durable("$root/new$mark", [], .Stable)? }
+    for path in [mark, "/m/$name", "/i/${coin.picture}"] { renew(path, root)? }
+    name
+}
+
+/// What the launch page says about a coin. The text is written anew out of it, and what is empty is left out.
+fn coin_of(body: [u8], rules: Rules) -> Coin needs { std.sys.Fs } fails { No, std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    let picture = ""
+    let (mint, pad): (str, u64) = try {
         let coin = std.json.Cursor.new(body)
         for key in ["name", "symbol", "description", "image", "twitter", "telegram", "website"] {
             let value = coin.str_or(key, "")?
@@ -154,40 +261,52 @@ fn coin_text(body: [u8], rules: Rules) -> (std.bytes.Bytes, u64) needs { std.sys
                 if key != "name" && key != "symbol" && key != "image" { continue }
                 fail No { status: "400 Bad Request", why: "The coin has no $key." }
             }
-            out.push_str(if out.is_empty() { "{" } else { "," })
-            std.json.push_str(mut out, key)
-            out.push_str(":")
-            std.json.push_str(mut out, value)
-            if key != "image" { continue }
-            if !is_ours(value, rules)? { fail No { status: "400 Bad Request", why: "The picture has to be uploaded here first." } }
-            out.push_str(",\"showName\":true,\"createdOn\":\"https://bloodclient.app\"")
+            text.push_str(if text.is_empty() { "{" } else { "," })
+            std.json.push_str(mut text, key)
+            text.push_str(":")
+            std.json.push_str(mut text, value)
+            if key == "image" {
+                let .Some(name) = ours(value, rules)? else { fail No { status: "400 Bad Request", why: "The picture has to be uploaded here first." } }
+                picture = move name
+                text.push_str(",\"showName\":true,\"createdOn\":\"https://bloodclient.app\"")
+            }
+            // Whoever reads this makes a link of it, and other addresses than these can do something when they are clicked.
+            let is_link = key == "twitter" || key == "telegram" || key == "website"
+            if is_link && !value.starts_with("https://") && !value.starts_with("http://") {
+                fail No { status: "400 Bad Request", why: "The $key has to be a link." }
+            }
         }
-        out.push_str("}")
-        coin.u64_or("pad", 0)?
+        text.push_str("}")
+        (coin.str_or("mint", "")?, coin.u64_or("pad", 0)?)
     } catch {
         std.json.Bad { .. } => fail No { status: "400 Bad Request", why: "This is not the JSON of a coin." },
         _ => ?
     }
     if pad > PAD_MAX { fail No { status: "400 Bad Request", why: "The pad goes from 0 to $PAD_MAX." } }
-    (out, SHORT + pad)
+    if text.len() > TEXT_MAX { fail No { status: "413 Content Too Large", why: "The description is too long." } }
+    if !is_address(mint) { fail No { status: "400 Bad Request", why: "This is not the address of a coin." } }
+    Coin { mint, text: move text, length: SHORT + pad, picture }
 }
 
-/// Whether an address is the one of a picture that lies here.
-priv fn is_ours(image: str, rules: Rules) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !image.starts_with("${rules.url}/i/") { return false }
-    let path = image[rules.url.len()..image.len()]
-    type_of(std.bytes.of_str(path)) is .Some(_) && std.sys.Fs.exists("${rules.root}$path")?
+/// Whether this is an address the way everybody writes it. The node takes no other, and it is asked for many at once.
+priv fn is_address(text: str) -> bool {
+    bloodclient.key_from(std.bytes.of_str(text)) is .Some(key) && bloodclient.base58(key) == text
+}
+
+/// The name of the picture with this address, if it lies here.
+priv fn ours(image: str, rules: Rules) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !image.starts_with("${rules.url}/i/") { return .None }
+    let path = image[rules.url.len()..image.len()].clone()
+    if type_of(std.bytes.of_str(path)) is .None || place_of(path, rules.root)? is .None { return .None }
+    .Some(path[3..path.len()].clone())
 }
 
 /// Puts a body on the shelf and answers with its address.
-fn keep(door: Door, body: [u8], more: str, rules: Rules) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } {
+fn keep(door: Door, body: [u8], more: str, rules: Rules) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let no: No = try {
         let said = match door {
             .Picture => "{\"picture\":\"${rules.url}/i/${keep_picture(body, rules.root)?}\"}",
-            .Coin => {
-                let (text, length) = coin_text(body, rules)?
-                "{\"uri\":\"${rules.url}/m/${keep_text(text, length, rules.root)?}\"}"
-            },
+            .Coin => "{\"uri\":\"${rules.url}/m/${keep_coin(coin_of(body, rules)?, rules.root)?}\"}",
         }
         return say("200 OK", said, more)
     } catch {
@@ -264,8 +383,14 @@ fn readers(head: [u8], rules: Rules) -> str {
     "vary: origin\r\n"
 }
 
+/// Whether the keeper has seen the chain within the last ten minutes. It leaves a trace every time.
+priv fn sees_chain(root: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let seen_ns: i64 = try { std.sys.Fs.stat("$root/new/seen")?.modified.ns } catch { std.sys.IoError { .. } => return false }
+    std.sys.Clock.wall().ns - seen_ns < 600_000_000_000
+}
+
 /// What a request gets, by its head alone.
-fn plan(head: [u8], more: str, rules: Rules) -> Plan needs { std.sys.Fs } fails { No } {
+fn plan(head: [u8], more: str, rules: Rules) -> Plan needs { std.sys.Fs, std.sys.Clock } fails { No } {
     let (method, path) = asked(head)
     if method.eq(b"OPTIONS") {
         let may = "access-control-allow-methods: GET, HEAD, POST\r\naccess-control-allow-headers: content-type, range\r\naccess-control-max-age: 86400\r\n"
@@ -273,25 +398,26 @@ fn plan(head: [u8], more: str, rules: Rules) -> Plan needs { std.sys.Fs } fails 
     }
     let door: Option<Door> = if path.eq(b"/shelf/picture") { .Some(.Picture) } else if path.eq(b"/shelf/coin") { .Some(.Coin) } else { .None }
     if door is .Some(door) {
+        let (most, too_long) = if door == .Picture { (BODY_MAX, "A picture can have 15 MB at most.") } else { (6 * TEXT_MAX, "The description is too long.") }
         if !method.eq(b"POST") { fail No { status: "405 Method Not Allowed", why: "This only takes a POST." } }
         if !rules.is_open { fail No { status: "403 Forbidden", why: "The shelf takes no files at the moment." } }
         let .Some((from, to)) = bloodclient.header(head, b"content-length") else {
             fail No { status: "411 Length Required", why: "The request has to say how long it is." }
         }
         let .Some(size) = digits(head[from..to]) else { fail No { status: "400 Bad Request", why: "The length is not a number." } }
-        if size > BODY_MAX { fail No { status: "413 Content Too Large", why: "A file can have 15 MB at most." } }
+        if size > most { fail No { status: "413 Content Too Large", why: too_long } }
         return .Take { door, size }
     }
     let is_head = method.eq(b"HEAD")
     if !is_head && !method.eq(b"GET") { fail No { status: "405 Method Not Allowed", why: "This can only be read." } }
-    if path.eq(b"/shelf/health") { return .Say(say("200 OK", "{\"ok\":true,\"open\":${rules.is_open}}", more)) }
+    if path.eq(b"/shelf/health") { return .Say(say("200 OK", "{\"ok\":true,\"open\":${rules.is_open},\"chain\":${sees_chain(rules.root)}}", more)) }
     let gone = No { status: "404 Not Found", why: "There is no such file here." }
     let .Some(kind) = type_of(path) else { fail gone }
-    let file = "${rules.root}${std.text.from_utf8_slice(path) ?? ""}"
-    let size: u64 = try { std.sys.Fs.stat(file)?.len } catch {
-        std.sys.IoError { kind: .NotFound, .. } => fail gone,
+    let path = std.text.from_utf8_slice(path) ?? ""
+    let found: Option<(str, u64)> = try { place_of(path, rules.root)? } catch {
         std.sys.IoError { .. } => fail No { status: "500 Internal Server Error", why: "The file cannot be read at the moment." },
     }
+    let .Some((_, size)) = found else { fail gone }
     let (status, from, to, lines): (str, u64, u64, str) = match part_of(head, size) {
         .Whole => ("200 OK", 0, size, ""),
         .Piece { from, to } => ("206 Partial Content", from, to, "content-range: bytes $from-${to - 1}/$size\r\n"),
@@ -299,5 +425,5 @@ fn plan(head: [u8], more: str, rules: Rules) -> Plan needs { std.sys.Fs } fails 
     }
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("HTTP/1.1 $status\r\ncontent-type: $kind\r\ncontent-length: ${to - from}\r\n$lines$KEPT\r\n")
-    .Show { head: out, file, from, to: if is_head { from } else { to } }
+    .Show { head: out, path: path.clone(), from, to: if is_head { from } else { to } }
 }

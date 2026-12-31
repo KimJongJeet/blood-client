@@ -1,34 +1,73 @@
 namespace bloodclient.shelf
 
 priv const URL: str = "https://node.bloodclient.app"
-priv const GIF: str = "GIF89a"
-/// Its name, worked out by another program.
-priv const GIF_NAME: str = "610f5ae4d76e332636a17bd357fd6ce99029316a.gif"
+
+/// A picture of one dot, and its name, worked out by another program.
+priv const GIF: str = "GIF89a\u{1}\0\u{1}\0\0\0\0,\0\0\0\0\u{1}\0\u{1}\0\0\u{2}\0;"
+priv const GIF_NAME: str = "09f9f507e1b9603cb213244da6e536b850fc6934.gif"
+
+/// Two addresses of coins.
+priv const MINT: str = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump"
+priv const MINT_2: str = "FkbiagJX1zctqvzVbi39bwScEp3zAy8ZLs27XBP8pump"
 
 priv fn rules() -> Rules {
-    Rules { root: "/shelf", url: URL, is_open: true, origins: ["https://bloodclient.app"], min_free: 0 }
+    Rules { root: "/shelf", url: URL, is_open: true, origins: ["https://bloodclient.app"], min_free: 0, waiting_max: 1 << 60, places: 1 << 60, room: 1 << 60 }
 }
 
 priv fn lay_out() needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all("/shelf/i")?
-    std.sys.Fs.make_dir_all("/shelf/m")?
+    for folder in ["i", "m", "new/i", "new/m", "new/c"] { std.sys.Fs.make_dir_all("/shelf/$folder")? }
 }
 
+priv fn count(folder: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list("/shelf/$folder")?.len() }
+
 /// What the shelf says to a body, without the head.
-priv fn said(door: Door, body: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
-    let answer = keep(door, std.bytes.of_str(body), "", rules()).into_str() ?? ""
+priv fn said(door: Door, body: [u8]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let answer = keep(door, body, "", rules()).into_str() ?? ""
     let status = answer[9..12].clone()
     "$status ${answer[(answer.find("\r\n\r\n") ?? 0) + 4..answer.len()]}"
 }
 
+priv fn said_to(text: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } { said(.Coin, std.bytes.of_str(text)) }
+
+/// What the launch page sends for a coin with the dot as its picture.
+priv fn coin(mint: str, name: str) -> str { "{\"mint\":\"$mint\",\"name\":\"$name\",\"symbol\":\"b\",\"image\":\"$URL/i/$GIF_NAME\"}" }
+
+/// The name of the text in an answer.
+priv fn name_in(answer: str) -> str { answer[(answer.find("/m/") ?? 0) + 3..answer.len() - 2].clone() }
+
+priv fn bytes_of(hex: str) -> Vec<u8> { std.enc.hex_decode_vec(hex) ?? [] }
+
+priv fn key(address: str) -> [u8; 32] { bloodclient.key_from(std.bytes.of_str(address)) ?? [0; 32] }
+
 priv fn is_name(path: str) -> bool { type_of(std.bytes.of_str(path)) is .Some(_) }
 
-test "a picture is known by its first bytes" {
-    assert ending_of([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0]) == .Some("png")
-    assert ending_of([0xff, 0xd8, 0xff, 0xe0]) == .Some("jpg")
-    assert ending_of(b"GIF87a..") == .Some("gif")
-    assert ending_of(b"RIFF\0\0\0\0WEBPVP8 ") == .Some("webp")
-    for other in ["", "GIF", "RIFF", "RIFF1234WAVEfmt ", "<svg xmlns=\"http://www.w3.org/2000/svg\"/>", "<html>", "%PDF-1.7"] {
+test "a picture is known by its own bytes, and it says how big it is" {
+    let png = bytes_of("89504e470d0a1a0a0000000d49484452000000030000000208020000001216f14d0000000970485973")
+    let jpg = bytes_of("ffd8ffdb004300140e0f120f0d14121012171514181e32211e1c1c1e3d2c2e243249404c4b47404645505a736250556d5645466488656d777b8182814e608d978c7d96737e817cffdb0043011517171e1a1e3b21213b7c5346537c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7cffc00011080002000303012200021101031101")
+    let gif = bytes_of("474946383961030002008000004c6971c80a1421f90405000000002c00000000030002000002028c5f003b")
+    let lossy = bytes_of("52494646340000005745425056503820280000009001009d012a0300020003805a25a00274ba00039800feee431f35f10326ffe712fe48fd02ed0000")
+    let lossless = bytes_of("524946461e000000574542505650384c110000002f024000000750852297a2ff8188e87f0000")
+    let extended = bytes_of("524946465600000057454250565038580a00000010000000020000010000414c504807000000006666666666660056")
+    for (picture, ending) in [(png.clone(), "png"), (jpg.clone(), "jpg"), (gif.clone(), "gif"), (lossy.clone(), "webp"), (lossless.clone(), "webp"), (extended, "webp")] {
+        assert (ending_of(picture) ?? "none, ${picture.len()} bytes") == ending
+    }
+    assert ending_of(std.bytes.of_str(GIF)) == .Some("gif")
+
+    // Only the beginning of one, or one of no size.
+    for (whole, least) in [(png.clone(), 33u64), (jpg.clone(), 149), (gif.clone(), 37), (lossy.clone(), 30), (lossless, 30)] {
+        assert ending_of(whole[0..least]) is .Some(_)
+        for n in 0..least { assert ending_of(whole[0..n]) is .None }
+    }
+    png[19] = 0
+    assert ending_of(png) is .None
+    jpg[145] = 0
+    jpg[146] = 0
+    assert ending_of(jpg) is .None
+    gif[32] = 0
+    assert ending_of(gif) is .None
+    lossy[26] = 0
+    assert ending_of(lossy) is .None
+    for other in ["", "GIF", "GIF89a", "GIF89a..............................", "RIFF", "RIFF1234WAVEfmt ..................", "RIFF1234WEBPVP8 ..................", "<svg xmlns=\"http://www.w3.org/2000/svg\"/>", "<html>", "%PDF-1.7"] {
         assert ending_of(std.bytes.of_str(other)) is .None
     }
 }
@@ -45,56 +84,121 @@ test "only names that we give are looked for" {
 }
 
 test "the same picture gets the same name and lies there once" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test } {
         lay_out()?
-        assert said(.Picture, GIF) == "200 {\"picture\":\"$URL/i/$GIF_NAME\"}"
-        assert said(.Picture, GIF) == "200 {\"picture\":\"$URL/i/$GIF_NAME\"}"
-        assert std.sys.Fs.list("/shelf/i")?.len() == 1
-        assert std.bytes.eq(std.sys.Fs.read("/shelf/i/$GIF_NAME")?, std.bytes.of_str(GIF))
+        for _ in 0..2 { assert said(.Picture, std.bytes.of_str(GIF)) == "200 {\"picture\":\"$URL/i/$GIF_NAME\"}" }
+        assert count("new/i")? == 1 && std.sys.Fs.read_text("/shelf/new/i/$GIF_NAME")? == GIF
+        // It is out by now. Nobody has to write it a second time.
+        std.sys.Fs.rename("/shelf/new/i/$GIF_NAME", "/shelf/i/$GIF_NAME")?
+        assert said(.Picture, std.bytes.of_str(GIF)) == "200 {\"picture\":\"$URL/i/$GIF_NAME\"}"
+        assert count("new/i")? == 0 && count("i")? == 1
     }
 }
 
 test "what is no picture is not taken" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test } {
         lay_out()?
-        let no = "415 {\"error\":\"The picture has to be a png, jpg, gif or webp.\"}"
-        assert said(.Picture, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>") == no
-        assert said(.Picture, "") == no
-        assert std.sys.Fs.list("/shelf/i")?.is_empty()
+        for body in ["<svg xmlns=\"http://www.w3.org/2000/svg\"/>", "", "GIF89a<script>alert(1)</script>............"] {
+            assert said(.Picture, std.bytes.of_str(body)) == "415 {\"error\":\"The picture has to be a png, jpg, gif or webp.\"}"
+        }
+        assert count("new/i")? == 0
     }
 }
 
 test "the text of a coin is the one that pump.fun writes, without what is empty" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test } {
         lay_out()?
-        assert said(.Picture, GIF).starts_with("200")
+        assert said(.Picture, std.bytes.of_str(GIF)).starts_with("200")
         let image = "$URL/i/$GIF_NAME"
-        let (full, length) = coin_text(std.bytes.of_str("{\"twitter\":\"https://x.com/a\",\"name\":\"Kan \\\"1\\\" \u{1FA78}\",\"symbol\":\"KAN\",\"description\":\"a\\nb\",\"image\":\"$image\",\"website\":\"https://a.b\",\"telegram\":\"https://t.me/a\"}"), rules())?
-        assert length == 8
-        assert full.to_str()? == "{\"name\":\"Kan \\\"1\\\" \u{1FA78}\",\"symbol\":\"KAN\",\"description\":\"a\\nb\",\"image\":\"$image\",\"showName\":true,\"createdOn\":\"https://bloodclient.app\",\"twitter\":\"https://x.com/a\",\"telegram\":\"https://t.me/a\",\"website\":\"https://a.b\"}"
-        let (short, longer) = coin_text(std.bytes.of_str("{\"name\":\"a\",\"symbol\":\"b\",\"description\":\"\",\"image\":\"$image\",\"website\":null,\"pad\":1}"), rules())?
-        assert longer == 9
-        assert short.to_str()? == "{\"name\":\"a\",\"symbol\":\"b\",\"image\":\"$image\",\"showName\":true,\"createdOn\":\"https://bloodclient.app\"}"
+        let full = coin_of(std.bytes.of_str("{\"twitter\":\"https://x.com/a\",\"mint\":\"$MINT\",\"name\":\"Kan \\\"1\\\" \u{1FA78}\",\"symbol\":\"KAN\",\"description\":\"a\\nb\",\"image\":\"$image\",\"website\":\"https://a.b\",\"telegram\":\"https://t.me/a\"}"), rules())?
+        assert full.length == 8 && full.mint == MINT && full.picture == GIF_NAME
+        assert full.text.to_str()? == "{\"name\":\"Kan \\\"1\\\" \u{1FA78}\",\"symbol\":\"KAN\",\"description\":\"a\\nb\",\"image\":\"$image\",\"showName\":true,\"createdOn\":\"https://bloodclient.app\",\"twitter\":\"https://x.com/a\",\"telegram\":\"https://t.me/a\",\"website\":\"https://a.b\"}"
+        let short = coin_of(std.bytes.of_str("{\"mint\":\"$MINT\",\"name\":\"a\",\"symbol\":\"b\",\"description\":\"\",\"image\":\"$image\",\"website\":null,\"pad\":1}"), rules())?
+        assert short.length == 9
+        assert short.text.to_str()? == "{\"name\":\"a\",\"symbol\":\"b\",\"image\":\"$image\",\"showName\":true,\"createdOn\":\"https://bloodclient.app\"}"
     }
 }
 
-test "a coin needs a name, a symbol, and a picture that lies here" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+test "a coin needs an address, a name, a symbol, and a picture that lies here" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test } {
         lay_out()?
-        assert said(.Picture, GIF).starts_with("200")
+        assert said(.Picture, std.bytes.of_str(GIF)).starts_with("200")
         let image = "$URL/i/$GIF_NAME"
-        assert said(.Coin, "{\"name\":\"a\",\"symbol\":\"b\",\"image\":\"$image\"}").starts_with("200 {\"uri\":\"$URL/m/")
-        assert said(.Coin, "{\"name\":\"a\",\"image\":\"$image\"}") == "400 {\"error\":\"The coin has no symbol.\"}"
-        assert said(.Coin, "{\"name\":\"\",\"symbol\":\"b\",\"image\":\"$image\"}") == "400 {\"error\":\"The coin has no name.\"}"
-        let elsewhere = "400 {\"error\":\"The picture has to be uploaded here first.\"}"
-        for address in ["https://example.com/a.gif", "$URL/i/0${GIF_NAME[1..44]}", "$URL/i/../i/$GIF_NAME", "$URL/i/", "http${image[5..image.len()]}"] {
-            assert said(.Coin, "{\"name\":\"a\",\"symbol\":\"b\",\"image\":\"$address\"}") == elsewhere
+        assert said_to(coin(MINT, "a")).starts_with("200 {\"uri\":\"$URL/m/")
+        assert said_to("{\"mint\":\"$MINT\",\"name\":\"a\",\"image\":\"$image\"}") == "400 {\"error\":\"The coin has no symbol.\"}"
+        assert said_to(coin(MINT, "")) == "400 {\"error\":\"The coin has no name.\"}"
+        // The last two are no way to write an address: a one too many, and more than 32 bytes.
+        for mint in ["", "a", "0NKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump", "$MINT.", "../../../../../../../../../../../etc/passwd", "1$MINT", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+            assert said_to(coin(mint, "a")) == "400 {\"error\":\"This is not the address of a coin.\"}"
         }
-        for text in ["", "{", "[]", "{\"name\":1}", "\"a\"", "{\"name\":\"a\",\"symbol\":\"b\",\"image\":\"$image\",\"pad\":-1}"] {
-            assert said(.Coin, text) == "400 {\"error\":\"This is not the JSON of a coin.\"}"
+        for address in ["https://example.com/a.gif", "$URL/i/1${GIF_NAME[1..44]}", "$URL/i/../i/$GIF_NAME", "$URL/i/", "http${image[5..image.len()]}"] {
+            assert said_to("{\"mint\":\"$MINT\",\"name\":\"a\",\"symbol\":\"b\",\"image\":\"$address\"}") == "400 {\"error\":\"The picture has to be uploaded here first.\"}"
         }
-        assert said(.Coin, "{\"name\":\"a\",\"symbol\":\"b\",\"image\":\"$image\",\"pad\":5}") == "400 {\"error\":\"The pad goes from 0 to 4.\"}"
-        assert std.sys.Fs.list("/shelf/m")?.len() == 1
+        for text in ["", "{", "[]", "{\"name\":1}", "\"a\"", "${coin(MINT, "a")[0..100]}", "{\"pad\":-1,${coin(MINT, "a")[1..coin(MINT, "a").len()]}"] {
+            assert said_to(text) == "400 {\"error\":\"This is not the JSON of a coin.\"}"
+        }
+        assert said_to("{\"pad\":5,${coin(MINT, "a")[1..coin(MINT, "a").len()]}") == "400 {\"error\":\"The pad goes from 0 to 4.\"}"
+        assert count("new/m")? == 1 && count("new/c")? == 1
+    }
+}
+
+test "a text cannot make a page do something" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        lay_out()?
+        assert said(.Picture, std.bytes.of_str(GIF)).starts_with("200")
+        let rest = coin(MINT, "a")[1..coin(MINT, "a").len()].clone()
+        for key in ["website", "twitter", "telegram"] {
+            for link in ["javascript:alert(1)", "JavaScript:alert(1)", "data:text/html,<script>alert(1)</script>", "//example.com", " https://a.b", "\\u0001javascript:alert(1)", "x.com/a"] {
+                assert said_to("{\"$key\":\"$link\",$rest") == "400 {\"error\":\"The $key has to be a link.\"}"
+            }
+        }
+        // Words stay as they are, and in JSON they are only words. What is not one of our fields is not taken over, and of two
+        // with one name there is only one left.
+        let answer = said_to("{\"name\":\"<img src=x onerror=alert(1)>\\\",\\\"image\\\":\\\"\\u0000\",\"extra\":{\"image\":[]},$rest")
+        assert answer.starts_with("200")
+        assert std.sys.Fs.read_text("/shelf/new/m/${name_in(answer)}")? == "{\"name\":\"<img src=x onerror=alert(1)>\\\",\\\"image\\\":\\\"\\u0000\",\"symbol\":\"b\",\"image\":\"$URL/i/$GIF_NAME\",\"showName\":true,\"createdOn\":\"https://bloodclient.app\"}"
+
+        // What no program can read is not taken.
+        let broken = std.bytes.Bytes.new()
+        broken.push_str("{\"description\":\"")
+        broken.push_bytes([0xff, 0xfe])
+        broken.push_str("\",$rest")
+        assert said(.Coin, broken.view_of()) == "400 {\"error\":\"This is not the JSON of a coin.\"}"
+        // Half a sign becomes the one that stands for what nobody can read.
+        let half = said_to("{\"description\":\"\\ud800\",$rest")
+        assert std.sys.Fs.read_text("/shelf/new/m/${name_in(half)}")?.contains("\"description\":\"\u{FFFD}\"")
+        let deep = std.bytes.Bytes.new()
+        deep.push_str("{\"extra\":")
+        for _ in 0..100_000 { deep.push_str("[") }
+        assert said(.Coin, deep.view_of()) == "400 {\"error\":\"This is not the JSON of a coin.\"}"
+
+        // As much as our own pages read of a text, and no more.
+        let long = std.bytes.Bytes.new()
+        for _ in 0..65_000 { long.push_str("a") }
+        assert said_to("{\"description\":\"${long.to_str()?}\",$rest").starts_with("200")
+        for _ in 0..1_000 { long.push_str("a") }
+        assert said_to("{\"description\":\"${long.to_str()?}\",$rest") == "413 {\"error\":\"The description is too long.\"}"
+        assert count("new/m")? == 3
+    }
+}
+
+test "a mark says which coin a text and a picture are for, and who hands them in again starts their time anew" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        lay_out()?
+        assert said(.Picture, std.bytes.of_str(GIF)).starts_with("200")
+        std.sys.Clock.Test.advance(std.time.millis(5_000))
+        let name = name_in(said_to(coin(MINT, "a")))
+        for again in [0i64, 1] {
+            let all = all_waiting("/shelf")?
+            assert all.len() == 3
+            for w in all { assert w.since_ns == 5_000_000_000 + again * 60_000_000_000 }
+            assert Mark.of(all[0]) == .Some(mark(MINT, name, GIF_NAME, all[0].since_ns)) && Mark.of(all[1]) is .None && Mark.of(all[2]) is .None
+            std.sys.Clock.Test.advance(std.time.millis(60_000))
+            assert name_in(said_to(coin(MINT, "a"))) == name
+        }
+        // Another coin with the same words has its own mark, and so has another text for this coin.
+        assert name_in(said_to(coin(MINT_2, "a"))) == name && name_in(said_to(coin(MINT, "b"))) != name
+        assert count("new/c")? == 3 && count("new/m")? == 2 && count("new/i")? == 1
     }
 }
 
@@ -106,15 +210,16 @@ test "a name comes out of the hash, and every turn takes another piece" {
 }
 
 test "a name that another text has is never written over" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         lay_out()?
         let text = std.bytes.of_str("{\"name\":\"Blood\"}")
+        // One of them is out, and the other one waits.
         std.sys.Fs.write("/shelf/m/krjbf23k", std.bytes.of_str("somebody else"))?
-        assert keep_text(text, 8, "/shelf")? == "avoa5umy"
-        assert keep_text(text, 8, "/shelf")? == "avoa5umy"
-        assert std.sys.Fs.read_text("/shelf/m/krjbf23k")? == "somebody else"
-        assert std.sys.Fs.read_text("/shelf/m/avoa5umy")? == "{\"name\":\"Blood\"}"
-        assert std.sys.Fs.list("/shelf/m")?.len() == 2
+        std.sys.Fs.write("/shelf/new/m/avoa5umy", std.bytes.of_str("somebody else"))?
+        let third = short_name(text, 8, 2)
+        for _ in 0..2 { assert keep_text(text, 8, "/shelf")? == third }
+        assert std.sys.Fs.read_text("/shelf/m/krjbf23k")? == "somebody else" && std.sys.Fs.read_text("/shelf/new/m/avoa5umy")? == "somebody else"
+        assert std.sys.Fs.read_text("/shelf/new/m/$third")? == "{\"name\":\"Blood\"}" && count("new/m")? == 2
     }
 }
 
@@ -131,20 +236,22 @@ test "a part of a picture" {
 }
 
 test "fifteen megabytes are taken, and not one byte more" {
-    provide { std.sys.MemFs } {
-        for (size, status) in [(BODY_MAX, ""), (BODY_MAX + 1, "413 Content Too Large")] {
-            let got = try plan(std.bytes.of_str("POST /shelf/picture HTTP/1.1\r\nContent-Length: $size"), "", rules())
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for (path, size, why) in [
+            ("picture", BODY_MAX, ""), ("picture", BODY_MAX + 1, "A picture can have 15 MB at most."), ("coin", 6 * TEXT_MAX, ""), ("coin", 6 * TEXT_MAX + 1, "The description is too long."),
+        ] {
+            let got = try plan(std.bytes.of_str("POST /shelf/$path HTTP/1.1\r\nContent-Length: $size"), "", rules())
             match got {
-                .Ok(.Take { size: taken, .. }) => assert status.is_empty() && taken == size,
+                .Ok(.Take { size: taken, .. }) => assert why.is_empty() && taken == size,
                 .Ok(_) => assert false,
-                .Err(no) => assert no.status == status,
+                .Err(no) => assert no.status == "413 Content Too Large" && no.why == why,
             }
         }
     }
 }
 
 test "the disk says how much room it has" {
-    provide { Disk } {
+    provide { Kernel } {
         assert free_on("/") > 0
         assert free_on("/there/is/no/such/folder") == 0
     }
@@ -156,32 +263,33 @@ priv linear struct Shop {
     poll: std.sys.Poller
     line: Line
     writer: Writer
+    keeper: Keeper
     desk: Desk
 }
 
-priv fn Shop.open(rules: Rules) -> Shop needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+priv fn Shop.open(rules: Rules) -> Shop needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, Kernel } fails { std.sys.IoError } {
     lay_out()?
     let desk = Desk.new(rules)?
     let poll = std.sys.Poll.open()?
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let listener = listen(0)?
     errdefer std.sys.Net.close_quiet(move listener)
-    std.sys.Net.set_nonblocking(listener, true)?
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
-    let (line, writer) = Line.to_writer(rules)
-    Shop { listener: move listener, poll: move poll, line: move line, writer: move writer, desk: move desk }
+    let (line, writer, keeper) = lines(rules, std.sys.SocketAddr.localhost(1))
+    Shop { listener: move listener, poll: move poll, line: move line, writer: move writer, keeper: move keeper, desk: move desk }
 }
 
 priv fn Shop.close(move s: Shop) needs { std.sys.Net } {
-    let Shop { listener, poll: _, line, writer, desk: _ } = move s
+    let Shop { listener, poll: _, line, writer, keeper, desk: _ } = move s
     line.close()
+    keeper.close()
     writer.close()
     std.sys.Net.close_quiet(move listener)
 }
 
 /// One round, in which the one who writes does what there is to write.
-priv fn Shop.turn(mut s: Shop) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Disk } fails { std.sys.IoError } {
-    s.desk.turn(s.listener, mut s.poll, s.line, 1_000_000)?
-    while s.writer.jobs.try_recv() is .Ok(job) { s.writer.write(job) }
+priv fn Shop.turn(mut s: Shop) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Kernel } fails { std.sys.IoError } {
+    s.desk.turn(s.listener, mut s.poll, s.line, 100_000)?
+    while s.writer.jobs.try_recv() is .Ok(job) { s.writer.write(move job) }
 }
 
 /// Somebody who asks the shelf.
@@ -193,7 +301,7 @@ priv fn Shop.visitor(s: Shop) -> std.os.Fd from {} needs { std.sys.Net } fails {
 }
 
 /// Sends all of this while the shelf works.
-priv fn Shop.hears(mut s: Shop, visitor: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Disk } fails { std.sys.IoError } {
+priv fn Shop.hears(mut s: Shop, visitor: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Kernel } fails { std.sys.IoError } {
     let sent: u64 = 0
     for _ in 0..20_000 {
         if sent == bytes.len() { return }
@@ -203,8 +311,20 @@ priv fn Shop.hears(mut s: Shop, visitor: std.os.Fd, bytes: std.bytes.Bytes) need
     assert false
 }
 
+/// Sends as much of this as the shelf wants to have.
+priv fn Shop.pours(mut s: Shop, visitor: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Kernel } fails { std.sys.IoError } {
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        match (try std.sys.Net.send_from(visitor, bytes, sent)) {
+            .Ok(n) => sent += n,
+            .Err(why) => if why.kind != .WouldBlock { return },
+        }
+        s.turn()?
+    }
+}
+
 /// Lets the shelf work until it hangs up on this visitor, and gives what it said.
-priv fn Shop.says(mut s: Shop, visitor: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Disk } fails { std.sys.IoError } {
+priv fn Shop.says(mut s: Shop, visitor: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Kernel } fails { std.sys.IoError } {
     let out = std.bytes.Bytes.new()
     for _ in 0..20_000 {
         match (try std.sys.Net.recv_upto(visitor, mut out, 1 << 20)) {
@@ -218,7 +338,7 @@ priv fn Shop.says(mut s: Shop, visitor: std.os.Fd) -> std.bytes.Bytes needs { st
 }
 
 /// Sends all of this and hangs up without waiting for an answer.
-priv fn Shop.loses(mut s: Shop, request: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Disk } fails { std.sys.IoError } {
+priv fn Shop.loses(mut s: Shop, request: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Kernel } fails { std.sys.IoError } {
     let visitor = s.visitor()?
     defer std.sys.Net.close_quiet(move visitor)
     s.hears(visitor, request)?
@@ -226,29 +346,27 @@ priv fn Shop.loses(mut s: Shop, request: std.bytes.Bytes) needs { std.sys.Net, s
     assert s.desk.callers.len() == 1
 }
 
-priv fn Shop.asked(mut s: Shop, request: std.bytes.Bytes) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Disk } fails { std.sys.IoError } {
+priv fn Shop.asked(mut s: Shop, request: std.bytes.Bytes) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Kernel } fails { std.sys.IoError } {
     let visitor = s.visitor()?
     defer std.sys.Net.close_quiet(move visitor)
     s.hears(visitor, request)?
     s.says(visitor)?
 }
 
-/// Sends 100 KB every two seconds.
-priv fn Shop.hears_slowly(mut s: Shop, visitor: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs, std.sys.Stdio, Disk } fails { std.sys.IoError } {
+/// Sends 100 KB, waits so many seconds, sends the next ones, and so on.
+priv fn Shop.hears_slowly(mut s: Shop, visitor: std.os.Fd, bytes: std.bytes.Bytes, seconds: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs, std.sys.Stdio, Kernel } fails { std.sys.IoError } {
     let at: u64 = 0
     while at < bytes.len() {
-        let piece = std.bytes.Bytes.new()
-        piece.push_bytes(bytes.view_range(at, std.num.min(at + 100_000, bytes.len())))
-        s.hears(visitor, piece)?
+        s.hears(visitor, cut(bytes, at, std.num.min(at + 100_000, bytes.len())))?
         at += 100_000
         for _ in 0..20 { s.turn()? }
-        std.sys.Clock.Test.advance(std.time.millis(2000))
+        std.sys.Clock.Test.advance(std.time.millis(seconds * 1000))
         s.turn()?
     }
 }
 
 /// What has come back until now, without waiting for the shelf to hang up.
-priv fn Shop.so_far(mut s: Shop, visitor: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Disk } fails { std.sys.IoError } {
+priv fn Shop.so_far(mut s: Shop, visitor: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Kernel } fails { std.sys.IoError } {
     let out = std.bytes.Bytes.new()
     for _ in 0..30 {
         s.turn()?
@@ -257,10 +375,55 @@ priv fn Shop.so_far(mut s: Shop, visitor: std.os.Fd) -> std.bytes.Bytes needs { 
     out
 }
 
-priv fn post(path: str, length: u64, body: [u8]) -> std.bytes.Bytes {
+/// So many visitors from the same network send this, and wait.
+priv fn Shop.crowd(mut s: Shop, visitors: u64, request: std.bytes.Bytes) -> Vec<i32> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Kernel } fails { std.sys.IoError } {
+    let out: Vec<i32> = []
+    for _ in 0..visitors {
+        let visitor = s.visitor()?
+        errdefer std.sys.Net.close_quiet(move visitor)
+        std.sys.Net.send(visitor, request.view_of())?
+        s.turn()?
+        out.push(std.os.into_raw(move visitor))
+    }
+    for _ in 0..20 { s.turn()? }
+    out
+}
+
+/// Somebody with a fast line, who sends almost all of a big file at once and keeps the rest.
+priv fn Shop.filled(mut s: Shop, who: str, big: [u8]) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Kernel } fails { std.sys.IoError } {
+    let visitor = s.visitor()?
+    errdefer std.sys.Net.close_quiet(move visitor)
+    s.pours(visitor, post_from(who, "/shelf/picture", big.len(), big[0..big.len() - 100_000]))?
+    std.os.into_raw(move visitor)
+}
+
+/// How many of these the shelf has not hung up on. All of them go home now.
+priv fn still_there(visitors: Vec<i32>) -> u64 needs { std.sys.Net } {
+    let there: u64 = 0
+    for raw in visitors {
+        let visitor = std.os.from_raw(raw)
+        let out = std.bytes.Bytes.new()
+        if (try std.sys.Net.recv_upto(visitor, mut out, 4096)) is .Err(why) && why.kind == .WouldBlock { there += 1 }
+        std.sys.Net.close_quiet(move visitor)
+    }
+    there
+}
+
+priv fn post_from(who: str, path: str, length: u64, body: [u8]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    out.push_str("POST $path HTTP/1.1\r\nHost: node.bloodclient.app\r\nOrigin: https://bloodclient.app\r\nX-Blood-Real-Peer: 203.0.113.7\r\nContent-Length: $length\r\n\r\n")
+    out.push_str("POST $path HTTP/1.1\r\nHost: node.bloodclient.app\r\nOrigin: https://bloodclient.app\r\nX-Blood-Real-Peer: $who\r\nContent-Length: $length\r\n\r\n")
     out.push_bytes(body)
+    out
+}
+
+priv fn post(path: str, length: u64, body: [u8]) -> std.bytes.Bytes { post_from("203.0.113.7", path, length, body) }
+
+/// The smallest picture, handed in.
+priv fn dot() -> std.bytes.Bytes { post("/shelf/picture", GIF.len(), std.bytes.of_str(GIF)) }
+
+priv fn cut(bytes: std.bytes.Bytes, from: u64, to: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bytes.view_range(from, to))
     out
 }
 
@@ -277,9 +440,9 @@ priv fn get(path: str, more: str) -> std.bytes.Bytes {
     out
 }
 
-/// A picture of this size.
+/// A picture of this size. The rest of it is noise.
 priv fn png(size: u64) -> Vec<u8> {
-    let out: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    let out = bytes_of("89504e470d0a1a0a0000000d49484452000000030000000208020000001216f14d")
     let n: u64 = 7
     while out.len() < size {
         n = (n * 6_364_136_223 + 1_442_695) % 1_000_000_007
@@ -287,6 +450,8 @@ priv fn png(size: u64) -> Vec<u8> {
     }
     out
 }
+
+priv fn name_of(picture: [u8]) -> str { "${std.enc.hex_str(std.crypto.sha256(picture)[0..20])}.png" }
 
 priv fn head_of(answer: std.bytes.Bytes) -> str {
     answer.to_str_range(0, std.bytes.find(answer, 0, answer.len(), b"\r\n\r\n") + 2) ?? ""
@@ -300,7 +465,7 @@ priv fn body_of(answer: std.bytes.Bytes) -> Vec<u8> {
 priv fn starts(answer: std.bytes.Bytes, status: str) -> bool { answer.view_of().starts_with(std.bytes.of_str("HTTP/1.1 $status ")) }
 
 test "two uploads of the same picture at once get the same address, and a reader gets the picture" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Disk } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Kernel } {
         let s = Shop.open(rules())?
         defer s.close()
         let picture = png(700_000)
@@ -310,9 +475,7 @@ test "two uploads of the same picture at once get the same address, and a reader
         let two = s.visitor()?
         defer std.sys.Net.close_quiet(move two)
         // Both are half there before the first one is whole.
-        let (first, second) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
-        first.push_bytes(request.view_range(0, 350_000))
-        second.push_bytes(request.view_range(350_000, request.len()))
+        let (first, second) = (cut(request, 0, 350_000), cut(request, 350_000, request.len()))
         s.hears(one, first)?
         s.hears(two, first)?
         s.hears(one, second)?
@@ -320,66 +483,112 @@ test "two uploads of the same picture at once get the same address, and a reader
         let (a, b) = (s.says(one)?, s.says(two)?)
         assert starts(a, "200") && std.bytes.eq(a, b)
         assert head_of(a).contains("\r\naccess-control-allow-origin: https://bloodclient.app\r\n")
-        let name = std.enc.hex_str(std.crypto.sha256(picture)[0..20])
-        assert std.bytes.eq(body_of(a), std.bytes.of_str("{\"picture\":\"$URL/i/$name.png\"}"))
-        assert std.sys.Fs.list("/shelf/i")?.len() == 1
+        let name = name_of(picture)
+        assert std.bytes.eq(body_of(a), std.bytes.of_str("{\"picture\":\"$URL/i/$name\"}"))
+        assert count("new/i")? == 1
 
-        let whole = s.asked(get("/i/$name.png", ""))?
+        let whole = s.asked(get("/i/$name", ""))?
         assert std.bytes.eq(body_of(whole), picture)
         let head = head_of(whole)
         for line in ["HTTP/1.1 200 OK", "content-type: image/png", "content-length: 700000", "cache-control: public, max-age=31536000, immutable", "access-control-allow-origin: *", "x-content-type-options: nosniff"] {
             assert head.contains("$line\r\n")
         }
-        let part = s.asked(get("/i/$name.png?a=b", "Range: bytes=300000-699999\r\n"))?
+        let part = s.asked(get("/i/$name?a=b", "Range: bytes=300000-699999\r\n"))?
         assert starts(part, "206") && head_of(part).contains("content-range: bytes 300000-699999/700000\r\n") && std.bytes.eq(body_of(part), picture[300_000..700_000])
-        let none = s.asked(get("/i/$name.png", "Range: bytes=700000-\r\n"))?
+        let none = s.asked(get("/i/$name", "Range: bytes=700000-\r\n"))?
         assert starts(none, "416") && head_of(none).contains("content-range: bytes */700000\r\n")
         let only_head = std.bytes.Bytes.new()
-        only_head.push_str("HEAD /i/$name.png HTTP/1.1\r\n\r\n")
+        only_head.push_str("HEAD /i/$name HTTP/1.1\r\n\r\n")
         let short = s.asked(only_head)?
         assert std.bytes.eq(body_of(short), []) && head_of(short) == head
         // Another ending is another name, and dots lead nowhere.
-        for path in ["/i/$name.jpg", "/i/../i/$name.png", "/m/../i/$name.png", "/i/%2e%2e/i/$name.png", "/shelf", "/"] { assert starts(s.asked(get(path, ""))?, "404") }
+        for path in ["/i/${name[0..40]}.jpg", "/i/../i/$name", "/m/../i/$name", "/i/%2e%2e/i/$name", "/new/i/$name", "/shelf", "/"] { assert starts(s.asked(get(path, ""))?, "404") }
+    }
+}
+
+test "a picture is there from the first moment, also while it moves to those that stay" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Kernel } {
+        let s = Shop.open(rules())?
+        defer s.close()
+        let picture = png(14_000_000)
+        let name = name_of(picture)
+        assert starts(s.asked(post("/shelf/picture", picture.len(), picture))?, "200")
+        let text = "{\"mint\":\"$MINT\",\"name\":\"a\",\"symbol\":\"b\",\"image\":\"$URL/i/$name\"}"
+        let answer = s.asked(post("/shelf/coin", text.len(), std.bytes.of_str(text)))?
+        assert starts(answer, "200")
+        let words = name_in(std.text.from_utf8_slice(body_of(answer)) ?? "")
+        let before = s.asked(get("/m/$words", ""))?
+
+        // Somebody is in the middle of it.
+        let reader = s.visitor()?
+        defer std.sys.Net.close_quiet(move reader)
+        s.hears(reader, get("/i/$name", ""))?
+        for _ in 0..10 { s.turn()? }
+        s.writer.write(.Chores([.Stay(mark(MINT, words, name, 0))]))
+        assert count("new/i")? + count("new/m")? + count("new/c")? == 0 && count("i")? == 1 && count("m")? == 1
+        assert std.bytes.eq(body_of(s.says(reader)?), picture)
+        assert std.bytes.eq(s.asked(get("/m/$words", ""))?, before)
+        // The same once more: nothing waits again.
+        assert starts(s.asked(post("/shelf/picture", picture.len(), picture))?, "200")
+        assert std.bytes.eq(body_of(s.asked(post("/shelf/coin", text.len(), std.bytes.of_str(text)))?), body_of(answer))
+        assert count("new/i")? + count("new/m")? + count("new/c")? == 0
     }
 }
 
 test "a body that breaks off leaves nothing, and what is longer than announced is cut" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Disk } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Kernel } {
         let s = Shop.open(rules())?
         defer s.close()
         let picture = png(5000)
         s.loses(post("/shelf/picture", 5000, picture[0..4999]))?
-        for _ in 0..200 { if !s.desk.callers.is_empty() { s.turn()? } }
-        assert s.desk.callers.is_empty() && std.sys.Fs.list("/shelf/i")?.is_empty()
+        for _ in 0..2000 { if !s.desk.callers.is_empty() { s.turn()? } }
+        assert s.desk.callers.is_empty() && s.desk.held == 0 && count("new/i")? == 0
 
         let answer = s.asked(post("/shelf/picture", 4000, picture))?
-        let name = std.enc.hex_str(std.crypto.sha256(picture[0..4000])[0..20])
-        assert starts(answer, "200") && std.sys.Fs.read("/shelf/i/$name.png")?.len() == 4000
-        assert std.sys.Fs.list("/shelf/i")?.len() == 1
+        let name = name_of(picture[0..4000])
+        assert starts(answer, "200") && std.sys.Fs.read("/shelf/new/i/$name")?.len() == 4000
+        assert count("new/i")? == 1
     }
 }
 
-test "who dawdles for a minute is cut, and who only has a slow line is not" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Disk } {
+test "who says nothing for a minute is cut, and who only has a slow line is not" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Kernel } {
         let s = Shop.open(rules())?
         defer s.close()
-        // One sends a word and nothing more. The other one is not fast, but gets on.
-        let dawdler = s.visitor()?
-        defer std.sys.Net.close_quiet(move dawdler)
-        s.hears(dawdler, post("/shelf/picture", 5000, b"GIF89a"))?
+        // One sends a word and nothing more. The other one gets on, but as slowly as over a telephone of the nineties.
+        let silent = s.visitor()?
+        defer std.sys.Net.close_quiet(move silent)
+        s.hears(silent, post("/shelf/picture", 5000, b"GIF89a"))?
         let picture = png(4_000_000)
-        let request = post("/shelf/picture", picture.len(), picture)
         let slow = s.visitor()?
         defer std.sys.Net.close_quiet(move slow)
-        s.hears_slowly(slow, request)?
-        assert starts(s.says(dawdler)?, "408")
+        s.hears_slowly(slow, post("/shelf/picture", picture.len(), picture), 40)?
+        assert starts(s.says(silent)?, "408")
         assert starts(s.says(slow)?, "200")
-        assert std.sys.Fs.list("/shelf/i")?.len() == 1
+        assert count("new/i")? == 1
+    }
+}
+
+test "who sends one byte after the other to keep its place is cut after half an hour" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Kernel } {
+        let s = Shop.open(rules())?
+        defer s.close()
+        let visitor = s.visitor()?
+        defer std.sys.Net.close_quiet(move visitor)
+        s.hears(visitor, post("/shelf/picture", 5000, b"GIF89a"))?
+        for _ in 0..35 {
+            std.sys.Clock.Test.advance(std.time.millis(50_000))
+            s.hears(visitor, post_end(b"."))?
+            for _ in 0..5 { s.turn()? }
+        }
+        assert s.desk.callers.len() == 1 && s.so_far(visitor)?.is_empty()
+        std.sys.Clock.Test.advance(std.time.millis(50_000))
+        assert starts(s.so_far(visitor)?, "408")
     }
 }
 
 test "who does not take what it asked for is hung up on after a minute" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Disk } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Kernel } {
         let s = Shop.open(rules())?
         defer s.close()
         std.sys.Fs.write("/shelf/i/$GIF_NAME", png(14_000_000))?
@@ -387,6 +596,12 @@ test "who does not take what it asked for is hung up on after a minute" {
         defer std.sys.Net.close_quiet(move idle)
         s.hears(idle, get("/i/$GIF_NAME", ""))?
         for _ in 0..100 { s.turn()? }
+        // What counts for him is what is out: the head, and all that was read but not what is still here of it.
+        let there = s.desk.callers.values()[0].clone()
+        let head = there.moved + (there.outbox.len() - there.sent) - there.at
+        assert there.at > 0 && head > 200 && head < 600
+        // The kernel keeps a lot for him, and that counts as well.
+        assert s.desk.held > CALLER_LEAST + 3 * PIECE
         std.sys.Clock.Test.advance(std.time.millis(59_000))
         for _ in 0..5 { s.turn()? }
         assert s.desk.callers.len() == 1
@@ -397,14 +612,14 @@ test "who does not take what it asked for is hung up on after a minute" {
 }
 
 test "a refusal waits for the end of the body, if anybody knows when that is" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Disk } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Kernel } {
         let s = Shop.open(Rules { is_open: false, ..rules() })?
         defer s.close()
         // A browser that is answered while it still sends may take that for a broken connection.
         let picture = png(4_000_000)
         let slow = s.visitor()?
         defer std.sys.Net.close_quiet(move slow)
-        s.hears_slowly(slow, post("/shelf/picture", 4_000_000, picture[0..3_999_999]))?
+        s.hears_slowly(slow, post("/shelf/picture", 4_000_000, picture[0..3_999_999]), 2)?
         assert s.so_far(slow)?.is_empty()
         s.hears(slow, post_end(picture))?
         let answer = s.says(slow)?
@@ -436,22 +651,27 @@ test "a refusal waits for the end of the body, if anybody knows when that is" {
 }
 
 test "a closed shelf takes nothing, and still gives what it has" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Disk } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Kernel } {
         let closed = Rules { is_open: false, ..rules() }
         let s = Shop.open(closed)?
         defer s.close()
-        assert said(.Picture, GIF).starts_with("200")
+        assert said(.Picture, std.bytes.of_str(GIF)).starts_with("200")
         let answer = s.asked(post("/shelf/picture", 2_000_000, png(2_000_000)))?
         assert starts(answer, "403") && head_of(answer).contains("access-control-allow-origin: https://bloodclient.app\r\n")
         assert starts(s.asked(post("/shelf/coin", 2, b"{}"))?, "403")
         assert starts(s.asked(get("/i/$GIF_NAME", ""))?, "200")
-        assert std.bytes.eq(body_of(s.asked(get("/shelf/health", ""))?), b"{\"ok\":true,\"open\":false}")
-        assert std.sys.Fs.list("/shelf/i")?.len() == 1
+        assert count("new/i")? == 1
+        // It also says whether the keeper has seen the chain in the last ten minutes.
+        assert std.bytes.eq(body_of(s.asked(get("/shelf/health", ""))?), b"{\"ok\":true,\"open\":false,\"chain\":false}")
+        s.writer.write(.Chores([.Seen]))
+        assert std.bytes.eq(body_of(s.asked(get("/shelf/health", ""))?), b"{\"ok\":true,\"open\":false,\"chain\":true}")
+        std.sys.Clock.Test.advance(std.time.millis(600_000))
+        assert std.bytes.eq(body_of(s.asked(get("/shelf/health", ""))?), b"{\"ok\":true,\"open\":false,\"chain\":false}")
     }
 }
 
 test "what is asked in the wrong way gets a plain answer" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Disk } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Kernel } {
         let s = Shop.open(rules())?
         defer s.close()
         for (request, status) in [
@@ -491,51 +711,448 @@ test "what is asked in the wrong way gets a plain answer" {
     }
 }
 
-test "one address hands in sixty files a minute, and another one is not held back by it" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Disk } {
-        let s = Shop.open(rules())?
-        defer s.close()
-        for _ in 0..PER_MINUTE { assert starts(s.asked(post("/shelf/picture", 6, b"GIF89a"))?, "200") }
-        assert starts(s.asked(post("/shelf/picture", 6, b"GIF89a"))?, "429")
-        let other = std.bytes.Bytes.new()
-        other.push_str("POST /shelf/picture HTTP/1.1\r\nX-Blood-Real-Peer: 203.0.113.8\r\nContent-Length: 6\r\n\r\nGIF89a")
-        assert starts(s.asked(other)?, "200")
-        std.sys.Clock.Test.advance(std.time.millis(60_000))
-        assert starts(s.asked(post("/shelf/picture", 6, b"GIF89a"))?, "200")
+test "with IPv6 a network is what one line gets, and not one address" {
+    for (who, own, around) in [
+        ("203.0.113.7", "cb007107", "cb0071"), ("::ffff:203.0.113.7", "cb007107", "cb0071"),
+        ("2001:db8:1:2::1", "20010db800010002", "20010db80001"), ("2001:db8:1:2:ffff:ffff:ffff:ffff", "20010db800010002", "20010db80001"),
+        ("2001:db8:1:3::1", "20010db800010003", "20010db80001"), ("", "", ""), ("nobody", "nobody", ""),
+    ] {
+        assert networks_of(who) == (own.clone(), around.clone())
     }
 }
 
-test "the seventeenth body at once has to wait" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Disk } {
+/// Whether somebody with this address could hand in a file of this size now.
+priv fn Desk.takes(mut d: Desk, who: str, size: u64) -> bool needs { std.sys.Clock, Kernel } {
+    let (own, around) = networks_of(who)
+    (try d.may_hand_in(own, around, size, std.sys.Clock.now())) is .Ok(_)
+}
+
+test "one network hands in as much as three hundred coins need, and another one is not held back by it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Kernel } {
         let s = Shop.open(rules())?
         defer s.close()
+        // Small files need their turn at the disk like any other. Two of them for each coin.
+        for _ in 0..600 { assert s.desk.takes("203.0.113.7", 100) }
+        assert starts(s.asked(dot())?, "429") && !s.desk.takes("203.0.113.7", BODY_MAX)
+        assert starts(s.asked(post_from("203.0.113.8", "/shelf/picture", GIF.len(), std.bytes.of_str(GIF)))?, "200")
+        // After some seconds there is room for the next one, and after an hour everything is forgotten.
+        std.sys.Clock.Test.advance(std.time.millis(6_100))
+        assert starts(s.asked(dot())?, "200") && starts(s.asked(dot())?, "429")
+        std.sys.Clock.Test.advance(std.time.millis(3_610_000))
+        s.turn()?
+        assert s.desk.levels.is_empty()
+
+        // The biggest pictures, 152 of them. Every address of the same line counts.
+        for i in 0..152 { assert s.desk.takes("2001:db8:1:2::${i + 1}", BODY_MAX) }
+        assert !s.desk.takes("2001:db8:1:2:a:b:c:d", BODY_MAX) && s.desk.takes("2001:db8:1:3::1", BODY_MAX)
+        // And whoever has 65,536 lines gets as much as eight.
+        let taken: u64 = 0
+        for i in 0..5_000 { if s.desk.takes("2001:db8:1:${i + 10}::1", BODY_MAX) { taken += 1 } }
+        assert taken > 1000 && taken < 1100
+        assert s.desk.takes("2001:db8:2:2::1", BODY_MAX)
+    }
+}
+
+test "if there are too many, those go whose network has the most of them" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Kernel } {
+        let s = Shop.open(Rules { places: 100, ..rules() })?
+        defer s.close()
+        // Somebody launches, and only half of the picture is there yet. Somebody else reads, and takes his time.
+        let picture = png(700_000)
+        let request = post_from("198.51.100.1", "/shelf/picture", picture.len(), picture)
+        let launcher = s.visitor()?
+        defer std.sys.Net.close_quiet(move launcher)
+        s.hears(launcher, cut(request, 0, 350_000))?
+        let others = s.crowd(5, post_from("192.0.2.9", "/shelf/picture", 5000, b"GIF89a"))?
+        std.sys.Clock.Test.advance(std.time.millis(20_000))
+        // Here comes a whole network, every connection from another address and each with one word.
+        let crowd: Vec<i32> = []
+        for i in 0..200 {
+            for raw in s.crowd(1, post_from("2001:db8:1:$i::1", "/shelf/picture", 5000, b"GIF89a"))? { crowd.push(raw) }
+            assert s.desk.callers.len() <= 100
+        }
+        s.hears(launcher, cut(request, 350_000, request.len()))?
+        assert starts(s.says(launcher)?, "200")
+        // Whoever comes now gets in as well.
+        assert starts(s.asked(post_from("198.51.100.2", "/shelf/picture", picture.len(), picture))?, "200")
+        assert still_there(others) == 5
+        let left = still_there(crowd)
+        assert left > 60 && left < 100
+    }
+}
+
+test "if the memory is full, those go whose network has the most of it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Kernel } {
+        let room: u64 = 48_000_000
+        let s = Shop.open(Rules { room, ..rules() })?
+        defer s.close()
+        // Somebody launches over a slow line, and has been here longer than all others.
+        let picture = png(700_000)
+        let request = post_from("198.51.100.1", "/shelf/picture", picture.len(), picture)
+        let launcher = s.visitor()?
+        defer std.sys.Net.close_quiet(move launcher)
+        s.hears(launcher, cut(request, 0, 350_000))?
+        std.sys.Clock.Test.advance(std.time.millis(30_000))
+        // Two others have a fast one. Each of them sends almost all of six big files at once, and keeps the rest.
+        let big = png(5_000_000)
+        let greedy: Vec<i32> = []
+        for i in 0..12 {
+            greedy.push(s.filled(if i % 2 == 0 { "192.0.2.1" } else { "203.0.113.1" }, big)?)
+            assert s.desk.held <= room
+        }
+        s.hears(launcher, cut(request, 350_000, request.len()))?
+        assert starts(s.says(launcher)?, "200")
+        let left = still_there(greedy)
+        assert left >= 6 && left < 10
+    }
+}
+
+test "if everybody has a network of his own and the memory is full, those go who have been here for the longest time" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Kernel } {
+        let room: u64 = 40_000_000
+        let s = Shop.open(Rules { room, ..rules() })?
+        defer s.close()
+        // One of them comes every two seconds, and there is room for seven.
+        let big = png(5_000_000)
+        let greedy: Vec<i32> = []
+        for i in 0..10 {
+            greedy.push(s.filled("10.0.$i.1", big)?)
+            std.sys.Clock.Test.advance(std.time.millis(2_000))
+        }
+        // Two people launch, one after the other, and each of them needs ten seconds. The first one has a slower line than anybody
+        // else here, and the second one a bigger picture.
+        for (n, size) in [(1u64, 1_000_000u64), (2, 6_000_000)] {
+            let picture = png(size)
+            let request = post_from("198.51.$n.1", "/shelf/picture", size, picture)
+            let launcher = s.visitor()?
+            defer std.sys.Net.close_quiet(move launcher)
+            for i in 0..5 {
+                s.hears(launcher, cut(request, i * size / 5, (i + 1) * size / 5))?
+                greedy.push(s.filled("10.$n.$i.1", big)?)
+                std.sys.Clock.Test.advance(std.time.millis(2_000))
+                assert s.desk.held <= room
+            }
+            s.hears(launcher, cut(request, size, request.len()))?
+            assert starts(s.says(launcher)?, "200")
+        }
+        let left = still_there(greedy)
+        assert left > 4 && left < 8
+    }
+}
+
+test "if everybody has a network of his own and there are too many, the slowest go" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Kernel } {
+        let s = Shop.open(Rules { places: 40, ..rules() })?
+        defer s.close()
+        let picture = png(2_000_000)
+        let request = post_from("198.51.100.1", "/shelf/picture", picture.len(), picture)
+        let launcher = s.visitor()?
+        defer std.sys.Net.close_quiet(move launcher)
+        // One has asked for a big file, and takes only the beginning of it.
+        std.sys.Fs.write("/shelf/i/$GIF_NAME", png(14_000_000))?
+        let reader = s.visitor()?
+        defer std.sys.Net.close_quiet(move reader)
+        s.hears(reader, get("/i/$GIF_NAME", "X-Blood-Real-Peer: 192.0.2.1\r\n"))?
+        // Everybody else has a network of his own and says one word. They keep coming all the time, and the launcher needs forty seconds.
+        let silent: Vec<i32> = []
+        for step in 0..20 {
+            for i in 0..5 {
+                for raw in s.crowd(1, post_from("10.$step.$i.1", "/shelf/picture", 5000, b"GIF89a"))? { silent.push(raw) }
+            }
+            s.hears(launcher, cut(request, step * 100_000, (step + 1) * 100_000))?
+            std.sys.Clock.Test.advance(std.time.millis(2_000))
+            s.turn()?
+            assert s.desk.callers.len() <= 40
+        }
+        s.hears(launcher, cut(request, 2_000_000, request.len()))?
+        assert starts(s.says(launcher)?, "200")
+        assert still_there(silent) < 40
+    }
+}
+
+test "at the disk, the network that has handed in the least comes first" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Kernel } {
+        let s = Shop.open(rules())?
+        defer s.close()
+        // One hands in twelve files at once, from as many lines of the same network. The disk is busy, so nothing is written yet.
         let visitors: Vec<i32> = []
-        for _ in 0..BODIES_MAX {
+        for i in 0..13 {
             let visitor = s.visitor()?
             errdefer std.sys.Net.close_quiet(move visitor)
-            s.hears(visitor, post("/shelf/picture", 6, b"GIF"))?
+            let who = if i < 12 { "2001:db8:1:$i::1" } else { "198.51.100.1" }
+            std.sys.Net.send(visitor, post_from(who, "/shelf/picture", GIF.len(), std.bytes.of_str(GIF)).view_of())?
+            for _ in 0..5 { s.desk.turn(s.listener, mut s.poll, s.line, 100_000)? }
             visitors.push(std.os.into_raw(move visitor))
         }
-        for _ in 0..50 { s.turn()? }
-        let answer = s.asked(post("/shelf/picture", 6, b"GIF89a"))?
-        assert starts(answer, "503") && head_of(answer).contains("\r\nretry-after: 2\r\n")
-        let end = std.bytes.Bytes.new()
-        end.push_str("89a")
-        for raw in visitors {
-            let visitor = std.os.from_raw(raw)
-            defer std.sys.Net.close_quiet(move visitor)
-            s.hears(visitor, end)?
-            assert starts(s.says(visitor)?, "200")
+        assert s.desk.away == AWAY_MAX && s.desk.whole.len() == 11
+        // The number of who came last is 13. Two were at the disk already, and then it is its turn.
+        let turns: Vec<u64> = []
+        while s.writer.jobs.try_recv() is .Ok(job) {
+            if job is .Keep { number, .. } { turns.push(number) }
+            s.writer.write(move job)
+            for _ in 0..5 { s.desk.turn(s.listener, mut s.poll, s.line, 100_000)? }
         }
-        assert starts(s.asked(post("/shelf/picture", 6, b"GIF89a"))?, "200")
+        assert turns == [1, 2, 13, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        assert still_there(visitors) == 0
+    }
+}
+
+test "who gets the place of somebody who had to go is not taken for him" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, Kernel } {
+        let s = Shop.open(Rules { places: 16, ..rules() })?
+        defer s.close()
+        // The disk is busy, so two are there and the others wait. For the seventeenth, the first two of those who wait have to go,
+        // and the last one gets the descriptor of one of them.
+        let visitors: Vec<i32> = []
+        for i in 0..18 {
+            let visitor = s.visitor()?
+            errdefer std.sys.Net.close_quiet(move visitor)
+            std.sys.Net.send(visitor, post_from("10.0.$i.1", "/shelf/picture", GIF.len(), std.bytes.of_str(GIF)).view_of())?
+            for _ in 0..5 { s.desk.turn(s.listener, mut s.poll, s.line, 100_000)? }
+            visitors.push(std.os.into_raw(move visitor))
+            std.sys.Clock.Test.advance(std.time.millis(1_000))
+        }
+        assert s.desk.callers.len() == 16 && s.desk.whole.len() == 16
+        for _ in 0..100 { s.turn()? }
+        assert s.desk.callers.is_empty() && s.desk.whole.is_empty()
+        let answered: Vec<u64> = []
+        for i in 0..18 {
+            let visitor = std.os.from_raw(visitors[i])
+            let out = std.bytes.Bytes.new()
+            if (try std.sys.Net.recv_upto(visitor, mut out, 4096)) is .Ok(_) && starts(out, "200") { answered.push(i) }
+            std.sys.Net.close_quiet(move visitor)
+        }
+        assert answered == [0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     }
 }
 
 test "a disk without room gets no more files" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Disk } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Kernel } {
         let s = Shop.open(Rules { root: "/shelf", min_free: 1 << 60, ..rules() })?
         defer s.close()
-        assert starts(s.asked(post("/shelf/picture", 6, b"GIF89a"))?, "507")
-        assert std.sys.Fs.list("/shelf/i")?.is_empty()
+        assert starts(s.asked(dot())?, "507")
+        assert count("new/i")? == 0
+    }
+}
+
+/// The account of a coin as pump.fun makes it. `changer` and `closer`: who may still change it or close it, 0 for nobody.
+priv fn account(mint: str, link: str, changer: u8, closer: u8) -> Vec<u8> {
+    let key = key(mint)
+    let words = std.bytes.Bytes.new()
+    for _ in 0..32 { words.push_byte(changer) }
+    words.push_bytes(key)
+    for word in ["a", "b", link.clone()] {
+        words.push_u32_le(word.len().to_u32())
+        words.push_str(word)
+    }
+    words.push_u32_le(0)
+    let pointer = std.bytes.Bytes.zeroed(32)
+    pointer.push_bytes(key)
+    let close = std.bytes.Bytes.new()
+    for _ in 0..32 { close.push_byte(closer) }
+    let out = std.bytes.Bytes.zeroed(165)
+    out.push_byte(1)
+    for (kind, part) in [(3u16, close), (18, pointer), (19, words)] {
+        out.push_u16_le(kind)
+        out.push_u16_le(part.len().to_u16())
+        out.push_bytes(part.view_of())
+    }
+    out.view_of().to_vec()
+}
+
+test "a coin says in its own account which text is its own" {
+    // The one of $BLOOD, as it is on the chain.
+    let blood = std.enc.base64_decode_vec(std.bytes.of_str("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA6KDvSJhlAwAGAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAARIAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAZ/oGKVUo5asFo5ZwTPC5zPVqnx5GwvDWqgrEH4yyDvEwCxAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABn+gYpVSjlqwWjlnBM8LnM9WqfHkbC8NaqCsQfjLIO8MAAAAQmxvb2QgQ2xpZW50BQAAAEJMT09EUAAAAGh0dHBzOi8vaXBmcy5pby9pcGZzL2JhZmtyZWlobmtvbnp2NHg0cWc1ZG91eG1xaHpnYjJiYW9pMmJvY2F1NWtnaHl2ZmJ3c292NnQzcDRpAAAAAA=="), .Standard)?
+    let mint = key(MINT)
+    assert link_of(blood, mint) == .Some(("https://ipfs.io/ipfs/bafkreihnkonzv4x4qg5douxmqhzgb2baoi2bocau5kghyvfbwsov6t3p4i", true))
+    assert link_of(account(MINT, "https://a.b/m/c", 0, 0), mint) == .Some(("https://a.b/m/c", true))
+    // Whoever can still change it or close it could lend it out again and again.
+    assert link_of(account(MINT, "https://a.b/m/c", 7, 0), mint) == .Some(("https://a.b/m/c", false))
+    assert link_of(account(MINT, "https://a.b/m/c", 0, 7), mint) == .Some(("https://a.b/m/c", false))
+    // The words of another coin, a wallet, and whatever breaks off somewhere.
+    assert link_of(account(MINT_2, "https://a.b/m/c", 0, 0), mint) is .None
+    blood[165] = 2
+    assert link_of(blood, mint) is .None
+    let whole = account(MINT, "https://a.b/m/c", 0, 0)
+    for n in 0..whole.len() - 5 { assert link_of(whole[0..n], mint) is .None }
+    for i in 166..whole.len() {
+        // No byte can bring it down.
+        let odd = whole.clone()
+        odd[i] = 0xff
+        let _ = link_of(odd, mint)
+    }
+}
+
+/// What the node answers for these accounts.
+priv fn told(accounts: [Option<(str, Vec<u8>)>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"context\":{\"apiVersion\":\"2.2.0\",\"slot\":487968280},\"value\":[")
+    for i in 0..accounts.len() {
+        if i > 0 { out.push_str(",") }
+        match accounts[i].clone() {
+            .None => out.push_str("null"),
+            .Some((owner, data)) => out.push_str("{\"data\":[\"${std.enc.base64_str(data, .Standard)}\",\"base64\"],\"executable\":false,\"lamports\":1,\"owner\":\"$owner\",\"space\":${data.len()}}"),
+        }
+    }
+    out.push_str("]}}")
+    out.view_of().to_vec()
+}
+
+priv const PROGRAM: str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+
+priv fn mark(mint: str, text: str, picture: str, since_ns: i64) -> Mark { Mark { path: "/c/$mint.$text.$picture", mint: mint.clone(), text: text.clone(), picture: picture.clone(), since_ns } }
+
+test "what the chain says about a coin" {
+    let marks = [mark(MINT, "krjbf23k", GIF_NAME, 0), mark(MINT_2, "krjbf23k", GIF_NAME, 0)]
+    assert question(marks) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getMultipleAccounts\",\"params\":[[\"$MINT\",\"$MINT_2\"],{\"encoding\":\"base64\",\"commitment\":\"confirmed\",\"dataSlice\":{\"offset\":0,\"length\":2048}}]}"
+    let link = "$URL/m/krjbf23k"
+    let none: Option<(str, Vec<u8>)> = .None
+    for (account, word) in [
+        (none.clone(), Word.Nobody),
+        (.Some((PROGRAM.clone(), account(MINT, link, 0, 0))), Word.Yes),
+        (.Some((PROGRAM.clone(), account(MINT, link, 7, 0))), Word.Open),
+        (.Some((PROGRAM.clone(), account(MINT, "${link}3", 0, 0))), Word.Other),
+        (.Some((PROGRAM.clone(), account(MINT, "https://ipfs.io/ipfs/a", 0, 0))), Word.Other),
+        // Another program could write whatever it wants, and a wallet is no coin.
+        (.Some(("11111111111111111111111111111111", account(MINT, link, 0, 0))), Word.Other),
+        (.Some((PROGRAM.clone(), [])), Word.Other),
+    ] {
+        let (words, slot) = words_of(told([account.clone(), none.clone()]), marks, URL)?
+        assert words == [word, Word.Nobody] && slot == 487_968_280
+    }
+    // Fewer answers than questions say nothing about the rest, and what is no answer says nothing at all.
+    assert words_of(told([none]), marks, URL)?.0 == [Word.Nobody, Word.Open]
+    for answer in ["", "{}", "{\"error\":{\"code\":-32602}}", "{\"result\":{\"context\":{\"slot\":1},\"value\":null}}"] {
+        assert (try words_of(std.bytes.of_str(answer), marks, URL)) is .Err(_)
+    }
+}
+
+/// The hour in which the next tests take place, and something that has waited so many hours by then.
+priv const NOW_NS: i64 = 5000 * HOUR_NS
+
+priv fn file(path: str, hours: i64) -> Waiting { Waiting { path: path.clone(), size: 1000, since_ns: NOW_NS - hours * HOUR_NS } }
+
+/// What the keeper wants to have done, one word for each.
+priv fn wanted(all: [Waiting], words: [Word], most: u64) -> Vec<str> {
+    let marks: Vec<Mark> = []
+    for w in all { if Mark.of(w) is .Some(mark) { marks.push(mark) } }
+    let out: Vec<str> = []
+    for chore in chores_of(all, marks, words, NOW_NS, most) {
+        out.push(match chore {
+            .Stay(mark) => "stay ${mark.path}",
+            .Go { path, since_ns: _ } => "go $path",
+            .Seen => "seen",
+        })
+    }
+    out
+}
+
+test "what nobody launches with goes after three days, and what is on the chain stays" {
+    let (c, m, i) = ("/c/$MINT.krjbf23k.$GIF_NAME", "/m/krjbf23k", "/i/$GIF_NAME")
+    let nothing: Vec<str> = []
+    for (hours, word, want) in [
+        (71i64, Word.Nobody, nothing.clone()), (73, Word.Nobody, ["go $c", "go $m", "go $i"]),
+        // Something else is at the address. That may be a mistake of ours, so it has more time.
+        (719, Word.Other, nothing.clone()), (721, Word.Other, ["go $c", "go $m", "go $i"]),
+        (4000, Word.Open, nothing), (0, Word.Yes, ["stay $c"]), (4000, Word.Yes, ["stay $c"]),
+    ] {
+        let all: Vec<Waiting> = [file(c, hours), file(m, hours), file(i, hours)]
+        assert wanted(all, [word], 1 << 60) == want
+    }
+    // A picture alone, and what is left of a file that was never finished.
+    assert wanted([file(i, 71), file("/m/.krjbf23k.tmp", 71)], [], 1 << 60).is_empty()
+    assert wanted([file(i, 73), file("/m/.krjbf23k.tmp", 73)], [], 1 << 60) == ["go $i", "go /m/.krjbf23k.tmp"]
+    // Two coins with the same words. One of them never came, and the other one still can.
+    let second = "/c/$MINT_2.krjbf23k.$GIF_NAME"
+    assert wanted([file(c, 100), file(second, 1), file(m, 1), file(i, 1)], [.Nobody, .Nobody], 1 << 60) == ["go $c"]
+    assert wanted([file(c, 100), file(second, 100), file(m, 100), file(i, 100)], [.Nobody, .Yes], 1 << 60) == ["go $c", "stay $second"]
+}
+
+test "if too much waits, the oldest goes earlier, but nobody loses the time to sign" {
+    let all: Vec<Waiting> = []
+    let words: Vec<Word> = []
+    for n in 0..10 {
+        for kind in ["c/$MINT.krjbf23$n.${n}${GIF_NAME[1..44]}", "m/krjbf23$n", "i/${n}${GIF_NAME[1..44]}"] { all.push(file("/$kind", n.to_i64())) }
+        words.push(.Nobody)
+    }
+    // Every file counts for a megabyte, so there is room for six coins of three files.
+    assert wanted(all, words, 30_000_000).is_empty()
+    let gone = wanted(all, words, 18_000_000)
+    assert gone.len() == 12
+    for n in 6..10 { assert gone.contains("go /m/krjbf23$n") && gone.contains("go /i/${n}${GIF_NAME[1..44]}") }
+    // What came half an hour ago or later stays, however little room there is.
+    assert wanted(all, words, 0).len() == 27
+    // What the chain has not answered for stays as well.
+    words[9] = .Open
+    let gone = wanted(all, words, 18_000_000)
+    assert gone.len() == 9 && !gone.contains("go /m/krjbf239")
+}
+
+/// A node that answers what the test has written down for it: one file for the time, and two for the accounts, because it
+/// can be asked for our coin first or last.
+priv layer Told: Node needs { std.sys.Fs } {
+    fn ask(_node: std.sys.SocketAddr, question: str) -> Vec<u8> fails { std.sys.IoError } {
+        std.sys.Fs.read(if question.contains("getBlockTime") { "/node/time" } else if question.contains("[\"$MINT\"") { "/node/first" } else { "/node/last" })?
+    }
+}
+
+test "what is on the chain moves to those that stay, but only a node that is up to date lets something go" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live, Told } {
+        lay_out()?
+        std.sys.Fs.make_dir_all("/node")?
+        let (line, writer, keeper) = lines(rules(), std.sys.SocketAddr.localhost(1))
+        defer writer.close()
+        defer keeper.close()
+        defer line.close()
+        // One of them launches, and the other one never does.
+        assert said(.Picture, std.bytes.of_str(GIF)).starts_with("200")
+        let text = name_in(said_to(coin(MINT, "a")))
+        let other = said_to(coin(MINT_2, "b"))
+        assert other.starts_with("200") && count("new/c")? == 2 && count("new/m")? == 2
+        std.sys.Clock.Test.advance(std.time.millis(73 * 3_600_000))
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+
+        // Without an answer nobody knows anything, and what is no answer is no better.
+        assert keeper.look()?.is_empty()
+        for file in ["first", "last"] { std.sys.Fs.write("/node/$file", std.bytes.of_str("Bad Gateway"))? }
+        assert keeper.look()?.is_empty()
+
+        // This node is ten minutes behind, so it only knows what is there.
+        let mine: Option<(str, Vec<u8>)> = .Some((PROGRAM.clone(), account(MINT, "$URL/m/$text", 0, 0)))
+        let none: Option<(str, Vec<u8>)> = .None
+        std.sys.Fs.write("/node/first", told([mine.clone(), none.clone()]))?
+        std.sys.Fs.write("/node/last", told([none, mine]))?
+        std.sys.Fs.write("/node/time", std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":${now - 600}}"))?
+        let chores = keeper.look()?
+        assert chores.len() == 1 && chores[0] is .Stay(_)
+
+        // And this one knows everything.
+        std.sys.Fs.write("/node/time", std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":${now - 590}}"))?
+        writer.write(.Chores(keeper.look()?))
+        assert all_waiting("/shelf")?.is_empty() && count("i")? == 1 && count("m")? == 1
+        assert std.sys.Fs.exists("/shelf/m/$text")? && std.sys.Fs.exists("/shelf/new/seen")?
+    }
+}
+
+test "nothing goes in the moment in which somebody hands it in again" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Live } {
+        lay_out()?
+        let (line, writer, keeper) = lines(rules(), std.sys.SocketAddr.localhost(1))
+        defer writer.close()
+        defer keeper.close()
+        defer line.close()
+        assert said(.Picture, std.bytes.of_str(GIF)).starts_with("200") && said_to(coin(MINT, "a")).starts_with("200")
+        // The keeper has looked, and has decided that all of it is too old.
+        let chores: Vec<Chore> = []
+        for w in all_waiting("/shelf")? { chores.push(.Go { path: w.path.clone(), since_ns: w.since_ns }) }
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert said_to(coin(MINT, "a")).starts_with("200")
+        writer.write(.Chores(move chores))
+        assert count("new/c")? == 1 && count("new/m")? == 1 && count("new/i")? == 1
+        // Nobody comes back this time.
+        let chores: Vec<Chore> = []
+        for w in all_waiting("/shelf")? { chores.push(.Go { path: w.path.clone(), since_ns: w.since_ns }) }
+        writer.write(.Chores(move chores))
+        assert all_waiting("/shelf")?.is_empty()
     }
 }
