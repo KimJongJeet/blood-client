@@ -53,6 +53,10 @@ type RingEntry = {
 /** Bounded in-memory ring cache keyed by `(mint, step, what, unit)` so brief Blood SVM restarts serve seamless candles. */
 const ringCache = new Map<string, RingEntry>();
 
+/** Nobody sees more digits than these on a chart, and all of them together were half of the answer. */
+const brief = (n: number) => Number(n.toPrecision(7));
+const short = ({ time, open, high, low, close, volume }: Candle): Candle => ({ time, open: brief(open), high: brief(high), low: brief(low), close: brief(close), volume: brief(volume) });
+
 function isStep(value: string): value is Step {
   return Object.hasOwn(STEP_SECONDS, value);
 }
@@ -182,7 +186,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ mint
       const parsedJson: unknown = JSON.parse(raw);
       const parsed = readOurCandles(parsedJson, { what, unit });
       if (parsed) {
-        const cleaned = clean(parsed.candles);
+        const cleaned = clean(parsed.candles).map(short);
         const candles = before !== null ? cleaned.filter((candle) => candle.time < before) : cleaned;
         if (candles.length > 0) {
           writeWarmEntry(cacheKey, parsed.whole, candles, before, now);

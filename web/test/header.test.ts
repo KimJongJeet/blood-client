@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -31,6 +31,17 @@ test("every page of the menu has a picture of eleven by eleven pixels in the ink
 test("every page in the menu can be gone to, the launchpad as well", () => {
   assert.ok(list("MAIN").includes('"/launchpad"'));
   assert.doesNotMatch(header, /aria-disabled|SHUT/);
+});
+
+test("no page is fetched because a link to it can be seen", () => {
+  const src = new URL("../src/", import.meta.url);
+  const eager = readdirSync(src, { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".tsx")).flatMap((file) => {
+    const text = readFileSync(new URL(file.replaceAll("\\", "/"), src), "utf8");
+    if (file.endsWith("Way.tsx") || !text.includes('from "next/link"')) return [];
+    // From one link to the next, so that all that stands in a tag is there, and a little more.
+    return text.split(/<Link(?=\s)/).slice(1).flatMap((tag) => (tag.split("</Link>")[0].includes("prefetch={false}") ? [] : [`${file}: <Link${tag.slice(0, 60).replace(/\s+/g, " ")}`]));
+  });
+  assert.deepEqual(eager, [], "Way fetches a page when somebody comes near its link");
 });
 
 test("the header has its shape before any script runs", async () => {

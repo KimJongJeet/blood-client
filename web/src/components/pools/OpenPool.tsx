@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { openWith, type Stage } from "@/lib/carry";
@@ -14,6 +13,7 @@ import { connectWallet, wallet } from "@/lib/wallet";
 import { Act, busy } from "../trade/Act";
 import { AmountGlass, levelOf, usable } from "../trade/AmountGlass";
 import { Rates } from "../trade/Rates";
+import { Way } from "../Way";
 import { Cares } from "./Cares";
 
 const FEES = [25, 50, 100, 200];
@@ -78,7 +78,7 @@ export function OpenPool() {
       </p>
       <Cares a={pair[0]} b={pair[1]} has={[units[0], units[1]]} />
       <p className="mb-2.5 mt-2 flex justify-between gap-4 px-1 text-[16px] font-medium text-white/85">
-        Fee on every swap <Link href="/docs/amm-fees" className="text-white transition-colors hover:text-accent">How fees work</Link>
+        Fee on every swap <Way href="/docs/amm-fees" className="text-white transition-colors hover:text-accent">How fees work</Way>
       </p>
       <Rates name="Fee" value={fee} onChange={setFee} choices={FEES} most={FEE_MAX} />
       <Act stage={stage} tell={setStage} onClick={() => void act()} done="The pool is open">

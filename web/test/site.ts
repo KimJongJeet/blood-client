@@ -18,8 +18,10 @@ const HOME = pathToFileURL(SRC).href;
 const DNS = `export const lookup = async (name) => [{ address: name.startsWith("inside.") ? "10.0.0.7" : "1.1.1.1", family: 4 }];`;
 /** What the server does after its answer is done here at once. */
 const NEXT = "export const after = (work) => void Promise.resolve().then(work);";
-/** Nobody has opened a page here, so its address says nothing. */
-const ADDRESS = "export const useSearchParams = () => new URLSearchParams();";
+/** Whoever opens a page here says nothing about himself. */
+const HEADERS = "export const headers = async () => new Headers();";
+/** Nobody has opened a page here, so its address says nothing and leads nowhere. */
+const ADDRESS = "export const useSearchParams = () => new URLSearchParams(); export const useRouter = () => ({ prefetch: () => undefined });";
 /** What all servers of a site have in common, and what is still there after a publication. An answer that is too old is given once more while
  *  somebody asks again, and stays if that fails. */
 const CACHE = `export const unstable_cache = (ask, parts, { revalidate }) => async (...args) => {
@@ -34,7 +36,7 @@ const CACHE = `export const unstable_cache = (ask, parts, { revalidate }) => asy
   if (Date.now() - had.at > revalidate * 1_000) renew().catch(() => undefined);
   return JSON.parse(had.said);
 };`;
-const VIRTUAL = new Map([["virtual:server-only", "export {};"], ["virtual:dns", DNS], ["virtual:next", NEXT], ["virtual:cache", CACHE], ["virtual:address", ADDRESS]]);
+const VIRTUAL = new Map([["virtual:server-only", "export {};"], ["virtual:dns", DNS], ["virtual:next", NEXT], ["virtual:cache", CACHE], ["virtual:headers", HEADERS], ["virtual:address", ADDRESS]]);
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -42,6 +44,7 @@ registerHooks({
     if (specifier === "server-only") return { shortCircuit: true, url: "virtual:server-only" };
     if (specifier === "next/server" && parent.startsWith(HOME)) return { shortCircuit: true, url: "virtual:next" };
     if (specifier === "next/cache" && parent.startsWith(HOME)) return { shortCircuit: true, url: "virtual:cache" };
+    if (specifier === "next/headers" && parent.startsWith(HOME)) return { shortCircuit: true, url: "virtual:headers" };
     if (specifier === "next/navigation" && parent.startsWith(HOME)) return { shortCircuit: true, url: "virtual:address" };
     if (specifier === "node:dns/promises" && parent.startsWith(HOME)) return { shortCircuit: true, url: "virtual:dns" };
     const path = specifier.startsWith("@/") ? resolve(SRC, specifier.slice(2)) : specifier.startsWith(".") && parent.startsWith(HOME) ? resolve(dirname(fileURLToPath(parent)), specifier) : null;

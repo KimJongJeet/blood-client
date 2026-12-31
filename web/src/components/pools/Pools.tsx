@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { useState } from "react";
 import { Fountain } from "@/lib/fountain";
 import { useHoldings } from "@/lib/holdings";
@@ -8,6 +7,7 @@ import { usePools } from "@/lib/pools";
 import { brief, dollars, percent, type PoolView, toNumber, worthOf } from "@/lib/token";
 import { Panorama } from "../Panorama";
 import { TokenFace } from "../trade/TokenPicker";
+import { Way } from "../Way";
 import { Window } from "../Window";
 import { OpenPool } from "./OpenPool";
 
@@ -68,14 +68,14 @@ export function Pools() {
 function Row({ pool, mine }: { pool: PoolView; mine: number }) {
   return (
     <li className="border-t border-white/10 first:border-t-0">
-      <Link href={`/pools/${pool.address}`} className="flex min-h-[68px] items-center gap-3 px-4 py-2.5 text-[17px] tabular-nums transition-colors hover:bg-blood/20">
+      <Way href={`/pools/${pool.address}`} className="flex min-h-[68px] items-center gap-3 px-4 py-2.5 text-[17px] tabular-nums transition-colors hover:bg-blood/20">
         <Pair pool={pool} className="size-8 text-[16px]" />
         <span className="min-w-0 flex-1 truncate font-semibold">{pairOf(pool)}</span>
         <span className="shrink-0 text-right">
           <span className="block font-semibold"><Inside pool={pool} /></span>
           <span className="block text-[15px] text-white/65">{mine > 0 ? <span className="text-accent">{percent(mine)} yours</span> : `${percent(pool.fee / 10_000)} fee`}</span>
         </span>
-      </Link>
+      </Way>
     </li>
   );
 }

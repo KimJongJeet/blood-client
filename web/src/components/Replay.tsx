@@ -1,7 +1,6 @@
 "use client";
 
 import NumberFlow, { type Format } from "@number-flow/react";
-import Link from "next/link";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { count } from "@/lib/format";
 import { Mill } from "@/lib/mill";
@@ -9,6 +8,7 @@ import { age, dollars, price } from "@/lib/money";
 import { Figures } from "./Figures";
 import { Panorama } from "./Panorama";
 import { Face } from "./Picture";
+import { Way } from "./Way";
 
 type ReplayCoin = {
   mint: string;
@@ -153,7 +153,7 @@ export function Replay() {
               const madeSec = coin.made === null ? null : coin.made > 1e12 ? coin.made / 1000 : coin.made;
               return (
                 <li key={coin.mint} className="border-t border-white/10">
-                  <Link href={`/screener/${coin.mint}`} className={`${COLUMNS} h-[68px] text-[17px] tabular-nums transition-colors hover:bg-blood/12`}>
+                  <Way href={`/screener/${coin.mint}`} className={`${COLUMNS} h-[68px] text-[17px] tabular-nums transition-colors hover:bg-blood/12`}>
                     <span className="flex min-w-0 items-center gap-3">
                       <Face mint={coin.mint} className="size-10 rounded-full" />
                       <span className="truncate font-semibold text-white">{coin.symbol}</span>
@@ -163,7 +163,7 @@ export function Replay() {
                     <span className="text-right text-white/85">{dollars(coin.cap)}</span>
                     <span className="text-right text-white/85 max-sm:hidden">{count(coin.trades1m)}</span>
                     <span className="text-right text-white/65 max-sm:hidden">{madeSec !== null ? age(Math.max(nowSec - madeSec, 0)) : "-"}</span>
-                  </Link>
+                  </Way>
                 </li>
               );
             })

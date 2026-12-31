@@ -17,6 +17,11 @@ export const [MOST, LONGEST] = [12, 6_000];
 /** What the server says it does not have at hand yet comes with one of the next answers. After so many it is asked for by itself. */
 const TRIES = 5;
 
+/** What has come along with the page is for the first who asks, and old after so long. If it is still on its way, nobody waits longer than this
+ *  before he asks himself. */
+const [GOOD_MS, COMING_MS] = [4_000, 2_500];
+const kept = new Map<string, { until: number; answer: Promise<Answer | null> }>();
+
 /** All that has no answer yet, and what of it has not been sent. */
 const open = new Map<string, Promise<Answer>>();
 const waiting = new Map<string, Waiting>();
@@ -32,6 +37,30 @@ function answerOf(response: Response): Answer {
 /** By its own address, where the CDN may have an answer for everybody. */
 const alone = (path: string) => fetch(path, { signal: AbortSignal.timeout(TIMEOUT_MS) }).then(answerOf);
 
+function hold(path: string, answer: Promise<Answer | null>) {
+  const one = { until: Infinity, answer };
+  kept.set(path, one);
+  answer.then(() => (one.until = Date.now() + GOOD_MS), () => kept.delete(path));
+}
+
+/** What our server says at this address has come along with the page, or is on its way in it. Null if it could not tell. */
+export const keep = (path: string, text: Promise<string | null>) =>
+  hold(path, Promise.resolve(text).then((said) => (said === null ? null : { ok: true, status: 200, json: async () => JSON.parse(said) as unknown })));
+
+/** Asks for something now that somebody needs in a moment. */
+export function ahead(path: string) {
+  if (!kept.has(path) && !open.has(path)) hold(path, alone(path));
+}
+
+/** What is here already, or will be soon. */
+function take(path: string): Promise<Answer> | undefined {
+  const one = kept.get(path);
+  kept.delete(path);
+  if (!one || one.until < Date.now()) return undefined;
+  const late = new Promise<null>((give) => setTimeout(give, COMING_MS, null));
+  return Promise.race([one.answer, late]).then((answer) => answer ?? alone(path));
+}
+
 /**
  * What our server says at this address, which begins with "/api/". The first question goes out at once and by itself. Who asks again says how
  * many milliseconds that can wait for others, and gets an answer that no cache has kept.
@@ -45,7 +74,7 @@ export function wire(path: string, patience?: number): Promise<Answer> {
   if (one) one.until = Math.min(one.until, until);
   let answer = open.get(path);
   if (!answer) {
-    answer = patience === undefined ? alone(path) : new Promise<Answer>((tell, fail) => waiting.set(path, { path, until, tries: 0, tell, fail }));
+    answer = patience === undefined ? (take(path) ?? alone(path)) : new Promise<Answer>((tell, fail) => waiting.set(path, { path, until, tries: 0, tell, fail }));
     const over = () => void open.delete(path);
     open.set(path, answer);
     answer.then(over, over);

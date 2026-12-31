@@ -2,7 +2,6 @@
 
 import { ArrowRight } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
-import Link from "next/link";
 import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { Road } from "@/lib/climb";
 import { useFeed } from "@/lib/feed";
@@ -10,6 +9,7 @@ import { count } from "@/lib/format";
 import { HERE, STEPS } from "@/lib/road";
 import { WAYS } from "@/lib/way";
 import { Panorama } from "../Panorama";
+import { Way } from "../Way";
 
 /** From the foot of a lantern to the end of its name, for the three sizes in the wide picture. */
 const NAMED = [42, 48, 54];
@@ -85,7 +85,7 @@ export function Climb() {
               };
               return (
                 <li key={name} style={place} className="absolute left-[var(--tx)] top-[var(--ty)] lg:left-[calc(var(--x)*100cqw-500px)] lg:top-[var(--y)]">
-                  {href ? <Link href={href} title={says} onClick={tap} className={looks} {...hear}>{name}</Link> : <button type="button" title={says} onClick={tap} className={looks} {...hear}>{name}</button>}
+                  {href ? <Way href={href} title={says} onClick={tap} className={looks} {...hear}>{name}</Way> : <button type="button" title={says} onClick={tap} className={looks} {...hear}>{name}</button>}
                 </li>
               );
             })}
@@ -102,9 +102,9 @@ export function Climb() {
                 >
                   <Said step={tapped} number={numbers[STEPS[tapped].name]} />
                   {STEPS[tapped].href && (
-                    <Link href={STEPS[tapped].href} className="mt-3 inline-flex h-11 items-center gap-2 text-[17px] font-semibold text-accent">
+                    <Way href={STEPS[tapped].href} className="mt-3 inline-flex h-11 items-center gap-2 text-[17px] font-semibold text-accent">
                       Open it <ArrowRight size={18} weight="bold" />
-                    </Link>
+                    </Way>
                   )}
                 </motion.li>
               )}

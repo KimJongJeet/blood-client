@@ -1,4 +1,5 @@
 import { type Latest, type OurTrades, readOurTrades } from "./ours-read.ts";
+import type { Market } from "./market.ts";
 import { wire } from "./wire.ts";
 
 // A coin's candles: served strictly by our own Blood SVM engine (`/api/candles/[mint]` -> `/api/market/candles`).
@@ -23,6 +24,26 @@ export const lasts = (step: Step) => CUTS[step].seconds;
 export type Cut = { mint: string; step: Step; what: "cap" | "price"; unit: "usd" | "sol" };
 /** `time` is the second it begins in. A stretch without a trade has no candle. */
 export type Candle = { time: number; open: number; high: number; low: number; close: number; volume: number };
+
+/** How old a coin is. A step is remembered for all coins of about the same age: a day to a candle that suits an old one says
+ *  nothing about a coin that is minutes old. */
+export type Age = "new" | "minutes" | "hours" | "days" | "old";
+const HOUR = 3_600_000;
+/** Up to which age it is what, and the step it starts with. */
+export const AGES: [age: Age, until: number, step: Step][] = [
+  ["new", HOUR / 6, "1s"],
+  ["minutes", HOUR, "15s"],
+  ["hours", 24 * HOUR, "1m"],
+  ["days", 14 * 24 * HOUR, "15m"],
+  ["old", Infinity, "15m"],
+];
+/** How old a coin is, and the step for that if nobody has chosen another one. */
+export const ageOf = (made: number | null): Age => (made ? AGES.find(([, until]) => Date.now() - made < until)![0] : "hours");
+export const stepOf = (age: Age): Step => AGES.find(([name]) => name === age)![2];
+/** A coin with a price and without a market cap has candles of its price only. */
+export const whatOf = (market: Pick<Market, "price" | "cap"> | null, chosen: Cut["what"]): Cut["what"] => (market?.price && !market.cap ? "price" : chosen);
+/** What the chart of a coin begins with for somebody who has not chosen anything. */
+export const firstCut = (market: Market): Cut => ({ mint: market.mint, step: stepOf(ageOf(market.made)), what: whatOf(market, "cap"), unit: "usd" });
 
 /** What the coin costs now, and what turns that into what a chart shows. */
 export type Now = { price: number; supply: number | null; sol: number | null };

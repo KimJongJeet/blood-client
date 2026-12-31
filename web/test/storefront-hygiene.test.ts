@@ -111,7 +111,7 @@ test("Explore.tsx links flagship cards to /rpc, /screener, /explorer, and /bank"
       `Explore.tsx must link to flagship route ${route}`,
     );
   }
-  assert.match(code, /<Link\b/, "Explore.tsx must render Next.js <Link> cards");
+  assert.match(code, /<Way\b/, "Explore.tsx must render its cards as links of the site");
 });
 
 // ---------------------------------------------------------------------------

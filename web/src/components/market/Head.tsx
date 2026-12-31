@@ -22,7 +22,6 @@ import {
   Users,
   XLogo,
 } from "@phosphor-icons/react";
-import Link from "next/link";
 import { elsewhere } from "@/lib/block";
 import type { Picture } from "@/lib/forensics/judge";
 import { bundledOf, LIMITS } from "@/lib/forensics/report";
@@ -47,6 +46,7 @@ import {
 } from "../icons/BrandIcons";
 import { Face } from "../Picture";
 import { Star } from "../screener/Star";
+import { Way } from "../Way";
 import { Change, many, Price, Quiet, safe, Tick, useCopy, useNow } from "./parts";
 import type { Place } from "./pool";
 
@@ -156,14 +156,14 @@ export function Head({
       <div className="flex flex-col @[1040px]:flex-row @[1040px]:items-stretch">
         {/* Left identity cluster */}
         <div className="flex min-w-0 items-center gap-2.5 bg-panel px-3 py-1.5 @[1040px]:max-w-[390px] @[1040px]:shrink-0 xl:max-w-[430px] xl:py-[5px]">
-          <Link
+          <Way
             href="/screener"
             aria-label="Back to the screener"
             title="Back to screener"
             className="grid size-8 shrink-0 place-items-center rounded-[8px] border border-white/15 text-white/80 transition-colors hover:border-accent/60 hover:bg-[#2b070c] hover:text-white"
           >
             <ArrowLeft size={15} weight="bold" />
-          </Link>
+          </Way>
 
           <div className="relative shrink-0">
             <Face mint={mint} className={`size-10 rounded-[9px] ${avatarRingClass(venueMeta)}`} />
@@ -419,7 +419,7 @@ export function Head({
       {market?.copies && market.copies !== mint && (
         <p className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-blood/50 bg-blood/15 px-3 py-1 text-[13px] text-bone">
           <span>This coin seems to pretend to be another one.</span>
-          <Link
+          <Way
             href={`/screener/${market.copies}`}
             className="group inline-flex min-h-7 items-center gap-1.5 font-semibold text-accent transition-colors hover:text-white"
           >
@@ -429,7 +429,7 @@ export function Head({
               weight="bold"
               className="transition-transform group-hover:translate-x-1"
             />
-          </Link>
+          </Way>
         </p>
       )}
     </section>

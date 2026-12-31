@@ -1,5 +1,5 @@
 import type { Icon } from "@phosphor-icons/react";
-import Link from "next/link";
+import { Way } from "./Way";
 
 const SHAPE = "group/button relative isolate inline-flex h-[46px] shrink-0 items-center justify-center gap-2.5 whitespace-nowrap rounded-[11px] px-[18px] text-base font-[650] transition-colors active:translate-y-px";
 const LOOK = {
@@ -25,7 +25,7 @@ export function ButtonLink({ href, look = "blood", icon: Before, after: After, c
   );
   const look_ = `${SHAPE} ${LOOK[look]} ${className}`;
   if (href.startsWith("http")) return <a href={href} target="_blank" rel="noreferrer" className={look_}>{inside}</a>;
-  return <Link href={href} className={look_}>{inside}</Link>;
+  return <Way href={href} className={look_}>{inside}</Way>;
 }
 
 export function Button({ onClick, look = "blood", icon: Before, className = "", children, label }: Props & { onClick: () => void; label?: string }) {

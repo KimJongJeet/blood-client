@@ -1,5 +1,5 @@
 import { ArrowUpRight, Drop, Info, Warning } from "@phosphor-icons/react/dist/ssr";
-import Link from "next/link";
+import { Way } from "../Way";
 
 /** A paragraph. */
 export function P({ children }: { children: React.ReactNode }) {
@@ -14,7 +14,7 @@ export function C({ children }: { children: React.ReactNode }) {
 /** A link inside a sentence. */
 export function A({ href, children }: { href: string; children: React.ReactNode }) {
   const look = "text-accent underline decoration-accent/40 underline-offset-4 transition-colors hover:text-white hover:decoration-white";
-  if (!href.startsWith("http")) return <Link href={href} className={look}>{children}</Link>;
+  if (!href.startsWith("http")) return <Way href={href} className={look}>{children}</Way>;
   return <a href={href} target="_blank" rel="noreferrer" className={look}>{children}<ArrowUpRight size={15} className="ml-0.5 inline" /></a>;
 }
 

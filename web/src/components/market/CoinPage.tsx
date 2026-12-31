@@ -11,6 +11,7 @@ import {
 } from "@phosphor-icons/react";
 import { type CSSProperties, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DROP } from "@/lib/art";
+import { bring, type FirstLook } from "@/lib/brought";
 import { usePicture } from "@/lib/forensics/use";
 import { plain } from "@/lib/format";
 import { useCounted } from "@/lib/holders";
@@ -106,7 +107,9 @@ function scrollIfStacked(ref: RefObject<HTMLElement | null>) {
 }
 
 /** Blood single-viewport 3-column coin trading terminal: header strip, candles + workbench, full-height live tape, and execution/intel rail. */
-export function CoinPage({ mint }: { mint: string }) {
+export function CoinPage({ mint, first }: { mint: string; first: FirstLook }) {
+  // Before anybody on the page asks for something.
+  useState(() => bring(mint, first));
   const read = useMarket([mint]).get(mint) ?? null;
   const token = useToken(mint, read);
   const market = useCounted(mint, read);

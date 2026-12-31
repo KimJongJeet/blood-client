@@ -1,7 +1,6 @@
 "use client";
 
 import { ArrowRight, MagnifyingGlass } from "@phosphor-icons/react";
-import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { elsewhere } from "@/lib/block";
 import { DROP } from "@/lib/art";
@@ -13,6 +12,7 @@ import { Belt } from "./Belt";
 import { Button } from "./Button";
 import { Forest } from "./nodes/Forest";
 import { Pixels } from "./Pixels";
+import { Way } from "./Way";
 
 const COLUMNS = "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-5 px-5 sm:px-7 lg:grid-cols-[1.6fr_1.7fr_0.8fr_1.1fr_0.8fr]";
 /** The slowest round trip the lane has room for. */
@@ -66,9 +66,9 @@ export function Nodes({ full = false }: { full?: boolean }) {
           ))}
         </div>
         {!full && (
-          <Link href="/nodes" className="group flex items-center gap-2 text-[17px] font-semibold text-accent transition-colors hover:text-white">
+          <Way href="/nodes" className="group flex items-center gap-2 text-[17px] font-semibold text-accent transition-colors hover:text-white">
             All nodes <ArrowRight size={18} weight="bold" className="transition-transform group-hover:translate-x-1" />
-          </Link>
+          </Way>
         )}
         {!full && <form
           onSubmit={(event) => {

@@ -1,13 +1,13 @@
 "use client";
 
 import { ArrowRight } from "@phosphor-icons/react";
-import Link from "next/link";
 import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { Road } from "@/lib/climb";
 import { Panorama as Night } from "@/lib/panorama";
 import { STEPS } from "@/lib/road";
 import { usePixels } from "@/lib/use-pixels";
 import { STRIPS } from "@/lib/way";
+import { Way } from "../Way";
 
 const percent = (part: number) => `${(part * 100).toFixed(2)}%`;
 
@@ -29,9 +29,9 @@ export function RoadStrip() {
       <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
         <h2 className="font-display text-[34px] leading-[1.13]">Roadmap</h2>
         {/* All of the strip leads there. */}
-        <Link href="/roadmap" className="flex items-center gap-2 text-[17px] font-semibold text-accent transition-colors after:absolute after:inset-0 after:z-10 group-hover:text-white">
+        <Way href="/roadmap" className="flex items-center gap-2 text-[17px] font-semibold text-accent transition-colors after:absolute after:inset-0 after:z-10 group-hover:text-white">
           All steps <ArrowRight size={18} weight="bold" className="transition-transform group-hover:translate-x-1" />
-        </Link>
+        </Way>
       </div>
       <div className="relative mt-5 h-[288px] xl:h-[304px] overflow-hidden rounded-[18px] bg-black">
         <canvas ref={canvas} aria-hidden className="absolute left-0 top-0 [image-rendering:pixelated]" />

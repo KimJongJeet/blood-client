@@ -1,26 +1,12 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { type Cut, type Step, STEPS } from "@/lib/candles";
+import { type Age, ageOf, AGES, type Cut, type Step, stepOf, STEPS, whatOf } from "@/lib/candles";
 import type { Market } from "@/lib/market";
 import { createStore } from "@/lib/store";
 import { type ChartStyle, DEFAULT_INDICATORS, type IndicatorId, type IndicatorPrefs } from "./indicators";
 
 // What somebody has chosen on the bar of the chart. The browser remembers it.
-
-/** How old a coin is. A step is remembered for all coins of about the same age: a day to a candle that suits an old one says
- *  nothing about a coin that is minutes old. */
-export type Age = "new" | "minutes" | "hours" | "days" | "old";
-
-const HOUR = 3_600_000;
-/** Up to which age it is what, and the step it starts with. */
-const AGES: [age: Age, until: number, step: Step][] = [
-  ["new", HOUR / 6, "1s"],
-  ["minutes", HOUR, "15s"],
-  ["hours", 24 * HOUR, "1m"],
-  ["days", 14 * 24 * HOUR, "15m"],
-  ["old", Infinity, "15m"],
-];
 
 const CHART_STYLES: readonly ChartStyle[] = ["candles", "hollow", "heikin", "line"];
 
@@ -145,12 +131,10 @@ export function useChoice(market: Market | null) {
   }, []);
   useEffect(() => {
     if (age) return;
-    if (market) return setAge(market.made ? AGES.find(([, until]) => Date.now() - market.made! < until)![0] : "hours");
+    if (market) return setAge(ageOf(market.made));
     const timer = setTimeout(() => setAge("hours"), PATIENCE * 1000);
     return () => clearTimeout(timer);
   }, [market, age]);
-  const step = age && (steps[age] ?? AGES.find(([name]) => name === age)![2]);
-  // A coin with a price and without a market cap has candles of its price only.
-  const what = market?.price && !market.cap ? "price" : rest.what;
-  return { ...rest, what, step, cut: (to: Step) => age && choose({ steps: { ...steps, [age]: to } }) };
+  const step = age && (steps[age] ?? stepOf(age));
+  return { ...rest, what: whatOf(market, rest.what), step, cut: (to: Step) => age && choose({ steps: { ...steps, [age]: to } }) };
 }

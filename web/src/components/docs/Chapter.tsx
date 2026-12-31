@@ -1,6 +1,6 @@
 import { ArrowLeft, ArrowRight, Hash } from "@phosphor-icons/react/dist/ssr";
-import Link from "next/link";
 import { beside, type Chapter as About, chapterOf, hrefOf, type PartOf, type Slug } from "@/lib/docs/chapters";
+import { Way } from "../Way";
 import { OnThisPage } from "./OnThisPage";
 import { Top } from "./Top";
 
@@ -43,22 +43,22 @@ function Foot({ slug }: { slug: string }) {
   const [before, after] = beside(slug);
   return (
     <nav aria-label="Chapters before and after" className="grid gap-4 sm:grid-cols-2">
-      {before ? <Way chapter={before} /> : <span className="max-sm:hidden" />}
-      {after && <Way chapter={after} onward />}
+      {before ? <Page chapter={before} /> : <span className="max-sm:hidden" />}
+      {after && <Page chapter={after} onward />}
     </nav>
   );
 }
 
-function Way({ chapter, onward }: { chapter: About; onward?: boolean }) {
+function Page({ chapter, onward }: { chapter: About; onward?: boolean }) {
   const Arrow = onward ? ArrowRight : ArrowLeft;
   return (
-    <Link href={hrefOf(chapter.slug)} className={`card group flex items-center gap-4 px-6 py-5 transition-colors hover:border-accent hover:bg-blood/15 ${onward ? "justify-between" : ""}`}>
+    <Way href={hrefOf(chapter.slug)} className={`card group flex items-center gap-4 px-6 py-5 transition-colors hover:border-accent hover:bg-blood/15 ${onward ? "justify-between" : ""}`}>
       {!onward && <Arrow size={26} weight="bold" className="shrink-0 text-[#ff5a55] transition-transform group-hover:-translate-x-1" />}
       <span className={onward ? "" : "ml-auto text-right"}>
         <span className="block text-[16px] text-white/60">{onward ? "Next" : "Previous"}</span>
         <span className="mt-1.5 block font-display text-[24px] leading-[1.13]">{chapter.name}</span>
       </span>
       {onward && <Arrow size={26} weight="bold" className="shrink-0 text-[#ff5a55] transition-transform group-hover:translate-x-1" />}
-    </Link>
+    </Way>
   );
 }

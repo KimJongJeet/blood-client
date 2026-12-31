@@ -1,11 +1,11 @@
 "use client";
 
 import { CaretDown, List, MagnifyingGlass, X } from "@phosphor-icons/react";
-import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { type Chapter, CHAPTERS, groups, hrefOf, search } from "@/lib/docs/chapters";
+import { Way } from "../Way";
 
 const GROUPS = groups();
 
@@ -93,10 +93,10 @@ export function Sidebar() {
             <ul ref={list} className="mt-2 grid gap-1">
               {hits.map((hit) => (
                 <li key={hit.href}>
-                  <Link href={hit.href} onClick={leave} className="block rounded-[11px] px-3 py-2.5 transition-colors hover:bg-white/[0.07] focus-visible:bg-white/[0.07]">
+                  <Way href={hit.href} onClick={leave} className="block rounded-[11px] px-3 py-2.5 transition-colors hover:bg-white/[0.07] focus-visible:bg-white/[0.07]">
                     <span className="block text-[17px] font-semibold leading-snug">{hit.title}</span>
                     <span className="block text-[15px] text-white/60">{hit.under}</span>
-                  </Link>
+                  </Way>
                 </li>
               ))}
             </ul>
@@ -111,10 +111,10 @@ export function Sidebar() {
                     const active = hrefOf(one.slug) === here;
                     return (
                       <li key={one.slug}>
-                        <Link href={hrefOf(one.slug)} aria-current={active ? "page" : undefined} className={`relative flex min-h-10 items-center py-1 text-[16px] leading-snug transition-colors lg:min-h-[29px] lg:py-0.5 ${active ? "font-semibold text-white" : "text-white/70 hover:text-white"}`}>
+                        <Way href={hrefOf(one.slug)} aria-current={active ? "page" : undefined} className={`relative flex min-h-10 items-center py-1 text-[16px] leading-snug transition-colors lg:min-h-[29px] lg:py-0.5 ${active ? "font-semibold text-white" : "text-white/70 hover:text-white"}`}>
                           {active && <span className="absolute inset-y-1 -left-3.5 w-[4px] rounded-full bg-blood max-lg:hidden" />}
                           <span className={active ? "max-lg:text-accent" : ""}>{one.name}</span>
-                        </Link>
+                        </Way>
                       </li>
                     );
                   })}

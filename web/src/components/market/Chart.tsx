@@ -1,13 +1,15 @@
 "use client";
 
 import { ArrowLineRight, BellRinging, X } from "@phosphor-icons/react";
+import * as library from "lightweight-charts";
 import { type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { Cut, Now } from "@/lib/candles";
+import { candlesAt, type Cut, FIRST, type Now } from "@/lib/candles";
 import { plain } from "@/lib/format";
 import { type Market, marketNow } from "@/lib/market";
 import { age, amount, dollars, price } from "@/lib/money";
 import type { SafetyReport } from "@/lib/more";
 import { hasChart } from "@/lib/unread/merge";
+import { ahead } from "@/lib/wire";
 import { Bar } from "./chart/Bar";
 import { useChoice } from "./chart/choice";
 import { Drawing, type MarkRole, type Track } from "./chart/draw";
@@ -110,13 +112,11 @@ function Board({
     let gone = false;
     let made: Drawing | null = null;
     const letters = Promise.race([document.fonts.ready, new Promise((done) => setTimeout(done, 1_500))]);
-    Promise.all([import("lightweight-charts"), letters])
-      .then(([library]) => {
-        if (gone || !box.current) return;
-        made = new Drawing(library, box.current);
-        setDrawing(made);
-      })
-      .catch(() => !gone && setState("lost"));
+    void letters.then(() => {
+      if (gone || !box.current) return;
+      made = new Drawing(library, box.current);
+      setDrawing(made);
+    });
     return () => {
       gone = true;
       made?.remove();
@@ -143,6 +143,11 @@ function Board({
   useEffect(() => {
     drawing?.setDisplayOptions({ showVolume: showVolume && !market?.elsewhere, showGrid, showWatermark, hideAll });
   }, [drawing, showVolume, market?.elsewhere, showGrid, showWatermark, hideAll]);
+
+  // The candles wait for nothing that is only needed to draw them.
+  useEffect(() => {
+    if (!drawing && step && shown) ahead(candlesAt({ mint, step, what, unit }, FIRST));
+  }, [drawing, mint, step, what, unit, shown]);
 
   useEffect(() => {
     if (!drawing || !step || !shown) return drawing?.clear();
