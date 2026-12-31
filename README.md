@@ -133,7 +133,7 @@ The vectors for whole instructions, transactions and blocks are not run yet. [sv
 bash svm/sbpf-suite/run.sh
 ```
 
-In 22 of the 32 benchmarks of their crate our JIT is faster than theirs, by up to 11.8x. In nine it is slower, among them the ones with system calls, and a transfer of the SPL token program runs at 0.86x. Theirs takes two precautions against hostile programs that ours does not take. [The table](svm/sbpf-suite/README.md#how-fast-it-is) has every one of them, also without those two, and `bash svm/sbpf-suite/speed.sh` measures it again on your machine.
+In 21 of the 32 benchmarks of their crate our JIT is faster than theirs in the version that the suite runs on, 0.29.0, and in 20 it is faster than theirs in 0.32.0, the newest release, by up to 12.1x and 6.5x. In ten it is slower than each of them, among them the eight with system calls, and a transfer of the SPL token program runs at 0.87x and 0.97x. Theirs takes two precautions against hostile programs that ours does not take. [The table](svm/sbpf-suite/README.md#how-fast-it-is) has every one of them, and the count without those two, and `bash svm/sbpf-suite/speed.sh` measures it again on your machine.
 
 [svm/sbpf-suite](svm/sbpf-suite/README.md) also says what the suite covers and what it does not. The node itself does not run on the JIT yet.
 
