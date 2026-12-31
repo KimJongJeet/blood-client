@@ -389,6 +389,8 @@ priv fn Market.create(mut m: Market, store: Store, data: [u8]) -> Option<()> {
     if m.knows(mint) || for_sale == 0 || coins_inside == 0 { return .None }
     let unit = coin_unit(store, quote)
     let (small, quote_small) = (coin_small(store, mint), unit ?? 1_000_000.0)
+    // Mayhem's agent gets as many again of its own, and only the mint tells of those.
+    if store.account(mint) is .Some(a) { if a.is_coin() { supply = std.bytes.load_u64_le(a.data, 36) } }
     let c = Coin {
         mint, name, symbol, uri, maker, made: m.now, slot: m.slot, quote, small, quote_small, supply, curve, for_sale, unsold: for_sale,
         pool: .None, bonded: 0, mayhem: mayhem == 1, price: money_inside.to_f64() / quote_small / (coins_inside.to_f64() / small),

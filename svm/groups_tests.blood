@@ -253,6 +253,41 @@ test "whoever stands behind a launch on the same hash came with it, in however m
     assert g.kind == GROUP_BUNDLE && g.of == 2 && g.txs == 2 && g.tips == 2 && g.tip == 5_000 && g.tip_seal == seal_at(1000, 11) && g.tip_payer == who(70)
 }
 
+test "as long as nobody has told what became of a coin while we were gone, no page says who has some of it" {
+    let (l, mint, place) = launch()
+    l.begins(1500)
+    let before = paged(l, "/market/marks/${mint.text()}")
+    assert at(before, "seen.bundle")? == "1" && at(before, "bundled.count")? == "4" && at(before, "early.count")? != "null"
+    for (from, seen) in [(1_800_000_400u64, "1"), (1_800_000_030u64, "0")] {
+        l.market.coins[place].followed = true
+        l.market.was_at = from
+        l.market.lose_all()
+        assert l.market.is_blind(place) && l.market.coins[place].whole
+        let marks = paged(l, "/market/marks/${mint.text()}")
+        assert is_page(marks) && at(marks, "whole")? == "0" && at(marks, "seen.bundle")? == seen && at(marks, "seen.tx")? == seen
+        for one in ["bundled", "early", "fresh"] { assert at(marks, "$one.count")? == "null" }
+        let page = paged(l, "/market/bundles/${mint.text()}")
+        assert at(page, "wallets.0.held")? == "null" && at(page, "wallets.0.openUsd")? == "null" && at(page, "wallets.0.part")? == "1" && at(page, "wallets.0.buys")? == "1"
+        let line = paged(l, "/market/line/${mint.text()}")
+        assert at(line, "holders")? == "null" && at(line, "hour")? == "null" && at(line, "points")? == "[]"
+    }
+    // Somebody has told, but the minute in which it was launched is still not all there.
+    l.market.coins[place].followed = true
+    l.market.coins[place].holes = [CoinHole { from: 1_800_000_030, to: 1_800_000_500, price: 0.0, pool: 0.0 }]
+    let told = paged(l, "/market/marks/${mint.text()}")
+    assert at(told, "whole")? == "1" && at(told, "seen.bundle")? == "0" && at(told, "bundled.count")? == "null" && at(told, "early.count")? == "null" && at(told, "fresh.count")? != "null"
+}
+
+test "there are as many of a new coin as its mint says, whatever the event says" {
+    let l = calm_live()
+    let (mint, maker) = (who(1), who(2))
+    put_spl_mint(mut l.bank.store, mint, 2_000_000_000_000_000, 6)
+    l.begins(1000)
+    l.goes(10, 1, 100, [maker, mint], 0, [birth(mint, maker)], [])
+    let place = l.market.find(mint) ?? NO_PLACE
+    assert place != NO_PLACE && l.market.coins[place].supply == 2_000_000_000_000_000
+}
+
 test "only whoever does nothing but pay a relay or the block's maker ends a bundle" {
     let (one, friend) = (who(3), who(4))
     let lane = key("6TYd5ytzKVDUP4jsuXyUA6BA8SmN57mzwJjw5XvnXqmG")
