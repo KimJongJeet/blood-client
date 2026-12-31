@@ -217,8 +217,9 @@ pub fn Store.cast_doubt(mut s: Store, key: Key, signer: bool, keys: [Key], passe
     if purse { s.doubt_coins(place); return }
     // The same goes for an account that a validator votes with, as long as the vote program is not there.
     if owner == VOTE && size > 0 && !holds(keys, VOTE) { s.blur(place); return }
-    // A program, or the settings of one: whoever trades names them, and next to nobody can change them.
-    if s.kept[place].used == FOREVER && size > 0 && owner != TOKEN && owner != TOKEN_2022 && s.kept[place].changed <= s.settled { return }
+    // A program, or the settings of one: whoever trades names them, and next to nobody can change them. But some of them get a fee from every trade, and
+    // lamports that come in do not count as a change.
+    if s.kept[place].used == FOREVER && size > 0 && owner != TOKEN && owner != TOKEN_2022 && s.kept[place].changed <= s.settled { s.blur(place); return }
     // If it has another owner or other data after it went through here, it may still be what it was on the chain.
     let open = passed && s.kept[place].changed == s.slot || if owner == SYSTEM && size == 0 { signer || lamports == 0 } else { holds(keys, owner) }
     if !open { s.blur(place); return }

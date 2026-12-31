@@ -389,6 +389,20 @@ test "nobody can write to the mint of SOL" {
     assert store.sure(WRAPPED) && !store.firm(who(7))
 }
 
+test "of the settings of a program only the lamports come into doubt, unless somebody has changed them" {
+    let store = Store.new(std.crypto.SipKey.from_bytes([3; 16]))
+    for one in [who(7), who(8)] {
+        store.put(one, Account { owner: who(9), lamports: SOL, data: [1, 2], executable: false })
+        store.pin(one)
+    }
+    store.settled = 10
+    store.slot = 11
+    // A program has written to the second one.
+    store.put_at(who(8), Account { owner: who(9), lamports: SOL, data: [1, 3], executable: false }, 11)
+    for one in [who(7), who(8)] { store.cast_doubt(one, false, [who(9), who(7), who(8)], false) }
+    assert store.firm(who(7)) && store.vague(who(7)) && !store.firm(who(8))
+}
+
 test "a block has only so much time" {
     let b = small_bank()
     b.patience = 1
