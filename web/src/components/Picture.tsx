@@ -2,6 +2,7 @@
 
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { DROP } from "@/lib/art";
+import { useFace } from "@/lib/faces";
 import { pictureOf } from "@/lib/picture";
 import { Pixels } from "./Pixels";
 
@@ -38,6 +39,17 @@ function Loading({ mint, className = "", eager, children }: Props) {
     <span aria-hidden className={`relative grid shrink-0 place-items-center overflow-hidden ${className}`}>
       {!there && children}
       <img key={turn} ref={spot} loading={eager ? "eager" : "lazy"} decoding="sync" src={pictureOf(mint)} alt="" onLoad={loaded} onError={failed} className={`absolute inset-0 size-full bg-black object-cover ${there ? "" : "opacity-0"}`} />
+    </span>
+  );
+}
+
+/** The same in a long list, where all pictures come together, and only one that moves by itself. */
+export function Mini({ mint, className = "" }: { mint: string; className?: string }) {
+  const face = useFace(mint);
+  if (face && !face.startsWith("data:")) return <Face mint={mint} className={className} />;
+  return (
+    <span aria-hidden className={`relative grid shrink-0 place-items-center overflow-hidden bg-well ${className}`}>
+      {face ? <img src={face} decoding="sync" alt="" className="absolute inset-0 size-full bg-black object-cover" /> : <Pixels art={DROP} className="h-[62%]" />}
     </span>
   );
 }

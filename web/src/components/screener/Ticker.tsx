@@ -7,7 +7,7 @@ import { memo, useState } from "react";
 import { plain } from "@/lib/format";
 import { type Market, useTrending } from "@/lib/market";
 import { percent } from "@/lib/money";
-import { Face } from "../Picture";
+import { Mini } from "../Picture";
 import { tone } from "./parts";
 
 /** Coins in the line, and the seconds that one of them takes to pass. */
@@ -18,7 +18,7 @@ export const TICKER = "card mt-3 flex h-11 items-center overflow-hidden rounded-
 
 /** The coins that are traded most in the last hour, in one line that moves slowly and stands still under the pointer. */
 export const Ticker = memo(function Ticker() {
-  const latest = useTrending("1h");
+  const latest = useTrending("1h", MOST);
   const calm = useReducedMotion();
   const [held, setHeld] = useState(false);
   const [order, setOrder] = useState(latest);
@@ -62,7 +62,7 @@ function Coins({ coins, again = false }: { coins: Market[]; again?: boolean }) {
           <li key={mint}>
             <Link href={`/screener/${mint}`} prefetch={false} tabIndex={again ? -1 : undefined} title={plain(name, 60)} className="flex h-full items-center gap-2 px-3 text-[14px] tabular-nums transition-colors hover:bg-white/[0.08] focus-visible:-outline-offset-2">
               <span className="text-white/45">#{i + 1}</span>
-              <Face mint={mint} className="size-[22px] rounded-[6px]" />
+              <Mini mint={mint} className="size-[22px] rounded-[6px]" />
               <span className="whitespace-nowrap font-semibold">{symbol}</span>
               <span className={`min-w-[50px] ${tone(hour)}`}>{percent(hour)}</span>
             </Link>

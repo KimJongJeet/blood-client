@@ -26,7 +26,9 @@ const inflight = new Map<string, CacheEntry>();
 
 /** What our engine has read about a coin when it was made. */
 export async function readFromNode(mint: string): Promise<ChainMeta | null> {
-  const body = await readMarket(`/market/about/${mint}`, 30);
+  const path = `/market/about/${mint}`;
+  // Of a coin that was made this second it may know more in the next.
+  const body = (await readMarket(path, 30)) ?? (await readMarket(path, 2));
   if (typeof body !== "string") return null;
   try {
     const meta = readAboutCoin(JSON.parse(body));

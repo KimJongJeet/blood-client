@@ -45,7 +45,7 @@ export function readLinks(v: unknown): Market["links"] | null {
 }
 
 /** Rows of coins, with the links that our server puts beside them. */
-function readPage(answer: unknown): OurCoins | null {
+export function readPage(answer: unknown): OurCoins | null {
   const said = readCoins(answer);
   const links = record(record(answer).links);
   return said && { ...said, coins: said.coins.map((one) => ({ ...one, market: { ...one.market, links: readLinks(links[one.market.mint]) ?? one.market.links } })) };

@@ -25,6 +25,8 @@ import { isFiltered, isOurs, orderOf, type Sort, type Tab, TABS, useView, type V
 const ROOM = 50;
 /** How long a new coin counts as freshly launched. */
 const FRESH_MS = 15_000;
+/** Where the new coins are not shown, somebody only has to know how many there are. */
+const SELDOM = 5_000;
 
 /** Pixel art shown when the watchlist is empty. */
 const STAR = `
@@ -53,7 +55,8 @@ export function Screener() {
   const [view, change] = useView();
   const { tab, frame } = view;
   const wide = useMedia("(min-width: 48rem)");
-  const launches = useLaunches();
+  const ours = isOurs(tab);
+  const launches = useLaunches(frame, ours ? undefined : SELDOM);
   const watched = useWatched();
   if (launches) setClock(launches);
   const [trending, setTrending] = useState<{ frame: Frame; list: Market[] } | null>(null);
@@ -68,14 +71,14 @@ export function Screener() {
     if (on) tabs.current!.scrollLeft = on.offsetLeft - (tabs.current!.clientWidth - on.offsetWidth) / 2;
   }, [tab]);
 
-  const ours = isOurs(tab);
   const drawn = tab !== "new";
   const still = held && shown.current.view === view;
   const known = useMemo(() => new Map(launches?.coins.map((coin) => [coin[3], coin])), [launches]);
   const list = trending?.frame === frame ? trending.list : null;
   const starred = useMemo(() => (still ? [...new Set([...watched, ...shown.current.mints])] : watched), [watched, still]);
   const all = ours ? [...known.keys()] : tab === "trending" ? (list?.map(({ mint }) => mint) ?? []) : [...starred];
-  const market = useMarket(ours ? [...new Set([...shown.current.mints.filter((mint) => known.has(mint)), ...all])] : all);
+  // The list tells of its own coins as long as it is what stands here. Of all the others only those are asked for that somebody can see.
+  const market = useMarket(all, tab === "watchlist" ? all : shown.current.mints.filter((mint) => !ours || !launches?.there.has(mint)));
 
   const lines = useMemo(() => {
     const keep = (line: Line) => steady(lasting.current, line);

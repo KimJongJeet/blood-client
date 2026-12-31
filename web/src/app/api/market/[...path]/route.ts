@@ -14,11 +14,12 @@ const MOST_MINTS = 100;
 const MOST_REQUESTS = 240;
 
 /** Validates and normalizes a `/market/...` path, returning the upstream node path and CDN cache lifetime in seconds. */
-function target(segments: string[]): { path: string; seconds: number; after?: number } | null {
+function target(segments: string[]): { path: string; seconds: number; after?: number; most?: number } | null {
   const [what, a, b, c, d] = segments;
   if (!what) return null;
   if (what === "new" && segments.length === 1) return { path: "/market/new", seconds: 2 };
   if (what === "top" && segments.length === 2 && FRAMES.has(a)) return { path: `/market/top/${a}`, seconds: 3 };
+  if (what === "top" && segments.length === 3 && FRAMES.has(a) && /^[1-9]\d?$/.test(b)) return { path: `/market/top/${a}`, seconds: 3, most: Number(b) };
   if (what === "of" && segments.length === 2) {
     const mints = [...new Set(a.split(",").filter((one) => ADDRESS.test(one)))].sort().slice(0, MOST_MINTS);
     return mints.length ? { path: `/market/of/${mints.join(",")}`, seconds: 2 } : null;
@@ -60,6 +61,12 @@ function since(text: string, id: number): string {
   return place < 0 ? text : JSON.stringify({ ...page, trades: page.trades.slice(0, place + 1) });
 }
 
+/** Of a page of rows so many. */
+function first(text: string, most: number): string {
+  const page = JSON.parse(text) as { rows: unknown[] };
+  return JSON.stringify({ ...page, rows: page.rows.slice(0, most) });
+}
+
 /** Passes validated market queries to our own node's Blood price engine. Never exposes internal state. */
 export async function GET(request: Request, { params }: RouteContext<"/api/market/[...path]">) {
   if (isTooMuch(request, "market", MOST_REQUESTS)) return refuse("Too much at once. Wait a minute.", 429);
@@ -76,8 +83,8 @@ export async function GET(request: Request, { params }: RouteContext<"/api/marke
       headers: { "content-type": "application/json", "cache-control": "public, max-age=0, s-maxage=3" },
     });
   }
-  const { seconds, after } = spec;
-  return new Response(after === undefined ? withLinks(body) : since(body, after), {
+  const { seconds, after, most } = spec;
+  return new Response(after === undefined ? withLinks(most ? first(body, most) : body) : since(body, after), {
     headers: {
       "content-type": "application/json",
       // Who asks what came after something has no use for an old answer.

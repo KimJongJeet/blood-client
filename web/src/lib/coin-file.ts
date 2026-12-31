@@ -13,12 +13,17 @@ const FILE_MAX_BYTES = 65_536;
 const [FILE_MS, LATE_MS] = [12_000, 2_500];
 const MAX_REDIRECTS = 2;
 const REDIRECTS = new Set([301, 302, 307, 308]);
+/** A place that turns us away is left alone for as many seconds as it says, but not for longer than this, and for a moment if it says nothing. */
+const [CLOSED, CLOSED_MOST] = [3, 60];
 /** On IPFS and Arweave a file has its name from what stands in it, so there it never changes. */
 const FIXED = /^https:\/\/([^/]+\/ipfs\/|arweave\.net\/[\w-]{43})/;
 const [HOUR, DAY] = [3_600, 86_400];
 
 /** What stands in such a file. Nobody has looked at it yet. */
 export type CoinFile = Record<string, unknown>;
+
+/** The places that have turned us away, and until when. */
+const closed = new Map<string, number>();
 
 async function assertPublicHostname(hostname: string): Promise<boolean> {
   try {
@@ -44,6 +49,7 @@ async function safeFetchBytes(initialUrl: string, maxBytes: number, timeoutMs: n
       return null;
     }
 
+    if ((closed.get(url.hostname) ?? 0) > Date.now()) return null;
     if (!(await assertPublicHostname(url.hostname))) return null;
 
     let response: Response;
@@ -75,6 +81,7 @@ async function safeFetchBytes(initialUrl: string, maxBytes: number, timeoutMs: n
       continue;
     }
 
+    if (response.status === 429) closed.set(url.hostname, Date.now() + Math.min(Number(response.headers.get("retry-after")) || CLOSED, CLOSED_MOST) * 1000);
     if (!response.ok) {
       await response.body?.cancel();
       return null;

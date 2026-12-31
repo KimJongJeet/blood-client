@@ -35,7 +35,7 @@ test("a page draws a coin by its mint, and nothing that is drawn comes from anot
     assert.equal(sources.length, [...text.matchAll(/<img\b|new Image\(|next\/image|backgroundImage: `?url/g)].length, `every picture in ${name} says where it comes from`);
     return sources;
   });
-  assert.deepEqual(drawn.sort(), ["components/Mark.tsx: logo.src", "components/Picture.tsx: pictureOf(mint)", "components/docs/Cards.tsx: stillOf(slug)", "components/icons/BrandIcons.tsx: RAYDIUM", "components/launchpad/Choices.tsx: face", "components/launchpad/Form.tsx: face", "components/launchpad/Form.tsx: face", "components/launchpad/Launchpad.tsx: pictureOf(mint)", "components/wallet/WalletButton.tsx: logo", "components/wallet/WalletButton.tsx: option.logo"]);
+  assert.deepEqual(drawn.sort(), ["components/Mark.tsx: logo.src", "components/Picture.tsx: face", "components/Picture.tsx: pictureOf(mint)", "components/docs/Cards.tsx: stillOf(slug)", "components/icons/BrandIcons.tsx: RAYDIUM", "components/launchpad/Choices.tsx: face", "components/launchpad/Form.tsx: face", "components/launchpad/Form.tsx: face", "components/launchpad/Launchpad.tsx: pictureOf(mint)", "components/wallet/WalletButton.tsx: logo", "components/wallet/WalletButton.tsx: option.logo"]);
   for (const [, path] of read("src/lib/wallet.ts").matchAll(/^    logo: "([^"]+)"/gm)) assert.ok(existsSync(resolve(WEB, `public${path}`)), `${path} is there`);
   // And the browser would refuse one.
   assert.match(read("next.config.ts"), /"img-src 'self' data: blob:",/);
@@ -196,4 +196,37 @@ test("a picture that was not there a moment ago is looked for again after some s
 test("what is no address is refused, and whoever asks for the head alone gets that of the same answer", async () => {
   assert.equal((await open(site({}), "not-a-coin")).status, 400);
   assert.doesNotMatch(read("src/app/api/coin-image/[mint]/route.ts"), /export (?:async )?(?:function|const) HEAD/);
+});
+
+test("the small pictures of a list come in one answer, each drawn once, and nobody asks a place again that has turned us away", async () => {
+  const [one, other, none, closed] = [COIN, MAKER, "J9yP3eh5GD7FmuEBnQFwTJyebafaQyfFNRyiz6f5pump", "8Nushf96rj4Sk9B1YkGP67mgfJpXrqp8gEyogQeepump"];
+  const drawing = `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"><rect width="300" height="300" fill="red"/></svg>`;
+  const { open, asked } = site({
+    "/market/about/*": () => null,
+    [`/market/about/${one}`]: () => about(one, "https://coins.example/one"),
+    [`/market/about/${other}`]: () => about(other, "https://coins.example/other"),
+    [`/market/about/${closed}`]: () => about(closed, "https://busy.example/file"),
+    "https://coins.example/one": () => ({ image: "https://coins.example/one.svg" }),
+    "https://coins.example/other": () => ({ image: "https://coins.example/other.svg" }),
+    "https://coins.example/*": () => new Response(drawing),
+    "https://busy.example/file": () => new Response("Too many", { status: 429, headers: { "retry-after": "900" } }),
+    "rpc getMultipleAccounts": () => ({ context: { slot: 1 }, value: [null, null] }),
+  });
+  const ask = async (...mints: string[]) => {
+    const answer = await open("faces/[mints]", { mints: mints.join(",") });
+    return { status: answer.status, kept: answer.headers.get("cache-control"), faces: (await answer.json()) as (string | 1 | null)[] };
+  };
+  const first = await ask(one, none, other, closed);
+  assert.deepEqual([first.status, first.kept, first.faces.map((face) => (face === null ? null : String(face).slice(0, 22)))], [200, "no-store", ["data:image/png;base64,", null, "data:image/png;base64,", null]]);
+  // As small as a list shows it, and drawn by us.
+  const { width, height } = await sharp(Buffer.from(String(first.faces[0]).split(",")[1], "base64")).metadata();
+  assert.deepEqual([width, height], [80, 80]);
+
+  const second = await ask(other, one);
+  assert.deepEqual([second.kept, second.faces], ["public, max-age=0, s-maxage=86400", [first.faces[2], first.faces[0]]]);
+  await ask(one, closed, none);
+  assert.deepEqual([asked.get("https://coins.example/one.svg"), asked.get("https://busy.example/file")], [1, 1]);
+
+  assert.equal((await open("faces/[mints]", { mints: "https://coins.example/one.svg" })).status, 400);
+  assert.equal((await open("faces/[mints]", { mints: Array(65).fill(one).join(",") })).status, 400);
 });

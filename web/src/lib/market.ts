@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { due, LANES, type Lane, MOST, rank, wait, type Want } from "./market-plan";
 import { isAddress, merge, SOL } from "./market-read";
-import { OF_CHUNK, ourCoins } from "./ours";
+import { ourCoins, readLinks, readPage } from "./ours";
 import { both, type Latest, type OurCoins, type Ours, priced } from "./ours-read";
 import { polled } from "./polled";
 
@@ -154,6 +154,15 @@ function learnOurs(page: OurCoins | null) {
   else if (solChanged) notify();
 }
 
+/** What the list of the screener says about its coins. */
+export function learnList(page: Record<string, unknown> & { links?: Record<string, unknown> }) {
+  for (const [mint, links] of Object.entries(page.links ?? {})) {
+    const said = readLinks(links);
+    if (said) linksByMint.set(mint, said);
+  }
+  learnOurs(readPage(page));
+}
+
 /** The candles of a coin come more often than its row. If they are of a later block, the whole page has the price from there. */
 export function hear(mint: string, latest: Latest) {
   if (!later(mint, latest)) return;
@@ -175,17 +184,8 @@ export function hearLinks(mint: string, links: Market["links"] | null) {
 export const marketNow = (mint: string): Market | null => known.get(mint) ?? null;
 
 async function fetchOurs(lane: Lane, mints: string[]) {
-  const seen = new Set<string>();
-  // The page of the newest coins saves a list several questions, and says next to nothing to whoever looks at a few of them.
-  if (lane === "fast" && mints.length > OF_CHUNK) {
-    const fresh = await ourCoins("new", true);
-    if (fresh) {
-      learnOurs(fresh);
-      for (const one of fresh.coins) seen.add(one.market.mint);
-    }
-  }
-  const rest = mints.filter((mint) => !seen.has(mint) && mint !== SOL).sort();
-  if (rest.length) learnOurs(await ourCoins(`of/${rest.join(",")}`, lane !== "new"));
+  const all = mints.filter((mint) => mint !== SOL).sort();
+  if (all.length) learnOurs(await ourCoins(`of/${all.join(",")}`, lane !== "new"));
 }
 
 async function call(lane: Lane, mints: string[]) {
@@ -232,12 +232,13 @@ function watch(want: Want, watcher: () => void) {
   };
 }
 
-/** What one reader sees: all that is known, and a new map only when one of its own coins has changed. */
-function view(mints: string[]) {
+/** What one reader sees: all that is known, and a new map only when one of its own coins has changed. It may read more of them than it wants to have
+ *  asked for. */
+function view(mints: string[], wanted = mints) {
   let [all, shown] = [known, known];
   // One want for each reader, so that the first to leave takes only its own along.
   return {
-    watch: (watcher: () => void) => watch({ mints }, watcher),
+    watch: (watcher: () => void) => watch({ mints: wanted }, watcher),
     get: () => {
       if (all !== known) {
         all = known;
@@ -274,16 +275,15 @@ function useKnown(mintsKey: string): ReadonlyMap<string, Market> {
 }
 
 /** The market of these coins, the ones that matter most first. Asked for again as long as the page is looked at: the first
- *  hundred every four seconds, up to four hundred more in turn. */
-export function useMarket(mints: string[]): ReadonlyMap<string, Market> {
-  const wanted = [...new Set(mints)].filter(isAddress).slice(0, MOST).join(",");
-  const { watch, get } = useMemo(() => view(wanted ? wanted.split(",") : []), [wanted]);
+ *  hundred every four seconds, up to four hundred more in turn. With `shown` only those are asked for, and the others are what somebody has said. */
+export function useMarket(mints: string[], shown = mints): ReadonlyMap<string, Market> {
+  const [read, wanted] = [mints, shown].map((all) => [...new Set(all)].filter(isAddress).slice(0, all === shown ? MOST : undefined).join(","));
+  const { watch, get } = useMemo(() => view(read ? read.split(",") : [], wanted ? wanted.split(",") : []), [read, wanted]);
   return useSyncExternalStore(watch, get, () => NOTHING);
 }
 
-const trends = polled<Market[] | null>(30_000, null, async (frame) => {
-  const span = frame as Frame;
-  const ours = await ourCoins(`top/${span}`);
+const trends = polled<Market[] | null>(30_000, null, async (which, had) => {
+  const ours = await ourCoins(`top/${which}`, had !== null);
   if (ours) {
     learnOurs(ours);
     const list = ours.coins.map(({ market }) => known.get(market.mint) ?? market);
@@ -293,9 +293,9 @@ const trends = polled<Market[] | null>(30_000, null, async (frame) => {
   throw new Error("Trending coins unavailable");
 });
 
-/** Solana's coins that are traded most right now, whoever launched them. Null until they are here. */
-export function useTrending(frame: Frame): Market[] | null {
-  const list = trends.use(frame);
+/** Solana's coins that are traded most right now, whoever launched them, or so many of them. Null until they are here. */
+export function useTrending(frame: Frame, most?: number): Market[] | null {
+  const list = trends.use(most ? `${frame}/${most}` : frame);
   const mintsKey = useMemo(() => (list ? list.map((coin) => coin.mint).join(",") : ""), [list]);
   const live = useKnown(mintsKey);
   return useMemo(() => {

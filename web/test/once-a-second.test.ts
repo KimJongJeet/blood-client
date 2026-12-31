@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { joinLaunches, type Launch, type LaunchPage, type Launches } from "../src/lib/launch.ts";
+import { joinLaunches, type Launch, type LaunchPage } from "../src/lib/launch.ts";
+import type { List, ListPage } from "../src/lib/list.ts";
 import { join, meet, type Pages } from "../src/lib/market-plan.ts";
 import { type Page, site } from "./site.ts";
 
@@ -85,26 +86,68 @@ test("the page of a coin asks for the trades after its last one, and none is eve
   assert.equal(((await answer("last")).body.trades as unknown[]).length, 100);
 });
 
-const mint = (n: number) => `coin${n}`;
+const mint = (n: number) => `${String(n).replaceAll("0", "A")}Coin`.padEnd(44, "1");
 /** The coin number `n`, made in the slot of that number, with so many transactions in the last three seconds. */
 const coin = (n: number, named = 1): Launch => [n, NOW * 1_000 + n * 400, 5, mint(n), ME, null, `Coin ${n}`, `C${n}`, named, [named]];
 const coins = (from: number, to: number) => Array.from({ length: from - to + 1 }, (_, i) => coin(from - i));
 
-test("every second the screener asks for the newest coins, and every other time for all of them", async () => {
+test("the screener asks for all of its coins once, and from then on only for what is new, prices and pictures too", async () => {
   let all = coins(1_000, 701);
-  const { load, open, wanted } = browser({ "/coins": () => ({ at: Date.now(), coins: all }) });
+  const span = [5, 3, 1, 30, 9, 2, 1, 1];
+  const row = (n: number) => [mint(n), `Coin ${n}`, `C${n}`, NOW, 0.0001 * n, 0.000001 * n, 1e9, 900, 7, 12, 0, 1, 40, 0, null, 0, ME, 1, 0, 0, NOW + (n > 1_000 ? 9 : 0), span, span, span, span, span, 1, 1, 0, 0, 0];
+  const told = (rows: unknown[][]) => ({ at: Math.floor(Date.now() / 1_000), since: 1, sol: 60, rows });
+  const picture = `<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><rect width="9" height="9" fill="red"/></svg>`;
+  const { load, open, wanted, asked } = browser({
+    "/coins": () => ({ at: Date.now(), coins: all }),
+    "/market/pads": () => ({ at: Date.now() / 1_000, coins: [] }),
+    "/market/new": () => told(all.slice(0, 150).map(([n]) => row(n))),
+    "/market/of/*": () => told(all.slice(150).map(([n]) => row(n))),
+    "/market/state": () => ({ coins: 147_716 }),
+    "/market/about/*": () => ({ mint: mint(1), name: "Coin", symbol: "C", uri: "https://coins.example/file" }),
+    "https://coins.example/file": () => ({ image: "https://coins.example/picture" }),
+    "https://coins.example/picture": () => new Response(picture),
+  });
   const { nextLaunches } = await load<typeof import("../src/lib/launches.ts")>("lib/launches.ts");
-  let had: Launches | null = null;
-  for (let second = 0; second < 4; second++) {
-    pass(200 + second);
-    if (second) all = [coin(1_000 + second), ...all];
-    had = (await nextLaunches(had))(had);
-    assert.equal(had.coins[0][3], mint(1_000 + second));
+  let had: List | null = null;
+  for (let turn = 0; turn < 4; turn++) {
+    pass(200 + turn * 2);
+    if (turn) all = [coin(1_000 + turn), ...all];
+    had = (await nextLaunches(had))();
+    assert.equal(had.coins[0][3], mint(1_000 + turn));
+    assert.equal(had.rows.get(mint(1_000 + turn))?.[4], Number((0.0001 * (1_000 + turn)).toPrecision(4)));
   }
-  assert.deepEqual(wanted, ["/api/coins", "/api/coins?newest", "/api/coins", "/api/coins?newest"]);
+  assert.deepEqual([wanted[0], wanted.length], ["/api/list", 4]);
+  assert.ok(wanted.slice(1).every((one) => /^\/api\/now\?q=list\?next=\w{4}\.\d+%26time=1h$/.test(one)), wanted.join("\n"));
+  assert.deepEqual([had!.followed, had!.lacks], [147_716, false]);
   assert.deepEqual([...had!.came], [mint(1_003), mint(1_002), mint(1_001)]);
   // The hundred newest, and the busiest of the others.
   assert.ok(had!.coins.length >= 160 + 3, `${had!.coins.length}`);
+  assert.equal(asked.get("/coins"), 4);
+
+  // Whoever sees them come gets the picture of a coin as soon as it is drawn, and never twice.
+  const list = async (search: string) => (await (await open("list", {}, search)).json()) as ListPage;
+  let next = had!.next;
+  const brought: string[] = [];
+  for (let turn = 0; !brought.includes(mint(1_004)); turn++) {
+    assert.ok(turn < 100, "the picture never came");
+    await new Promise((later) => setTimeout(later, 30));
+    pass(220 + turn * 2);
+    if (!turn) all = [coin(1_004), ...all];
+    assert.equal((await list(`?next=${next}&time=1h`)).faces, undefined);
+    const page = await list(`?next=${next}&time=1h&faces`);
+    for (const [one, face] of Object.entries(page.faces ?? {})) {
+      assert.match(String(face), /^data:image\/png;base64,/);
+      brought.push(one);
+    }
+    next = page.next;
+  }
+  assert.ok(brought.includes(mint(1_003)));
+  assert.equal(new Set(brought).size, brought.length);
+  const answer = await open("list", {}, "");
+  assert.equal(answer.headers.get("cache-control"), "public, max-age=0, s-maxage=2, stale-while-revalidate=30, stale-if-error=600");
+  assert.equal(((await answer.json()) as ListPage).size, had!.there.size + 1);
+
+  // So asks a window that was opened before there was `/api/list`.
 
   const page = await open("coins", {}, "?newest");
   assert.equal(page.headers.get("cache-control"), "public, max-age=0, s-maxage=1, stale-while-revalidate=10, stale-if-error=60");

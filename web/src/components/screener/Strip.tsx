@@ -5,8 +5,9 @@ import { useRef } from "react";
 import { Way } from "@/components/Way";
 import { PICTURES } from "@/lib/art";
 import { useFees } from "@/lib/fees";
-import type { Launches } from "@/lib/launch";
+import type { List } from "@/lib/list";
 import { useSol } from "@/lib/market";
+import { amount } from "@/lib/money";
 import { Night } from "@/lib/night";
 import { usePixels } from "@/lib/use-pixels";
 import { Search } from "./Search";
@@ -38,7 +39,7 @@ function formatFee(microLamports: number | null): string {
 }
 
 /** The top of the page: its name, what goes on right now, and the way to any other coin. */
-export function Strip({ launches }: { launches: Launches | null }) {
+export function Strip({ launches }: { launches: List | null }) {
   const sol = useSol();
   const feeStd = readOracleStandard(useFees());
 
@@ -66,7 +67,7 @@ export function Strip({ launches }: { launches: Launches | null }) {
   const figures: [string, string, string?][] = [
     [launches && launches.minute > 0 ? String(launches.minute) : "-", "new in a minute"],
     ["0%", "swap fee", "0% Blood platform swap fee · On-chain pool and Solana network fees only"],
-    [launches ? launches.coins.length.toLocaleString("en-US") : "-", "followed"],
+    [launches?.followed ? amount(launches.followed) : "-", "followed"],
     [sol === null ? "-" : `$${sol.toFixed(2)}`, "SOL"],
   ];
   const feeTitle = "Live Blood-first SVM priority fee (p50) · Click to open Blood RPC & WebSocket workbench";

@@ -56,14 +56,18 @@ async function lookUp(mints: string[]) {
   await Promise.all(Array.from({ length: Math.min(AT_ONCE - busy, waiting.length) }, work));
 }
 
-/** A page with rows of coins, with `links` beside them: by the address of the coin, and only of those that have some. */
-export function withLinks(text: string): string {
-  if (!text.includes('"rows"')) return text;
-  const page = JSON.parse(text) as { rows?: unknown };
-  const mints = Array.isArray(page.rows) ? page.rows.map((row) => (Array.isArray(row) ? row[0] : null)).filter(isAddress) : [];
+/** What is known about these coins, by the address of the coin, and only of those that have some. */
+export function linksOf(mints: string[]): Record<string, Links> {
   const now = Date.now();
   const missing = mints.filter((mint) => !((known.get(mint)?.until ?? 0) > now) && !flying.has(mint) && !waiting.includes(mint));
   if (missing.length) after(() => lookUp(missing));
-  const links = Object.fromEntries(mints.flatMap((mint) => (known.get(mint)?.links ? [[mint, known.get(mint)!.links]] : [])));
+  return Object.fromEntries(mints.flatMap((mint) => (known.get(mint)?.links ? [[mint, known.get(mint)!.links!]] : [])));
+}
+
+/** A page with rows of coins, with `links` beside them. */
+export function withLinks(text: string): string {
+  if (!text.includes('"rows"')) return text;
+  const page = JSON.parse(text) as { rows?: unknown };
+  const links = linksOf(Array.isArray(page.rows) ? page.rows.map((row) => (Array.isArray(row) ? row[0] : null)).filter(isAddress) : []);
   return Object.keys(links).length ? JSON.stringify({ ...page, links }) : text;
 }

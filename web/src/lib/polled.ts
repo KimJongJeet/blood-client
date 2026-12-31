@@ -69,11 +69,19 @@ export function polled<T>(every: number | ((state: T) => number), empty: T, ask:
     };
   }
 
+  /** Somebody cannot wait for the next time. */
+  function hurry(key: string) {
+    const entry = entries.get(key);
+    if (!entry) return;
+    entry.ran = 0;
+    if (!entry.flying) plan(key, entry);
+  }
+
   const use = (key: string, own?: number): T =>
     useSyncExternalStore(
       useCallback((watcher: () => void) => watch(key, watcher, own), [key, own]),
       () => get(key),
       () => empty,
     );
-  return { get, set, watch, use };
+  return { get, set, watch, use, hurry };
 }

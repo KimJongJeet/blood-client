@@ -76,6 +76,8 @@ export function site(pages: Record<string, Page>, same = false) {
   for (const name of NAMES) delete process.env[name];
   process.env.NODE_URL = NODE;
   if (!same) Object.assign(globalThis, { inCommon: new Map() });
+  // What all routes of one server share.
+  Object.assign(globalThis, { bloodList: undefined, bloodFaces: undefined });
   const copy = ++copies;
   const asked = new Map<string, number>();
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {

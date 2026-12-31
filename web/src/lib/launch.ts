@@ -21,7 +21,8 @@ export const byActivity = (a: Launch, b: Launch) => recent(b) - recent(a) || b[8
 /** The most transactions of all times first. */
 export const byCount = (a: Launch, b: Launch) => b[8] - a[8];
 
-const [BAR_MS, BARS] = [3_000, 40];
+/** So long is a bar, and so many of them a coin has at most. */
+export const [BAR_MS, BARS] = [3_000, 40];
 /** A coin that nothing was heard of between two moments: its bars move on. */
 export function idle(coin: Launch, from: number, to: number): Launch {
   const passed = Math.floor(to / BAR_MS) - Math.floor(from / BAR_MS);
@@ -32,7 +33,7 @@ export function idle(coin: Launch, from: number, to: number): Launch {
 }
 
 /** A browser keeps so many, or as many as the last page with all of the coins had, if those are more. */
-const KEPT = 600;
+export const KEPT = 600;
 
 /** One more page, laid over what is there. Without `all` it tells of the newest coins and says nothing about the others. The
  *  pages come out of a cache, so one may be older than the last: that takes nothing back. */
