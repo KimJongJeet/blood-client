@@ -2454,8 +2454,9 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
   }
 
   /**
-   * How these transactions ended, as Solana's RPC says it. Ours has it written down, and while it still says null, the engine
-   * may know it already. That somebody has seen one in a block is no answer, because it may have failed there.
+   * How these transactions ended, as Solana's RPC says it. Ours has it written down, and while it still says null, our engine
+   * may have run one already. Then it is processed, and only two validators who agree make it more than that. That somebody
+   * has seen one in a block is no answer, because it may have failed there.
    */
   async function statusesOf(signatures: readonly string[], ...config: unknown[]): Promise<{ slot: number; value: (Raw | null)[]; sources: BloodSource[] }> {
     const [told, runs] = await Promise.all([
@@ -2472,12 +2473,15 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
       }
       if (!run) return null;
       sources.add("blood-svm");
-      return { slot: run.slot, confirmations: 0, err: run.err, status: run.err === null ? { Ok: null } : { Err: run.err }, confirmationStatus: "confirmed" };
+      return { slot: run.slot, confirmations: 0, err: run.err, status: run.err === null ? { Ok: null } : { Err: run.err }, confirmationStatus: "processed" };
     });
     if ("error" in told && value.includes(null)) throw told.error;
-    // Null says that it is in no block up to this slot. So the slot goes on only if there is no null.
-    const slots = value.includes(null) ? [] : value.map((one) => asNonNegInt(one?.slot) ?? 0);
-    return { slot: Math.max("error" in told ? 0 : (asNonNegInt(told.context?.slot) ?? 0), ...slots), value, sources: [...(sources.size ? sources : ["rpc-fallback" as const])] };
+    // Whoever waits for a transaction with a nonce asks again up to the slot in which the nonce was used, and takes one that is
+    // not confirmed by then for lost. So the slot goes on only if nothing here can change any more.
+    const slots = value.map((one) => asNonNegInt(one?.slot) ?? 0);
+    const isOpen = value.some((one) => one === null || one.confirmationStatus === "processed");
+    const upTo = "error" in told ? Math.max(0, Math.min(...slots) - 1) : (asNonNegInt(told.context?.slot) ?? 0);
+    return { slot: isOpen ? upTo : Math.max(0, upTo, ...slots), value, sources: [...(sources.size ? sources : ["rpc-fallback" as const])] };
   }
 
   function seedColdAccounts(slot: number, items: readonly SeedAccountItem[]): void {
@@ -4573,7 +4577,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
                 bundle_id: item.bundleId,
                 transactions: [...item.signatures],
                 slot,
-                confirmation_status: "confirmed",
+                confirmation_status: ends.some((end) => end?.confirmationStatus === "processed") ? "processed" : "confirmed",
                 err: err === null ? { Ok: null } : { Err: err },
               });
             }

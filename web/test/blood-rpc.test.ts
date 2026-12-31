@@ -1073,15 +1073,19 @@ test("getSignatureStatuses: a transaction went through or failed only when someb
   const err = { InstructionError: [2, { Custom: 6_002 }] };
   marketMap.set(`/market/explorer/tx/${SIG_A}`, ranPage(SIG_A, 350_300_005));
   marketMap.set(`/market/explorer/tx/${SIG_B}`, ranPage(SIG_B, 350_300_006, { ok: false, err }));
-  const passed = { slot: 350_300_005, confirmations: 0, err: null, status: { Ok: null }, confirmationStatus: "confirmed" };
-  const failed = { slot: 350_300_006, confirmations: 0, err, status: { Err: err }, confirmationStatus: "confirmed" };
+  // Nobody but our engine has said it yet, so they are not confirmed.
+  const passed = { slot: 350_300_005, confirmations: 0, err: null, status: { Ok: null }, confirmationStatus: "processed" };
+  const failed = { slot: 350_300_006, confirmations: 0, err, status: { Err: err }, confirmationStatus: "processed" };
   assert.deepEqual(await statuses(SIG_A, SIG_B, SIG_C), { source: "blood-svm", context: { slot: 350_300_000 }, value: [passed, failed, null] });
-  assert.equal((await statuses(SIG_A, SIG_B)).context.slot, 350_300_006);
+  // web3.js takes one with a nonce for lost if it is not confirmed by the slot in which the nonce was used.
+  assert.equal((await statuses(SIG_A, SIG_B)).context.slot, 350_300_000);
 
   // What the validators recorded counts more than what our engine says.
   const recorded = { slot: 350_300_005, confirmations: null, err, status: { Err: err }, confirmationStatus: "finalized" };
   written.set(SIG_A, recorded);
-  assert.deepEqual(await statuses(SIG_A, SIG_B), { source: "mixed", context: { slot: 350_300_006 }, value: [recorded, failed] });
+  assert.deepEqual(await statuses(SIG_A, SIG_B), { source: "mixed", context: { slot: 350_300_000 }, value: [recorded, failed] });
+  written.set(SIG_B, { ...failed, confirmationStatus: "confirmed" });
+  assert.equal((await statuses(SIG_A, SIG_B)).context.slot, 350_300_006);
 });
 
 test("getSignatureStatuses: what our RPC cannot tell is said as it says it, unless our engine knows all of it", async () => {
@@ -1106,7 +1110,10 @@ test("getSignatureStatuses: what our RPC cannot tell is said as it says it, unle
   includes = false;
   marketMap.set(`/market/explorer/tx/${SIG_A}`, ranPage(SIG_A, 350_300_005));
   const known = (await statuses(SIG_A)).response;
-  assert.deepEqual("result" in known && (known.result as { value: { err: unknown }[] }).value[0].err, null);
+  assert.deepEqual("result" in known && known.result, {
+    context: { slot: 350_300_004 },
+    value: [{ slot: 350_300_005, confirmations: 0, err: null, status: { Ok: null }, confirmationStatus: "processed" }],
+  });
   assert.ok("error" in (await statuses(SIG_A, SIG_B)).response);
 });
 

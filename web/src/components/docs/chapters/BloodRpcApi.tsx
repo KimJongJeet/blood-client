@@ -174,7 +174,7 @@ export async function BloodRpcApi() {
           dense
           rows={rows([
             ["`getTransaction`, `getBlock`", "`meta` is `null` until the result is known. Then it has the error and the fee, and soon after the balances, calls and logs of our engine, if they fit the chain. Otherwise these stay empty."],
-            ["`getSignatureStatuses`", "`null` until the result is known, `-32016` if nobody can tell it any more. `includeUnverified: true` shows it all the same."],
+            ["`getSignatureStatuses`", "`processed` is what our own engine says, about a second behind the block. `confirmed` and `finalized` come when two validators agree. `null` until one of them is sure, `-32016` if nobody can tell it any more. `includeUnverified: true` shows it all the same."],
             ["`getSignaturesForAddress`", "One with an unknown result is not in the list. It stands in `blood.unverifiedSignatures`."],
             ["`getBlockHeight`, `getEpochInfo`, `isBlockhashValid`", "Speak for the last block with known results, so that nobody signs twice."],
             ["`getProgramAccounts`", "Takes `dataSize`, `memcmp` and `tokenAccountState`."],
@@ -232,9 +232,9 @@ export async function BloodRpcApi() {
           rows={rows([
             ["`slotSubscribe`, `rootSubscribe`", "Every new slot, every new root."],
             ["`blockSubscribe`", "Every new block, or those that name an address."],
-            ["`signatureSubscribe`", "How a transaction ended, once."],
+            ["`signatureSubscribe`", "How a transaction ended, once. With `processed` about a second behind the block."],
             ["`accountSubscribe`, `programSubscribe`", "An account when a new snapshot has another value for it. Up to eight filters."],
-            ["`logsSubscribe`", "Nothing yet."],
+            ["`logsSubscribe`", "What the transactions log, all or those that name an address. With `processed` about a second behind the block, otherwise when two validators agree."],
             ["`bloodStateSubscribe`", "Slot, blockhash, fees and the state of our node in one message."],
           ])}
         />

@@ -903,14 +903,18 @@ test("getBundleStatuses names a bundle that Jito has forgotten only once the res
 
   // Of none, then of one of the two there is a result.
   assert.deepEqual(await statuses(), nothing);
-  written.set(tx1.signature, passed(360_500_016));
+  written.set(tx1.signature, { ...passed(360_500_016), confirmations: 0, confirmationStatus: "processed" });
   assert.deepEqual(await statuses(), nothing);
   // The other one is in a block as well, but nobody can say how it ended.
   written.set(tx2.signature, null);
   assert.deepEqual(await statuses(), nothing);
 
+  // The whole bundle is only as far as the last one of them.
   written.set(tx2.signature, passed(360_500_016));
-  assert.deepEqual(await statuses(), { source: "rpc-fallback", result: { context: { slot: 360_500_020 }, value: [{ ...bundle, err: { Ok: null } }] } });
+  const landed = (more: object) => ({ source: "rpc-fallback", result: { context: { slot: 360_500_020 }, value: [{ ...bundle, err: { Ok: null }, ...more }] } });
+  assert.deepEqual(await statuses(), landed({ confirmation_status: "processed" }));
+  written.set(tx1.signature, passed(360_500_016));
+  assert.deepEqual(await statuses(), landed({}));
   const err = { InstructionError: [1, { Custom: 6_001 }] };
   written.set(tx2.signature, { ...passed(360_500_016), err, status: { Err: err } });
   assert.deepEqual(await statuses(), { source: "rpc-fallback", result: { context: { slot: 360_500_020 }, value: [{ ...bundle, err: { Err: err } }] } });
@@ -1872,7 +1876,8 @@ test("sendTransaction with { bundleOnly: true } remembers the relay's bundleId, 
         bundle_id: BUNDLE_ID_E,
         transactions: [tx.signature],
         slot: 360_500_708,
-        confirmation_status: "confirmed",
+        // Nobody but our engine has said it yet.
+        confirmation_status: "processed",
         err: { Ok: null },
       },
     ],
