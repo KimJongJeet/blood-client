@@ -9,6 +9,9 @@ priv const LONB: Key = key("BLdZj4MJc4yS8uqHybz3EQFJtRCCGC2pYhL7JgPfxPMj")
 priv const BUYS_FOR_OTHERS: Key = key("Em8J3gBWapfVBGVhVipwQnLrqCvnWBnLajw6XFsFECPF")
 priv const KEEPS_A_FEE: Key = key("8psNvWTrdNTiVRNzAgsou9kETXNJm2SXZyaKuJraVRtf")
 
+/// It takes tips for Jito.
+priv const TAKES_TIPS: Key = key("96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5")
+
 priv const TIP: u64 = 1_000_000
 
 /// How a coin stands behind each of these trades. Groups do not ask.
@@ -54,6 +57,20 @@ priv fn Live.goes(mut l: Live, place: u32, hash: u8, way: u8, signers: [Key], ti
 /// One wallet buys and pays for it.
 priv fn Live.buys(mut l: Live, place: u32, hash: u8, way: u8, one: Key, mint: Key, tip: u64) {
     l.goes(place, hash, way, [one], tip, [bought(mint, one, 1_000_000_000_000, 100_000_000)], [gets(mint, one, 1_000_000_000_000)])
+}
+
+/// A transaction that does nothing but pay: a tip to Jito, or if that is 0, what it offers to whoever makes the block. It has no order at all then.
+priv fn Live.pays(mut l: Live, place: u32, hash: u8, one: Key, tip: u64, offer: u64) {
+    let raw = if tip == 0 { Vec.zeroed_u8(1) } else { build_system_tx([one], [TAKES_TIPS], [(0u8, 1u8, sys_transfer_data(tip))]) }
+    let t = Transaction {
+        kind: 2, signers: 1, keys: [one], writable: [true], own: 1, orders: [], lendings: [], hash: Key { bytes: [hash; 32] },
+        terms: Terms { units: 0, heap: 32 * 1024, loaded: 8192, tip: offer },
+    }
+    if tip > 0 { if read_transaction(raw) is .Some(read) { t = read } }
+    t.hash = Key { bytes: [hash; 32] }
+    l.market.notes.place = place
+    l.market.landed(t, raw, t.keys, seal_at(l.market.slot, place), 5_000 + offer, plain_tips(t, raw, t.keys), false)
+    l.market.hand_over()
 }
 
 /// The block of this slot begins.
@@ -173,6 +190,97 @@ test "one tip for several holds a bundle together at any time, but strangers in 
     assert l.market.coins[place].groups[3].kind == GROUP_BUNDLE && l.market.coins[place].groups[3].slot == 5002
 }
 
+test "one that does nothing but pay ends a bundle, whatever each of those before it has paid" {
+    let (l, mint, place) = launch()
+    // Two wallets buy in two ways and pay tips of their own. The terminal pays once more, for both of them. Whoever stands behind that is a stranger.
+    l.begins(5000)
+    l.buys(20, 5, 100, who(13), mint, TIP)
+    l.buys(21, 5, 101, who(14), mint, TIP * 2)
+    l.pays(22, 5, who(70), TIP * 3, 0)
+    l.buys(23, 5, 100, who(15), mint, 0)
+    l.market.group_up()
+    assert l.market.coins[place].groups.len() == 3
+    let g: view CoinGroup = l.market.coins[place].groups[2]
+    assert g.kind == GROUP_BUNDLE && !g.near && g.of == 2 && g.txs == 2 && g.place == 20
+    assert g.tips == 1 && g.tip == TIP * 3 && g.relay == RELAY_JITO && g.tip_seal == seal_at(5000, 22) && g.tip_payer == who(70)
+    // It may pay nobody but whoever makes the block.
+    l.begins(5001)
+    l.buys(20, 5, 100, who(13), mint, 0)
+    l.buys(21, 5, 101, who(14), mint, 0)
+    l.pays(22, 5, who(70), 0, 109_870)
+    l.market.group_up()
+    assert l.market.coins[place].groups.len() == 4
+    let h: view CoinGroup = l.market.coins[place].groups[3]
+    assert h.kind == GROUP_BUNDLE && h.of == 2 && h.tips == 1 && h.tip == 109_870 && h.relay == RELAY_NONE && h.tip_seal == seal_at(5001, 22) && h.tip_payer == who(70)
+    let page = paged(l, "/market/bundles/${mint.text()}")
+    assert is_page(page) && at(page, "groups.3.id")? == "5001.20.bundle" && at(page, "groups.3.tip.to")? == "null" && at(page, "groups.3.tip.lamports")? == "109870"
+    assert at(page, "groups.3.tip.payer")? == who(70).text() && at(page, "groups.3.tips")? == "1"
+}
+
+test "two bundles that one terminal sends one behind the other on the same hash are two" {
+    let (l, mint, place) = launch()
+    l.begins(5000)
+    l.buys(20, 5, 100, who(13), mint, 0)
+    l.pays(21, 5, who(70), 0, 1_000)
+    l.buys(22, 5, 100, who(14), mint, 0)
+    l.pays(23, 5, who(70), 0, 1_000)
+    l.market.group_up()
+    assert l.market.coins[place].groups.len() == 2
+    // Whoever pays first and then buys has begun a bundle, not ended one, even if a stranger stands before him.
+    l.begins(5001)
+    l.goes(19, 5, 100, [who(80)], 0, [], [])
+    l.pays(20, 5, who(13), TIP, 0)
+    l.buys(21, 5, 100, who(13), mint, 0)
+    l.buys(22, 5, 101, who(14), mint, 0)
+    l.market.group_up()
+    assert l.market.coins[place].groups.len() == 3
+    let g: view CoinGroup = l.market.coins[place].groups[2]
+    assert g.kind == GROUP_BUNDLE && g.of == 2 && g.place == 21 && g.tips == 1 && g.tip == TIP && g.tip_payer == who(13) && g.tip_seal == seal_at(5001, 20)
+}
+
+test "whoever stands behind a launch on the same hash came with it, in however many bundles" {
+    let l = calm_live()
+    let (mint, maker) = (who(1), who(2))
+    l.begins(1000)
+    l.goes(10, 1, 100, [maker, mint], 0, [birth(mint, maker), bought(mint, maker, 30_000_000_000_000, 1_000_000_000)], [gets(mint, maker, 30_000_000_000_000)])
+    l.pays(11, 1, who(70), 0, 5_000)
+    l.buys(12, 1, 120, who(3), mint, 0)
+    l.pays(13, 1, who(70), 0, 6_000)
+    l.market.group_up()
+    let place = l.market.find(mint) ?? NO_PLACE
+    assert l.market.coins[place].groups.len() == 1
+    let g: view CoinGroup = l.market.coins[place].groups[0]
+    assert g.kind == GROUP_BUNDLE && g.of == 2 && g.txs == 2 && g.tips == 2 && g.tip == 5_000 && g.tip_seal == seal_at(1000, 11) && g.tip_payer == who(70)
+}
+
+test "only whoever does nothing but pay a relay or the block's maker ends a bundle" {
+    let (one, friend) = (who(3), who(4))
+    let lane = key("6TYd5ytzKVDUP4jsuXyUA6BA8SmN57mzwJjw5XvnXqmG")
+    assert relay_of(lane) == RELAY_LANE && relay_of(key("Fa1con113Bvi76nS5AzUiRDC2fqjfzkNMUNRLgQybMYt")) == RELAY_NAMELESS
+    for (others, tips, offer) in [([TAKES_TIPS], TIP, TIP), ([friend], TIP, 0u64), ([lane], TIP, 0u64)] {
+        let raw = build_system_tx([one], others, [(0u8, 1u8, sys_transfer_data(tips))])
+        let .Some(t) = read_transaction(raw) else { assert false; return }
+        assert offer_of(t, raw, t.keys, plain_tips(t, raw, t.keys)) == offer
+    }
+    // A tip beside a payment to a friend is no more than a tip.
+    let both = build_system_tx([one], [TAKES_TIPS, friend], [(0u8, 1u8, sys_transfer_data(TIP)), (0u8, 2u8, sys_transfer_data(5))])
+    let .Some(t) = read_transaction(both) else { assert false; return }
+    assert plain_tips(t, both, t.keys).jito == TIP && offer_of(t, both, t.keys, plain_tips(t, both, t.keys)) == 0
+    // The two older kinds say with orders what they offer: here a million units at two lamports for a thousand.
+    let raw: Vec<u8> = [2]
+    raw.push_u32_le(1_000_000)
+    raw.push_byte(3)
+    raw.push_u64_le(2_000)
+    let said = Transaction {
+        kind: 0, signers: 1, keys: [one, COMPUTE_BUDGET], writable: [true, false], own: 2,
+        orders: [Order { program: 1, accounts: 0, count: 0, data: 0, length: 5 }, Order { program: 1, accounts: 0, count: 0, data: 5, length: 9 }],
+        lendings: [], hash: SYSTEM, terms: Terms { units: 0, heap: 0, loaded: 0, tip: 0 },
+    }
+    assert offer_of(said, raw, said.keys, NO_TIPS) == 2_000
+    said.orders = []
+    assert offer_of(said, raw, said.keys, NO_TIPS) == 0
+}
+
 test "several wallets that buy in one transaction are one, and one that buys twice is not" {
     let (l, mint, place) = launch()
     l.begins(3000)
@@ -287,6 +395,11 @@ test "the relays' accounts are told apart from all others" {
     for i in 0..RELAYS.len() {
         assert relay_of(RELAYS[i].0) == RELAYS[i].1
         if i > 0 { assert is_first(RELAYS[i - 1].0, RELAYS[i].0) }
+    }
+    assert is_first(RELAYS[RELAYS.len() - 1].0, RELAYS_MORE[0].0)
+    for i in 0..RELAYS_MORE.len() {
+        assert relay_of(RELAYS_MORE[i].0) == RELAYS_MORE[i].1
+        if i > 0 { assert is_first(RELAYS_MORE[i - 1].0, RELAYS_MORE[i].0) }
     }
     assert relay_of(SYSTEM) == RELAY_NONE && relay_of(WRAPPED) == RELAY_NONE && relay_of(Key { bytes: [255; 32] }) == RELAY_NONE
     let jito = key("96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5")

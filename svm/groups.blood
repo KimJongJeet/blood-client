@@ -1,6 +1,7 @@
 /// Who bought a coin together. The engine runs all transactions in their order, so it sees what nobody can hide: several wallets that buy in one
 /// transaction, and transactions that came to the leader as one bundle. Those stand behind one another in the block, are built on the same recent hash and
-/// pay one tip. Every group keeps the signatures that prove it.
+/// pay one tip. A terminal often pays it with a transaction of its own that does nothing else and ends the bundle. Every group keeps the signatures that
+/// prove it.
 ///
 /// While a block is read, `Notes` takes down each transaction that went through and each trade in it. When the block is over, `Market.group_up` finds the
 /// groups. It also adds up what the transactions that traded a coin have cost.
@@ -38,9 +39,10 @@ pub const PAID_MOST: u64 = 256
 pub const SENDS_MOST: u64 = 512
 
 /// A transaction that went through and is no vote: where it stands in the block, the head of the hash that it is built on, who paid for it, its first
-/// signature, what it gave the relays, in which way it was made, and all that it has cost.
+/// signature, what it gave the relays, in which way it was made, and all that it has cost. `offer`: what it gave for its place if it did nothing else, and
+/// otherwise 0.
 @derive(Copy)
-pub struct Landed { place: u32, hash: u64, payer: Key, seal: [u8; 64], tips: Tips, way: u64, fee: u64 }
+pub struct Landed { place: u32, hash: u64, payer: Key, seal: [u8; 64], tips: Tips, way: u64, fee: u64, offer: u64 }
 
 /// A trade in the transaction with this number among those. `own`: the wallet has signed it itself. `gone`: it has none of what it bought, nor has anybody
 /// got it from there, so it only took a difference between two pools. `units` is in the smallest ones.
@@ -93,7 +95,8 @@ pub struct CoinGroup {
     txs: u32 = 0
     seals: Vec<[u8; 64]> = []
     payers: Vec<Key> = []
-    /// How many of the transactions paid a tip, what the first of those paid and to whom, which one that was and who paid for it.
+    /// How many of the transactions paid a tip, what the first of those paid and to whom, which one that was and who paid for it. A bundle may also be ended
+    /// by one that pays nobody but whoever makes the block: then it went to no relay.
     tips: u32 = 0
     tip: u64 = 0
     relay: u8 = 0
@@ -147,6 +150,22 @@ priv fn way_of(t: Transaction, raw: [u8], keys: [Key]) -> u64 {
     out
 }
 
+/// What a transaction gives for its place if it does nothing else: to a relay, or, if none gets anything, to whoever makes the block. 0 if it does more.
+priv fn offer_of(t: Transaction, raw: [u8], keys: [Key], tips: Tips) -> u64 {
+    for order in t.orders {
+        if order.program >= keys.len() || order.data + order.length > raw.len() || order.accounts + order.count > raw.len() { return 0 }
+        let program = keys[order.program]
+        if program == COMPUTE_BUDGET { continue }
+        if program != SYSTEM || order.length != 12 || order.count < 2 || std.bytes.load_u32_le(raw, order.data) != 2 { return 0 }
+        let to = raw[order.accounts + 1].to_u64()
+        if to >= keys.len() || relay_of(keys[to]) == RELAY_NONE { return 0 }
+    }
+    if tips.jito > 0 { return tips.jito }
+    if tips.other > 0 { return tips.other }
+    if tips.lane > 0 { return 0 }
+    match t.settle_terms(raw) { .Ok(terms) => terms.tip, .Err(_) => 0 }
+}
+
 /// A transaction went through. This comes before all that is told about it. `deep`: somebody may have traded in it.
 pub fn Market.landed(mut m: Market, t: Transaction, raw: [u8], keys: [Key], seal: [u8; 64], fee: u64, tips: Tips, deep: bool) {
     m.notes.shifts.clear()
@@ -157,7 +176,7 @@ pub fn Market.landed(mut m: Market, t: Transaction, raw: [u8], keys: [Key], seal
     for i in 0..less(t.signers, keys.len()) { m.notes.signers.push(keys[i]) }
     m.notes.steps.push(Landed {
         place: m.notes.place, hash: std.bytes.load_u64_le(t.hash.bytes, 0), payer: keys[0], seal, tips, way: if deep { way_of(t, raw, keys) } else { 0 },
-        fee: fee.saturating_add(tips.all()),
+        fee: fee.saturating_add(tips.all()), offer: offer_of(t, raw, keys, tips),
     })
 }
 
@@ -493,12 +512,35 @@ priv fn wallets_in(buys: [Dealt]) -> u64 {
     seen.len()
 }
 
-/// The first and the last of the steps that stand around the one at `at` without a gap and are built on the same hash.
-priv fn run_of(steps: [Landed], at: u64) -> (u64, u64) {
+/// Whether a step stands directly behind the one before it and is built on the same hash.
+priv fn follows(steps: [Landed], at: u64) -> bool {
+    at > 0 && at < steps.len() && steps[at - 1].hash == steps[at].hash && steps[at - 1].place + 1 == steps[at].place
+}
+
+/// Whether a step ends a bundle: it does nothing but pay, and it pays for those before it. Whoever pays first and then goes on has begun one.
+priv fn ends_bundle(steps: [Landed], at: u64) -> bool {
+    if steps[at].offer == 0 || !follows(steps, at) { return false }
+    let next = at + 1
+    while follows(steps, next) {
+        if steps[next].payer == steps[at].payer && steps[next].offer == 0 { return false }
+        next += 1
+    }
+    true
+}
+
+/// The first and the last of the steps that stand around the one at `at` without a gap and are built on the same hash. If they are not to go on `across`
+/// it, the end of a bundle ends them.
+priv fn run_of(steps: [Landed], at: u64, across: bool) -> (u64, u64) {
     let (from, to) = (at, at)
-    while from > 0 && steps[from - 1].hash == steps[at].hash && steps[from - 1].place + 1 == steps[from].place { from -= 1 }
-    while to + 1 < steps.len() && steps[to + 1].hash == steps[at].hash && steps[to].place + 1 == steps[to + 1].place { to += 1 }
+    while follows(steps, from) && (across || !ends_bundle(steps, from - 1)) { from -= 1 }
+    while follows(steps, to + 1) && (across || !ends_bundle(steps, to)) { to += 1 }
     (from, to)
+}
+
+/// Whether one of the steps from `from` to `to` ends a bundle.
+priv fn is_ended(steps: [Landed], from: u64, to: u64) -> bool {
+    for i in from..to + 1 { if ends_bundle(steps, i) { return true } }
+    false
 }
 
 /// Finds the groups among the trades of one coin in this block, which are in the order of their transactions.
@@ -524,7 +566,10 @@ priv fn Market.group_coin(mut m: Market, steps: [Landed], deals: [Dealt]) {
     let left: Vec<Dealt> = []
     let i: u64 = 0
     while i < buys.len() {
-        let (from, to) = run_of(steps, buys[i].step.to_u64())
+        // Whatever stands directly behind a launch on the same hash came with it, whoever paid what and in how many bundles.
+        let (from, to) = run_of(steps, buys[i].step.to_u64(), true)
+        let launch = born != std.u32.MAX && steps[from].place <= born && born <= steps[to].place
+        if !launch { let own = run_of(steps, buys[i].step.to_u64(), false); from = own.0; to = own.1 }
         let mine: Vec<Dealt> = []
         let (txs, alike) = (1u64, true)
         while i < buys.len() {
@@ -537,10 +582,10 @@ priv fn Market.group_coin(mut m: Market, steps: [Landed], deals: [Dealt]) {
             i += 1
         }
         if txs > 1 && wallets_in(mine) > 1 {
-            let tips = tips_in(steps, from, to)
+            // If one that does nothing else has paid for all of them, it does not matter what each of them has paid besides.
+            let tips = if is_ended(steps, from, to) { 1 } else { tips_in(steps, from, to) }
             let calm = trading <= GROUP_BUSY
-            let launch = born != std.u32.MAX && steps[from].place <= born && born <= steps[to].place
-            // No stranger stands directly behind a launch on the same hash, whoever paid what. Later it takes one tip for all of them.
+            // Later it takes one tip for all of them.
             if launch || tips == 1 && (calm || alike) { m.push_group(place, GROUP_BUNDLE, false, steps, mine, from, to); continue }
             if alike && (calm || tips > 1) {
                 let near: Vec<Dealt> = []
@@ -606,14 +651,14 @@ priv fn CoinGroup.join(mut g: CoinGroup, steps: [Landed], buys: [Dealt]) {
     }
 }
 
-/// Writes a group down. The tip may stand in any of the steps from `from` to `to`.
+/// Writes a group down. The tip may stand in any of the steps from `from` to `to`. If one of them ends the bundle, it is that one's.
 priv fn Market.push_group(mut m: Market, place: u64, kind: u8, near: bool, steps: [Landed], buys: [Dealt], from: u64, to: u64) {
     let g = CoinGroup { kind, near, slot: m.slot, at: m.now.to_u32(), place: steps[buys[0].step.to_u64()].place }
     g.join(steps, buys)
-    let jito = false
+    let (jito, ended) = (false, is_ended(steps, from, to))
     for i in from..to + 1 { if steps[i].tips.jito > 0 { jito = true } }
     for i in from..to + 1 {
-        let paid = if jito { steps[i].tips.jito } else { steps[i].tips.other }
+        let paid = if ended { if ends_bundle(steps, i) { steps[i].offer } else { 0 } } else if jito { steps[i].tips.jito } else { steps[i].tips.other }
         if paid == 0 { continue }
         g.tips += 1
         if g.tips > 1 { continue }
