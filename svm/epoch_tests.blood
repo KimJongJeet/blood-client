@@ -188,10 +188,10 @@ test "whoever writes down what stands in a stake in doubt leaves nobody else in 
         let place = l.bank.store.place(one)
         assert l.bank.store.only_other(place) && !l.bank.store.vague(one) && l.bank.store.kept[place].account.data[0] == 1 && l.bank.store.kept[place].other[0] != 1
     }
-    // The other engine knows as much, and hands it over.
+    // The other engine knows as much, and hands it over. What it says counts, not what we thought.
     let .Some(hand) = second.hand_over() else { assert false; return }
     let place = l.bank.store.place(who(84))
-    l.bank.store.kept[place].other = []
+    l.bank.store.kept[place].other = [1, 2, 3]
     l.take_over(mut hand)
     assert l.bank.store.only_other(place) && l.bank.store.kept[place].other.len() == 200 && l.bank.store.sure(who(83))
     // Something is written over it that nobody is in doubt about.
