@@ -530,6 +530,10 @@ fn Store.drop(mut s: Store, key: Key) {
     s.swept = std.num.max(s.swept, s.slot)
 }
 
+/// Whoever calls a program needs the account with its code, and whoever names a lookup table needs that one, although neither is among the accounts that the
+/// transaction runs with.
+pub fn Store.needed(mut s: Store, place: u64) { if s.kept[place].used != FOREVER { s.kept[place].used = std.num.max(s.kept[place].used, s.slot) } }
+
 /// When the account was last needed: a transaction has run with it, or something was paid into it or taken out of it without one that names it.
 priv fn Kept.last(one: Kept) -> u64 { std.num.max(one.used, one.touched) }
 

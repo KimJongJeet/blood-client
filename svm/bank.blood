@@ -1015,6 +1015,7 @@ pub fn Bank.run(mut b: Bank, raw: [u8]) -> Outcome {
     for one in t.lendings {
         let stands = b.store.place(one.table)
         if stands == NO_PLACE { return unrun(.Unknown, true) }
+        b.store.needed(stands)
         let table: view Account = b.store.kept[stands].account
         let (active_len, total_len) = match b.check_alt_table(table) {
             .Ok { active_len, total_len } => (active_len, total_len),
@@ -1710,7 +1711,13 @@ fn Run.load(mut r: Run, mut store: Store, t: Transaction, raw: [u8], g: Guesses)
                     let home = key_at(data, 4)
                     if std.bytes.load_u32_le(data, 0) == 2 && !holds(t.keys, home) && !holds(homes, home) {
                         let at = store.place(home)
-                        if at != NO_PLACE && store.kept[at].account.lamports > 0 { size += ACCOUNT_SIZE + store.kept[at].account.data.len() }
+                        if at == NO_PLACE {
+                            // The code was read from it, and it has not changed since.
+                            if held.code is .Ready { at: own } { size += store.programs[own].size }
+                        } else {
+                            store.needed(at)
+                            if store.kept[at].account.lamports > 0 { size += ACCOUNT_SIZE + store.kept[at].account.data.len() }
+                        }
                         homes.push(home)
                     }
                 }

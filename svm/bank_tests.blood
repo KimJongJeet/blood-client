@@ -506,6 +506,47 @@ test "whom the store forgets nobody has named for long, however it was, and whoe
     assert !b.store.knows(who(98)) && b.store.swept == 200
 }
 
+test "the code of a program stays as long as somebody calls the program, and a lookup table as long as somebody reads it" {
+    let b = small_bank()
+    let (home, table) = (who(50), who(30))
+    b.store.whole = true
+    b.store.slot = 10
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("fixtures/real.bin")?
+        let r = std.bytes.Reader.new(file)
+        let programs: Vec<Vec<u8>> = []
+        for _ in 0..r.u32_le() ?? 0 { programs.push(read_piece(mut r) ?? []) }
+        let data: Vec<u8> = Vec.zeroed_u8(45)
+        data[0] = 3
+        data.push_bytes(programs[3])
+        let pointer: Vec<u8> = [2, 0, 0, 0]
+        pointer.push_bytes(home.bytes)
+        b.store.put(home, Account { owner: THIRD_LOADER, lamports: SOL, data: move data, executable: false })
+        b.store.put(TOKEN, Account { owner: THIRD_LOADER, lamports: SOL, data: move pointer, executable: true })
+    }
+    let mint = Vec.zeroed_u8(82)
+    mint[44] = 9
+    mint[45] = 1
+    b.store.put(WRAPPED, Account { owner: TOKEN, lamports: SOL, data: move mint, executable: false })
+    let data: Vec<u8> = Vec.zeroed_u8(56)
+    data.push_bytes(who(9).bytes)
+    data.push_bytes(who(2).bytes)
+    b.store.put(table, Account { owner: LOOKUP_TABLE, lamports: SOL, data: move data, executable: false })
+    b.store.put(who(95), Account { owner: SYSTEM, lamports: SOL, data: [], executable: false })
+
+    b.store.slot = 100
+    let asked = draft(who(1), [Step { program: TOKEN, accounts: [(WRAPPED, false, false)], data: [21] }], who(99))
+    assert went(b.run(asked)) && went(b.run(lent(table, 1)))
+    b.store.full = b.store.len()
+    b.store.sweep()
+    assert !b.store.knows(who(95)) && b.store.knows(TOKEN) && b.store.knows(home) && b.store.knows(table)
+
+    // Should it be missing nevertheless, the program still runs, and its code still counts among what the transaction loads.
+    let size = b.simulate(asked, false).loaded_size
+    b.store.remove(home)
+    assert size > 100_000 && b.simulate(asked, false).loaded_size == size
+}
+
 test "a bundle leaves every mark of an account as it was" {
     let b = small_bank()
     let (a, second, third) = (who(1), who(95), who(96))
