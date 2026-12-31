@@ -215,6 +215,44 @@ test "whoever writes down what stands in a stake in doubt leaves nobody else in 
     assert l.fill.at == 4_067 && l.bank.store.sure(who(84)) && l.bank.store.balance(who(84)) == 2 * SOL && l.bank.store.kept[place].other.len() == 0
 }
 
+test "whoever gets coins for what stands in a stake in doubt is in doubt about how many, and nobody knows what became of it if the coin has a price here" {
+    let f = Fake.new(4_061, [(who(3), 30 * SOL), (who(4), SOL)])
+    staked(mut f, 1)
+    // The token program puts that number of coins into the first account that stands in the second one.
+    let code = [word(0x71, 6, 1, 10_600 + 156, 0), word(0x7b, 1, 6, 96 + 64, 0), word(0xb7, 0, 0, 0, 0), LEAVE]
+    f.others.put(TOKEN, Account { owner: SECOND_LOADER, lamports: SOL, data: trace_build_v3_elf(code), executable: true })
+    f.others.put(who(82), Account { owner: TOKEN, lamports: SOL, data: test_spl_token_data(who(40), who(4), 1_000, .None, .None), executable: false })
+    let l = second_live(EPOCH_WORLD, std.crypto.SipKey.from_bytes([9; 16]), 1)?
+    l.fill.heard = 0
+    // The vault of a pool.
+    let (mint, pool, vault, purse) = (who(70), who(71), who(83), who(73))
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000, 6)
+    put_spl_vault(mut l.bank.store, vault, mint, pool, 100_000_000_000)
+    put_spl_vault(mut l.bank.store, purse, WRAPPED, pool, 25_000_000_000)
+    put_raydium_v4_pool(mut l.bank.store, pool, 6, mint, WRAPPED, vault, purse, 0, 0, 1_799_800_000)
+    let swap: Vec<Holding> = [
+        Holding { account: vault, mint, owner: pool, before: 110_000_000_000, after: 100_000_000_000 },
+        Holding { account: purse, mint: WRAPPED, owner: pool, before: 22_000_000_000, after: 25_000_000_000 },
+    ]
+    l.market.hear_venues(l.bank.store, [who(74), RAYDIUM_V4, pool, vault, purse], swap, [31; 64])
+    let coin = l.market.find(mint) ?? NO_PLACE
+    f.others.put(vault, l.bank.store.account(vault) ?? Account { owner: SYSTEM, lamports: 0, data: [], executable: false })
+    for slot in 4_062u64..=4_064 {
+        if slot == 4_064 { copying(mut f, TOKEN, who(82), who(60), 1) }
+        l.receive(f.shut())
+    }
+    f.serves(mut l, true)
+    let place = l.bank.store.place(who(82))
+    assert l.fill.at == 4_064 && l.fill.fine == 1 && l.fill.tried == 1 && l.fill.hung == 0 && l.bank.store.sure(who(3))
+    assert l.bank.store.only_coins(place) && l.bank.store.holds_coins(who(82)) == 1
+    copying(mut f, TOKEN, who(83), who(60), 2)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.fine == 1 && l.fill.hung == 1 && l.fill.shaky == 1 && !l.bank.store.sure(who(3)) && l.market.coins[coin].open_at > 0
+}
+
 test "when an epoch has begun the chain pays rewards, and the history of all stakes has one more in front" {
     let rewards = Vec.zeroed_u8(81)
     rewards.put_u64_le(72, 7)
