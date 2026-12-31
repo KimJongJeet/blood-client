@@ -504,12 +504,22 @@ function peaksOf(books: Books): Map<string, number> {
   return most;
 }
 
-/** The most coins that these wallets had together at once, by what they traded. */
+/** The most coins that these wallets had together at once, by what they traded. Where the list of trades begins later than the coin this is the
+ *  least that it can have been: who is known as a whole had by then what it had bought and not sold, and everybody once had one purchase of its own. */
 function mostOf({ moves, traders }: Books, them: ReadonlySet<string>): number {
+  const mine = moves.filter(({ who }) => them.has(traders[who]?.wallet));
   const now = new Map<number, number>();
+  for (const { who, coins } of mine) now.set(who, (now.get(who) ?? 0) + coins);
   let [all, most] = [0, 0];
-  for (const { who, coins } of moves) {
-    if (!them.has(traders[who]?.wallet)) continue;
+  for (const [who, { wallet, buys, bought, sold, part }] of traders.entries()) {
+    if (!them.has(wallet)) continue;
+    const had = part ? 0 : Math.max((bought ?? 0) - (sold ?? 0) - (now.get(who) ?? 0), 0);
+    now.set(who, had);
+    all += had;
+    most = Math.max(most, buys ? (bought ?? 0) / buys : 0);
+  }
+  most = Math.max(most, all);
+  for (const { who, coins } of mine) {
     const had = now.get(who) ?? 0;
     const has = Math.max(had + coins, 0);
     now.set(who, has);

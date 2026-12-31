@@ -11,7 +11,7 @@ export const MARK_LOOK: Record<Mark, { name: string; all: string; says: string; 
   sniper: { name: "Sniper", all: "Snipers", says: "Bought in the first moment", Sign: SniperMark },
   bundled: { name: "Bundled", all: "Bundled", says: "Bought together with others", Sign: BundlerMark },
   linked: { name: "Linked", all: "Linked", says: "Belongs together with others", Sign: ClusterMark },
-  fresh: { name: "New", all: "New", says: "Got its first SOL less than a day before it bought", Sign: FreshWalletMark },
+  fresh: { name: "Fresh", all: "Fresh", says: "Got its first SOL less than a day before it bought", Sign: FreshWalletMark },
   whale: { name: "Whale", all: "Whales", says: "Holds 1% of the supply or more", Sign: WhaleMark },
 };
 

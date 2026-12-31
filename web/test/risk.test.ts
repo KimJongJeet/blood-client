@@ -222,8 +222,8 @@ test("linked and new wallets count beside the launch bundle, and nobody twice", 
 
   const fresh = of({ forensics: people({ fresh: [8, 22] }) });
   assert.equal(fresh.score, 29);
-  assert.deepEqual(fresh.risks, [{ name: "New wallets hold 22%", bad: true, says: "8 wallets that got their first SOL less than a day before buying hold 22% of it." }]);
-  assert.deepEqual(of({ forensics: people({ fresh: [1, 40] }) }).risks, [{ name: "New wallets hold 40%", bad: true, says: "1 wallet that got its first SOL less than a day before buying holds 40% of it." }]);
+  assert.deepEqual(fresh.risks, [{ name: "Fresh wallets hold 22%", bad: true, says: "8 wallets that got their first SOL less than a day before buying hold 22% of it." }]);
+  assert.deepEqual(of({ forensics: people({ fresh: [1, 40] }) }).risks, [{ name: "Fresh wallets hold 40%", bad: true, says: "1 wallet that got its first SOL less than a day before buying holds 40% of it." }]);
 });
 
 test("a creator whose first SOL came out of a mixer or over a bridge, itself or one wallet before", () => {

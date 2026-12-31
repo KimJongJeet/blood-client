@@ -8,7 +8,7 @@ import { holdingOf } from "../src/lib/forensics/holdings.ts";
 import { MAYHEM_AGENT, MAYHEM_NAME, whoIs } from "../src/lib/forensics/known.ts";
 import { asReport, bundledOf, isNew, newOnes, standingOf } from "../src/lib/forensics/report.ts";
 import type { Stranger } from "../src/lib/forensics/strangers.ts";
-import { bandsOf, momentAt, momentSays, pastOf, placeAt, sharesAt } from "../src/lib/forensics/time.ts";
+import { bandsOf, isListed, momentAt, momentSays, pastOf, placeAt, sharesAt } from "../src/lib/forensics/time.ts";
 import { didSays, how, isEmpty, line, part, rest, tell, verdict, why } from "../src/lib/forensics/words.ts";
 import { KNOWN_FUNDERS } from "../src/lib/forensics-read.ts";
 import { hasLeft } from "../src/lib/left-curve.ts";
@@ -292,6 +292,10 @@ test("a figure says what they have now and the most that they had at once, and n
   // What somebody saw is said all the same: here the first purchase of the creator, before a hole in the books.
   const hole = see({ seen: {}, wallets: [trader(901, { ...books, wallet: MAKER, bought: 80_000, part: 1 })], moves: [[0, LAUNCH, 80_000, 2]] }, holders);
   assert.deepEqual([hole.makerTook, hole.snipers, see({ seen: {}, wallets: [trader(901, { ...late, wallet: MAKER, bought: 80_000, part: 1 })] }, holders).makerTook], [8, null, null]);
+  // Where the list of trades begins later, it had by then what it had bought and not sold, and if some of its trades are missing at least one purchase.
+  const after = (more: object) => see({ seen: {}, wallets: [trader(901, { ...books, wallet: MAKER, buys: 2, bought: 300_000, ...more })], moves: [[0, LAUNCH + 900, -60_000, 2]], movesSince: LAUNCH + 800 }, holders);
+  assert.deepEqual([after({ sold: 100_000 }), after({ sold: 60_000, part: 1 })].map((one) => [one.makerTook, isListed(one)]), [[26, false], [15, false]]);
+  assert.equal(isListed(see({}, holders)), true);
   // Who bundled is not linked, too.
   const both = see({ ...some, groups: [together("tx", 1, [1], [[1, 60_000, 2, 0], [2, 40_000, 1, 0]])] }, holders);
   assert.deepEqual([bundledOf(both), both.linked?.wallets], [{ wallets: 2, took: 10, held: 9 }, 2]);

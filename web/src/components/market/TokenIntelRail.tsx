@@ -5,10 +5,12 @@ import { useEffect, useState } from "react";
 import { elsewhere } from "@/lib/block";
 import type { Group, Picture, Stake } from "@/lib/forensics/judge";
 import { bundledOf, LIMITS, newOnes, standingOf } from "@/lib/forensics/report";
+import { isListed } from "@/lib/forensics/time";
 import { usePicture } from "@/lib/forensics/use";
 import { EMPTY, isEmpty, isGone, line, part, rest, tells, UNSEEN, wallets } from "@/lib/forensics/words";
 import { hasLeft } from "@/lib/left-curve";
 import type { Market } from "@/lib/market";
+import { AT_LEAST } from "@/lib/market-read";
 import { percent } from "@/lib/money";
 import type { SafetyReport } from "@/lib/more";
 import { CoinInfo } from "./CoinInfo";
@@ -154,23 +156,27 @@ function Figures({ safety, picture }: { safety: SafetyReport | null; picture: Pi
   const maker = standing?.maker ?? safety?.devPct ?? null;
   const fresh = picture && newOnes(picture);
   const blank = picture ? "not seen" : "-";
+  // Where the list of trades begins later than the coin, somebody may have had more than it says.
+  const isAll = !picture || isListed(picture);
+  const took = (share: number, sure = isAll) => `took ${part(share)}${sure || !share ? "" : "+"}`;
+  const least = isAll ? "" : `. ${AT_LEAST}`;
   /** Many wallets as one. Green is only what somebody has looked for. */
-  const many = (name: string, stake: Stake | null, now: Limits, then: Limits, says: string, unseen: string, seen = true) => (
+  const many = (name: string, stake: Stake | null, now: Limits, then: Limits, says: string, unseen: string, seen = true, sure = isAll) => (
     <Figure
       name={name}
       value={rest(stake?.held ?? null)}
       ink={!seen && isGone(stake?.held ?? null) ? "text-white" : tone(stake?.held ?? null, now)}
-      more={stake ? (stake.wallets ? `${stake.wallets} took ${part(stake.took)}` : "none") : blank}
+      more={stake ? (stake.wallets ? `${stake.wallets} ${took(stake.took, sure)}` : "none") : blank}
       moreInk={hot(stake?.took ?? 0, then)}
-      says={stake || !picture ? says : `${UNSEEN}, so ${unseen}`}
+      says={stake || !picture ? says + (sure ? "" : least) : `${UNSEEN}, so ${unseen}`}
     />
   );
   return (
     <dl className="grid shrink-0 grid-cols-3 gap-px bg-white/10">
       <Figure name="Top 10" value={part(top)} ink={tone(top, LIMITS.top10)} more={standing?.top1 ? `largest ${part(standing.top1)}` : picture ? "none" : "-"} moreInk={hot(standing?.top1 ?? 0, LIMITS.top1)} says="What the ten largest holders have now, and the largest of them alone. Pools and locks are none of them" />
-      <Figure name="Dev" value={part(maker)} ink={tone(maker, LIMITS.maker)} more={picture?.makerTook == null ? blank : `took ${part(picture.makerTook)}`} moreInk={hot(picture?.makerTook ?? 0, LIMITS.maker)} says={picture && picture.makerTook === null ? `What the creator has now. ${UNSEEN}, so nobody can say what it took` : "What the creator has now, and the most that it had"} />
+      <Figure name="Dev" value={part(maker)} ink={tone(maker, LIMITS.maker)} more={picture?.makerTook == null ? blank : took(picture.makerTook)} moreInk={hot(picture?.makerTook ?? 0, LIMITS.maker)} says={picture && picture.makerTook === null ? `What the creator has now. ${UNSEEN}, so nobody can say what it took` : `What the creator has now, and the most that it had${least}`} />
       {many("Snipers", picture && picture.snipers, LIMITS.snipers, LIMITS.snipers, "What those who bought in the first moments have now, and the most that they had together", "nobody can say who was there first", picture?.watched)}
-      {many("Bundled", picture && bundledOf(picture), LIMITS.left, LIMITS.maker, "What those who bought in one transaction or in one bundle have now, and what they bought like that", "a bundle in the launch would not show", picture?.searched)}
+      {many("Bundled", picture && bundledOf(picture), LIMITS.left, LIMITS.maker, "What those who bought in one transaction or in one bundle have now, and what they bought like that", "a bundle in the launch would not show", picture?.searched, true)}
       {many("Linked", picture && picture.linked, LIMITS.linked, LIMITS.linked, "What wallets have now that sent each other coins or were paid by the same one, and the most that they had together", "nobody can say who belongs together", picture?.searched)}
       <Figure name="Fresh" value={rest(fresh?.held ?? null)} ink={tone(fresh?.held ?? null, LIMITS.fresh)} more={fresh ? (fresh.wallets.length ? wallets(fresh.wallets.length) : "none") : blank} says={fresh || !picture ? "What wallets have that got their first SOL less than a day before they bought" : "Nobody has seen who gave its holders their first SOL"} />
     </dl>

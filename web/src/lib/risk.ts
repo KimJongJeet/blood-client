@@ -193,7 +193,7 @@ function weigh({ forensics, market, defaultFrozen, closeAuthority, ...facts }: F
     const linked = groups ? Math.max(forensics.clusteredPct - left - (spread?.held ?? 0) - (alike?.held ?? 0), 0) : 0;
     take(held(linked, LIMITS.linked, 45), `Linked wallets hold ${about(linked)}`, `${groups} ${groups === 1 ? "group" : "groups"} of linked wallets ${groups === 1 ? "holds" : "hold"} ${share(linked)} of it.`);
     const { count, pct } = forensics.freshWallets;
-    take(held(pct, LIMITS.fresh, 30), `New wallets hold ${about(pct)}`, `${count} ${count === 1 ? "wallet that got its" : "wallets that got their"} first SOL less than a day before buying ${count === 1 ? "holds" : "hold"} ${share(pct)} of it.`);
+    take(held(pct, LIMITS.fresh, 30), `Fresh wallets hold ${about(pct)}`, `${count} ${count === 1 ? "wallet that got its" : "wallets that got their"} first SOL less than a day before buying ${count === 1 ? "holds" : "hold"} ${share(pct)} of it.`);
   }
   const { top10Pct, top1Pct, devPct, snipersPct, locked, transferFeePct } = facts;
   if (top10Pct !== null) take(held(top10Pct, LIMITS.top10, 45), `Top 10 hold ${about(top10Pct)}`, `The ten largest wallets hold ${share(top10Pct)} of it.`);
