@@ -105,7 +105,7 @@ export function Unbroken() {
             <span className="flex items-center gap-2.5 whitespace-nowrap"><SolMark className="size-[22px]" /> Solana<span className="-ml-1 text-white/55 max-lg:hidden">bank hash</span></span>
             {timed && <span className="text-right max-lg:hidden">Time</span>}
           </div>
-          <Belt top={rows[0][0]} className="h-[calc(var(--rows)*80px)] lg:h-[calc(var(--rows)*56px)]">
+          <Belt top={rows[0][0]} lasts={170} className="h-[calc(var(--rows)*80px)] lg:h-[calc(var(--rows)*56px)]">
             {rows.map(([slot, ours, chains, ms], i) => (
               <li key={slot} className={`${columns} h-20 content-center gap-y-1.5 border-t border-white/10 lg:h-14 ${i === 0 ? "animate-fresh" : ""}`}>
                 <span className="text-[17px] font-semibold tabular-nums max-lg:col-span-2 lg:text-[18px]">{count(slot)}</span>
@@ -153,16 +153,17 @@ function Sky({ tally, run, silent }: { tally: Tally; run: Run | null; silent: bo
   const longest = run?.longest && run.longest > run.inARow ? run.longest : null;
   // The words are as wide as their font makes them.
   useEffect(() => {
-    tally.stale = true;
+    [tally.silent, tally.stale] = [silent, true];
     void document.fonts.ready.then(() => (tally.stale = true));
   }, [tally, silent, longest === null]);
 
   return (
     <header ref={frame} className="relative overflow-hidden rounded-[22px] bg-black">
       <canvas ref={canvas} aria-hidden className="absolute left-0 top-0 [image-rendering:pixelated]" />
-      <div className="relative pb-[72px] pt-11 sm:px-9 sm:pb-[84px] sm:pt-12 lg:px-[52px]">
-        <div ref={figures} className="mx-1.5 h-[98px] sm:mx-0 sm:h-[160px] lg:h-[242px]" />
-        <div ref={words} className="mt-2 w-fit max-sm:mx-5">
+      {/* On a low screen the figures are a size smaller, so that the last blocks can be seen under them. */}
+      <div className="relative pb-[72px] pt-11 sm:px-9 sm:pb-[84px] sm:pt-12 lg:px-[52px] lg:[@media(height<860px)]:pb-[74px] lg:[@media(height<860px)]:pt-9">
+        <div ref={figures} className="mx-1.5 h-[98px] sm:mx-0 sm:h-[160px] lg:h-[242px] lg:[@media(height<860px)]:h-[190px]" />
+        <div ref={words} className="mt-2 w-fit max-sm:mx-5 sm:max-w-[66%]">
           <h1 className="text-balance font-display text-[clamp(2rem,4vw,3.1rem)] leading-[1.05]">
             {silent ? "Replay" : <>{run && <span className="sr-only">{count(run.inARow)} </span>}blocks in a row</>}
           </h1>

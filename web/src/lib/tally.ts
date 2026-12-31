@@ -26,6 +26,8 @@ export class Tally implements Show {
   shown: number | null = null;
   /** For readers who asked for less motion the count is simply there, without being played. */
   calm = false;
+  /** Nobody says how many there are: the moon hangs where the figures belong. */
+  silent = false;
   private goal = 0;
   private pace = 0;
   private part = 0;
@@ -41,7 +43,6 @@ export class Tally implements Show {
 
   /** So many blocks in a row it is now. Less than before means that the run broke, and the figures say so at once. */
   reach(count: number) {
-    if (this.shown === null) this.stale = true;
     if (this.shown === null || count < this.shown || count - this.shown > MOST_AT_ONCE || this.calm) [this.shown, this.part] = [count, 0];
     this.goal = count;
     this.pace = (count - this.shown) / SPREAD;
@@ -53,8 +54,7 @@ export class Tally implements Show {
     this.words = also!;
     this.phone = phone;
     this.sea = still.height - Math.round(phone ? 13 : 15);
-    // As long as nobody says how many there are, the moon hangs where the figures belong.
-    if (this.shown === null) moon(still, Math.round(phone ? still.width / 2 : still.width * 0.56), Math.round((room.top + room.bottom) / 2), Math.round((room.bottom - room.top) * 0.42));
+    if (this.silent) moon(still, Math.round(phone ? still.width / 2 : still.width * 0.56), Math.round((room.top + room.bottom) / 2), Math.round((room.bottom - room.top) * 0.42));
     // Low enough to pass under the words, and the castle stands beside them.
     hills(still, this.sea + 2, phone ? 8 : 9, 31, 2, 5);
     this.panes = castle(still, Math.round(still.width * (phone ? 0.72 : 0.79)), this.sea - (phone ? 2 : 4), phone ? 0.62 : 1.12);

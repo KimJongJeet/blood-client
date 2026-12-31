@@ -4,8 +4,9 @@ import { useLayoutEffect, useRef } from "react";
 
 /** A list that takes new rows on top and moves down in one piece, so that no two rows can meet on the way. Give it one
  *  row more than `className` or `high`, in pixels, leaves room for: that one slides out below.
+ *  Where rows come faster than that, `lasts` says how many milliseconds one of them takes, so that it stands before the next one comes.
  *  With an `order` it has no top: rows that change places then slide to the new one, as long as the order is the same. */
-export function Belt({ top, high, order, role, className = "", children }: { top?: string | number; high?: number; order?: unknown; role?: string; className?: string; children: React.ReactNode }) {
+export function Belt({ top, high, lasts = 500, order, role, className = "", children }: { top?: string | number; high?: number; lasts?: number; order?: unknown; role?: string; className?: string; children: React.ReactNode }) {
   const list = useRef<HTMLUListElement>(null);
   const last = useRef<{ top: typeof top; row: HTMLElement | null }>({ top: undefined, row: null });
 
@@ -19,7 +20,7 @@ export function Belt({ top, high, order, role, className = "", children }: { top
     const step = before.row?.isConnected ? before.row.offsetTop - row.offsetTop : row.offsetHeight;
     // Another list altogether is simply there.
     if (Math.abs(step) > row.offsetHeight * 10) return;
-    list.current.animate([{ transform: `translateY(${-step}px)` }, { transform: "none" }], { duration: 500, easing: "cubic-bezier(0.3, 0, 0.2, 1)" });
+    list.current.animate([{ transform: `translateY(${-step}px)` }, { transform: "none" }], { duration: lasts, easing: "cubic-bezier(0.3, 0, 0.2, 1)" });
   }, [top]);
 
   // The rows themselves stay the same elements, so where each of them stood last time is all there is to know.
