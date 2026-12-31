@@ -1,4 +1,4 @@
-import { type NextRequest, NextResponse } from "next/server";
+import { type NextFetchEvent, type NextRequest, NextResponse } from "next/server";
 import { isScreener, mainOf } from "@/lib/hosts";
 import { isTooMuch } from "@/lib/pace";
 
@@ -6,6 +6,9 @@ import { isTooMuch } from "@/lib/pace";
 // nothing else (no title, no description, no site_name) so social cards render a clean full-bleed image.
 const PREVIEW_BOTS =
   /TelegramBot|Twitterbot|Discordbot|facebookexternalhit|Facebot|Slackbot|WhatsApp|LinkedInBot|SkypeUriPreview|Pinterest|redditbot|Embedly|Iframely|vkShare|Mastodon|Bluesky/i;
+
+/** The bot of X itself. Telegram's says that it is like this one, with a capital B. */
+const X_BOT = /^Twitterbot\b/;
 
 /** Changes whenever `public/og.jpg` does, so apps that cached an older preview fetch the new image. */
 const PICTURE = "/og.jpg?v=9";
@@ -37,22 +40,23 @@ function previewOriginFor(request: NextRequest): string {
   return request.nextUrl.origin;
 }
 
-export async function proxy(request: NextRequest) {
-  if (!PREVIEW_BOTS.test(request.headers.get("user-agent") ?? "")) return lead(request);
+export async function proxy(request: NextRequest, event?: Pick<NextFetchEvent, "waitUntil">) {
+  const agent = request.headers.get("user-agent") ?? "";
+  if (!PREVIEW_BOTS.test(agent)) return lead(request);
 
-  const [origin, coin] = [previewOriginFor(request), coinOf(request.nextUrl.pathname, request.headers.get("host") ?? "")];
-  let picture = `${origin}${coin ? `/screener${coin}/card.jpg?${Math.floor(Date.now() / CARD_MS)}` : PICTURE}`;
+  const { pathname } = request.nextUrl;
+  const coin = coinOf(pathname, request.headers.get("host") ?? "");
+  const card = coin ? `/screener${coin}/card.jpg` : pathname === "/replay" ? "/replay/card.jpg" : null;
+  const picture = `${previewOriginFor(request)}${card ? `${card}?${Math.floor(Date.now() / CARD_MS)}` : PICTURE}`;
   // A moment later the bot comes for the card, so it is drawn right now: what belongs on it can take a while the first time.
-  if (coin && !isTooMuch(request, "head-start", HEAD_STARTS)) {
-    const card = fetch(picture, { signal: AbortSignal.timeout(HEAD_START_MS) });
-    await card.then((answer) => answer.arrayBuffer()).catch(() => undefined);
-  }
-  // The count of /replay has a picture only while somebody says how many blocks it is.
-  if (request.nextUrl.pathname === "/replay" && !isTooMuch(request, "head-start", HEAD_STARTS)) {
-    const card = `${origin}/replay/card.jpg?${Math.floor(Date.now() / CARD_MS)}`;
-    const answer = await fetch(card, { signal: AbortSignal.timeout(HEAD_START_MS) }).catch(() => null);
-    if (answer?.ok) picture = card;
-    await answer?.arrayBuffer().catch(() => undefined);
+  if (card && !isTooMuch(request, "head-start", HEAD_STARTS)) {
+    const drawn = fetch(picture, { signal: AbortSignal.timeout(HEAD_START_MS) })
+      .then((answer) => answer.arrayBuffer())
+      .catch(() => undefined);
+    // X asks while somebody still writes the post. For a page that answers at once its bot comes for the picture within a second. This one waited
+    // for the drawing, and on 31 December the bot came a minute later.
+    if (X_BOT.test(agent)) event?.waitUntil(drawn);
+    else await drawn;
   }
 
   const meta = (property: string, content: string | number) =>

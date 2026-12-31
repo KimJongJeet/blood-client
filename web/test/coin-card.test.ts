@@ -303,16 +303,34 @@ const CARD = `https://bloodclient.app/screener/${COIN}/card.jpg?`;
 async function bots(card: Page = () => new Response("", { status: 404 }), count: Page = card) {
   const { load, asked } = site({ [`${CARD}*`]: card, "https://bloodclient.app/replay/card.jpg?*": count });
   const { NextRequest } = await import("next/server.js");
-  const { proxy } = await load<{ proxy: (request: object) => Promise<Response> }>("proxy.ts");
-  return { asked, ask: (host: string, path: string, agent: string) => proxy(new NextRequest(`https://${host}${path}`, { headers: { host, "user-agent": agent } })) };
+  const { proxy } = await load<{ proxy: (request: object, event: { waitUntil: (work: Promise<unknown>) => void }) => Promise<Response> }>("proxy.ts");
+  /** What goes on after the answer. */
+  const later: Promise<unknown>[] = [];
+  const event = { waitUntil: (work: Promise<unknown>) => void later.push(work) };
+  return { asked, later, ask: (host: string, path: string, agent: string) => proxy(new NextRequest(`https://${host}${path}`, { headers: { host, "user-agent": agent } }), event) };
 }
 
 describe("the bots that make a preview of a link", () => {
   test("get the count of /replay, and the picture of the site while nobody says how many blocks it is", async () => {
-    for (const [status, wanted] of [[200, /^https:\/\/bloodclient\.app\/replay\/card\.jpg\?\d+$/], [503, /^https:\/\/bloodclient\.app\/og\.jpg/]] as const) {
-      const { ask } = await bots(undefined, () => new Response("x", { status }));
-      const page = await (await ask(main, "/replay", "Twitterbot/1.0")).text();
-      assert.match(page.match(/og:image" content="([^"]*)"/)![1], wanted, `${status}`);
+    const { ask } = await bots();
+    for (const agent of ["Twitterbot/1.0", "TelegramBot (like TwitterBot)"]) {
+      const page = await (await ask(main, "/replay", agent)).text();
+      assert.match(page.match(/og:image" content="([^"]*)"/)![1], /^https:\/\/bloodclient\.app\/replay\/card\.jpg\?\d+$/, agent);
+    }
+    for (const [said, isOurs, kept] of [[{ slot: 488230364, inARow: 15580 }, false, "public, max-age=60, s-maxage=60"], [{ error: "not found" }, true, "no-store"]] as const) {
+      const { load } = site({ "/replay/state": () => said });
+      const { GET } = await load<{ GET: (request: Request) => Promise<Response> }>("app/replay/card.jpg/route.ts");
+      const answer = await GET(new Request("https://bloodclient.app/replay/card.jpg?1"));
+      const bytes = Buffer.from(await answer.arrayBuffer());
+      assert.deepEqual([answer.status, answer.headers.get("content-type"), answer.headers.get("cache-control"), bytes.equals(OF_THE_SITE), bytes.length > 50_000], [200, "image/jpeg", kept, isOurs, true]);
+    }
+  });
+
+  test("of X do not wait for the drawing, and it goes on after the answer", async () => {
+    for (const path of ["/replay", `/screener/${COIN}`]) {
+      const { ask, asked, later } = await bots(mute);
+      const [, ms] = await took(() => ask(main, path, "Twitterbot/1.0"));
+      assert.deepEqual([ms, asked.size, later.length], [0, 1, 1], path);
     }
   });
 
