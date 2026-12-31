@@ -609,6 +609,8 @@ pub async fn serve_grpc_tcp(
         .context("gRPC TCP server exited with error")
 }
 
+#[cfg(all(test, unix))]
+mod running_tests;
 #[cfg(test)]
 mod stream_tests;
 
