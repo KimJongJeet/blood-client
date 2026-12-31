@@ -412,6 +412,46 @@ test "a price waits while nobody knows what has become of the pool that makes it
     assert near(c.price, 27.0 / 100_000.0)
 }
 
+test "what somebody has traded in a pool that makes no price leaves a hole too, if that one stands otherwise than we had reckoned" {
+    for other in [false, true] {
+        let l = calm_live()
+        l.market.sol = 100.0
+        l.market.sol_at = l.market.now
+        let mint = who(70)
+        put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000, 6)
+        for (pool, vault, purse, small) in [(who(71), who(72), who(73), 1u64), (who(81), who(82), who(83), 10)] {
+            put_spl_vault(mut l.bank.store, vault, mint, pool, 500_000_000_000 / small)
+            put_spl_vault(mut l.bank.store, purse, WRAPPED, pool, 125 * SOL / small)
+            put_raydium_v4_pool(mut l.bank.store, pool, 6, mint, WRAPPED, vault, purse, 0, 0, 1_799_800_000)
+        }
+        let swap: Vec<Holding> = [
+            Holding { account: who(72), mint, owner: who(71), before: 501_000_000_000, after: 500_000_000_000 },
+            Holding { account: who(73), mint: WRAPPED, owner: who(71), before: 124 * SOL, after: 125 * SOL },
+        ]
+        l.market.hear_venues(l.bank.store, [who(74), RAYDIUM_V4, who(71), who(72), who(73)], swap, [31; 64])
+        l.market.sync_venue_pool(l.bank.store, who(81))
+        let place = l.market.find(mint) ?? NO_PLACE
+        let at = l.market.venues.find_pool(who(81)) ?? NO_PLACE
+        assert place != NO_PLACE && at != NO_PLACE && l.market.led_by(who(71)) == place && l.market.led_by(who(81)) == NO_PLACE
+        // Nobody knows what has become of the small one. The price goes on.
+        for one in [who(82), who(83)] { l.bank.store.spoil(one) }
+        l.hold_off([who(74), who(82), who(83)], [true, true, true])
+        let (since, price) = (l.market.now, l.market.coins[place].price)
+        assert l.market.coins[place].open_at == 0 && l.market.venues.pools[at].open_at == since
+        l.market.now += 3
+        put_spl_vault(mut l.bank.store, who(82), mint, who(81), 50_000_000_000)
+        l.confirm_keys([who(82)])
+        assert l.market.venues.pools[at].open_at == since && l.market.lacked == 0
+        l.market.now += 2
+        put_spl_vault(mut l.bank.store, who(83), WRAPPED, who(81), if other { 13 * SOL } else { 125 * SOL / 10 })
+        l.confirm_keys([who(83)])
+        let c: view Coin = l.market.coins[place]
+        assert l.market.venues.pools[at].open_at == 0 && c.open_at == 0 && c.price == price && l.market.lacked == (if other { 1u64 } else { 0 })
+        assert c.holes.len() == (if other { 1u64 } else { 0 })
+        if other { assert (c.holes[0].from.to_u64(), c.holes[0].to.to_u64()) == (since, since + 5) && !c.whole }
+    }
+}
+
 test "a pool that is paid with a coin is worth something as soon as that one is, whichever was read first" {
     let l = calm_live()
     l.market.sol = 100.0

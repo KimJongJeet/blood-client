@@ -85,6 +85,8 @@ pub struct VenuePool {
     /// Whether every block has run here since we knew its accounts. If not, its price was last true at `known_at`.
     followed: bool = false
     known_at: u64 = 0
+    /// Since when nobody has known for certain how much is in it, 0 if we do. Whatever has been traded here since may have been for other sums.
+    open_at: u64 = 0
     /// The money, in whole coins, that has lain here without a break for a while, and what has been here at least since `since`, if that is more.
     held: f64 = 0.0
     more: f64 = 0.0
@@ -814,8 +816,25 @@ pub fn Market.sync_venue_pool(mut m: Market, store: Store, pool_key: Key) {
     )
     m.met_venue(store, place)
     m.follow(store, place)
-    if since == 0 || m.coins[led].open_at > 0 || !m.coins[led].followed || coin_same(base_had, sample.base_reserve) && coin_same(quote_had, sample.quote_reserve) { return }
-    let _ = m.lacks(led, since, was)
+    let same = coin_same(base_had, sample.base_reserve) && coin_same(quote_had, sample.quote_reserve)
+    if since > 0 && m.coins[led].open_at == 0 && m.coins[led].followed && !same { let _ = m.lacks(led, since, was) }
+    m.settle_venue(store, place, same)
+}
+
+/// We have been told how the pool at `at` stands. `same`: as we had reckoned. If not, the books are wrong about what was traded there since nobody knew it for
+/// certain, though the price of the coin may come from another pool and never have been in doubt.
+priv fn Market.settle_venue(mut m: Market, store: Store, at: u64, same: bool) {
+    let since = m.venues.pools[at].open_at
+    if since == 0 { return }
+    let coin = m.venues.pools[at].base
+    if !same && m.led_by(m.venues.pools[at].address) == NO_PLACE {
+        if m.place_of(coin) is .Some(place) {
+            let price = m.coins[place].price
+            let _ = m.lacks(place, since, price)
+        }
+    }
+    for one in [m.venues.pools[at].address, m.venues.pools[at].vault_base, m.venues.pools[at].vault_quote] { if !store.sure(one) { return } }
+    m.venues.pools[at].open_at = 0
 }
 
 /// The accounts that tell how the pool at `at` stands, and the mints of what is in it.

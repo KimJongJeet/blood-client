@@ -1352,6 +1352,7 @@ fn Live.coin_in(mut l: Live, one: Key) -> u64 {
 fn Live.hold_off(mut l: Live, keys: [Key], writes: [bool]) {
     for i in 0..keys.len() {
         if !writes[i] || l.bank.store.firm(keys[i]) { continue }
+        if l.market.venues.pool_with(keys[i]) is .Some(at) { if l.market.venues.pools[at].open_at == 0 { l.market.venues.pools[at].open_at = l.market.now } }
         let place = l.coin_in(keys[i])
         if place == NO_PLACE || !l.market.coins[place].followed || l.market.coins[place].open_at > 0 { continue }
         l.market.coins[place].open_at = l.market.now
