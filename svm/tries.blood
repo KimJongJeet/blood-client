@@ -17,6 +17,11 @@
 /// And of the accounts that hold coins it is often only how many. Everybody who trades on pump.fun pays into the same few accounts for its fees. After one
 /// transaction in doubt nobody knows what is in those, and still it makes no difference to anybody who only pays in. They are tried with other sums, and
 /// the same has to come in or go out each time. With the coin itself it is how many there are of it: bots name it as if they wrote to it.
+///
+/// Whoever delegates his stake writes down in its account how far the validator had come with his votes. Only that is in doubt then. In slot 488036036 such
+/// a transaction still put all that it named in doubt. Some spammer gave one lamport to each of 18 accounts that somebody had just used, that one among
+/// them. So nobody knew any more what those had, one of them spent most of it on a new pool, a bot named that pool together with 35 others, and within four
+/// blocks every other transaction was in doubt. So now nobody is in doubt who only gives something to such an account.
 namespace svm
 
 /// An account that a transaction may write to, as it stood after a try.
@@ -154,6 +159,19 @@ fn Store.only_coins(s: Store, place: u64) -> bool {
     owner == TOKEN || owner == TOKEN_2022
 }
 
+/// Whether nothing of the account at `place` is in doubt but what stands in it, because somebody has delegated his stake with it. It is there for certain,
+/// and so are its lamports, unless it is vague as well.
+fn Store.only_stake(s: Store, place: u64) -> bool {
+    place != NO_PLACE && s.kept[place].stale && s.kept[place].votes && !s.kept[place].guessed && s.kept[place].account.owner == STAKE
+}
+
+/// Nobody knows what stands in the account at `place`, somebody's stake. All else about it is as certain as before.
+fn Store.doubt_stake(mut s: Store, place: u64) {
+    s.sicken(place)
+    s.kept[place].votes = s.only_stake(place) || !s.kept[place].stale && !s.kept[place].guessed
+    s.kept[place].stale = true
+}
+
 /// Nobody knows the sum of the account at `place`. All else about it is as certain as before.
 fn Store.doubt_coins(mut s: Store, place: u64) {
     s.sicken(place)
@@ -276,8 +294,9 @@ fn Bank.tries_both(mut b: Bank, raw: [u8], loose: [Stake]) -> Option<Tried> {
 }
 
 /// Whether it ended like that when it really ran, and left the same behind. Of a sum in doubt the same has to have come in or gone out. `loose` is what the
-/// accounts in doubt had before it. Whose lamports came out differently comes into `hung`, and who has the same again into `even`.
-fn Tried.like(p: Tried, o: Outcome, store: Store, loose: [Stake], mut hung: Vec<Key>, mut even: Vec<Key>) -> bool {
+/// accounts in doubt had before it. Whose lamports came out differently comes into `hung`, who has the same again into `even`, and the account of a stake
+/// in which something else stands into `staked`.
+fn Tried.like(p: Tried, o: Outcome, store: Store, loose: [Stake], mut hung: Vec<Key>, mut even: Vec<Key>, mut staked: Vec<Key>) -> bool {
     if p.refusal != o.refusal { return false }
     for one in p.stands {
         let place = store.place(one.key)
@@ -287,6 +306,8 @@ fn Tried.like(p: Tried, o: Outcome, store: Store, loose: [Stake], mut hung: Vec<
         if is.lamports == 0 { even.push(one.key); continue }
         if is.owner != one.owner { return false }
         if !store.only_votes(place) && !is.data.view_of().eq(one.data) {
+            let known = for s in loose { if s.key == one.key { break false } } else { true }
+            if known && is.owner == STAKE && is.lamports == one.lamports && is.data.len() == one.data.len() { staked.push(one.key); continue }
             if !only_other_sum(one.owner, is.data, one.data) { return false }
             let same = for i in 0..loose.len() {
                 if loose[i].key == one.key { break sum_moved(is.owner, is.data, loose[i].coins) == sum_moved(one.owner, one.data, p.before[i].coins) && is.lamports.wrapping_sub(loose[i].lamports) == one.lamports.wrapping_sub(p.before[i].lamports) }

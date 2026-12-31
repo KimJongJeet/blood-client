@@ -33,7 +33,7 @@ priv enum Code {
 /// last transaction that may have written to it, whatever became of that one. `vague`: only its lamports may differ a little from what we think, all
 /// else about it is right. The transactions that it takes part in end in the same way nevertheless. `proven`: up to this slot what we have of it goes
 /// back to what the chain said, or was compared with that (`twin.blood`). `votes`: it is stale, but for nothing else than what a validator votes, or than how
-/// many coins are in it (`tries.blood`).
+/// many coins are in it, or than what stands in the account of a stake (`tries.blood`).
 priv struct Kept { key: Key, account: Account, code: Code, used: u64, changed: u64, stale: bool, guessed: bool, touched: u64 = 0, vague: bool = false, proven: u64 = 0, votes: bool = false }
 
 /// A program that is ready to run. The younger loader keeps its bytes in a second account, `home`; `size` is what loading that

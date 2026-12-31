@@ -312,6 +312,54 @@ test "a transaction that only names an account somebody votes with leaves nobody
     }
 }
 
+test "whoever delegates his stake leaves nobody else in doubt, and neither does whoever gives a lamport to that account" {
+    // What the stake program does here: it writes down the last vote of the first account in the second one. The other one gives as many lamports of that one
+    // to the third as well, and then nobody knows what comes of it.
+    let notes = [word(0x71, 6, 1, 266, 0), word(0x7b, 1, 6, 10_848, 0)]
+    let gives = [word(0x79, 7, 1, 10_816, 0), word(0x1f, 7, 6, 0, 0), word(0x7b, 1, 7, 10_816, 0), word(0x79, 8, 1, 21_352, 0), word(0x0f, 8, 6, 0, 0), word(0x7b, 1, 8, 21_352, 0)]
+    for pays in [false, true] {
+        let code: Vec<u64> = notes.to_vec()
+        if pays { for one in gives { code.push(one) } }
+        code.push(word(0xb7, 0, 0, 0, 0))
+        code.push(LEAVE)
+        // Long after the epoch began, for until then the chain itself pays into such accounts.
+        let f = Fake.new(6_000, [(who(1), 50 * SOL), (who(2), 20 * SOL), (who(3), 30 * SOL), (who(4), SOL)])
+        f.others.put(STAKE, Account { owner: SECOND_LOADER, lamports: SOL, data: trace_build_v3_elf(code), executable: true })
+        f.others.put(who(71), voting(who(9)))
+        f.others.put(who(72), of_program(STAKE, SOL, 200))
+        let l = fake_live()?
+        let delegates = Step { program: STAKE, accounts: [(who(71), false, false), (who(72), false, true), (who(4), false, true)], data: [2, 0, 0, 0] }
+        f.open.push(spec_t_tx_with_sig(who(3), [delegates.clone()], who(99), 1))
+        f.costs(who(3), 0)
+        // Somebody gives a lamport to everybody who has just done something, and one of those spends most of what he has.
+        f.open.push(spec_t_tx_with_sig(who(1), [sending(who(1), who(72), 1), sending(who(1), who(2), 1), sending(who(1), who(3), 1)], who(99), 2))
+        f.costs(who(1), 0)
+        f.moves(who(1), 0, 3)
+        for one in [who(72), who(2), who(3)] { f.moves(one, 1, 0) }
+        f.sends(who(2), who(5), 15 * SOL, 3, false)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        let place = l.bank.store.place(who(72))
+        assert l.fill.at == 6_001 && l.bank.store.is_stale(who(72)) && l.bank.store.only_votes(l.bank.store.place(who(71)))
+        if pays {
+            assert l.fill.fine == 0 && l.fill.shaky == 3 && !l.bank.store.only_stake(place) && !l.bank.store.sure(who(2)) && !l.bank.store.sure(who(5))
+            continue
+        }
+        assert l.fill.fine == 3 && l.fill.tried == 1 && l.fill.hung + l.fill.shaky + l.fill.shaky_failed + l.fill.unknown == 0
+        for one in [who(1), who(2), who(3), who(4), who(5)] { assert l.bank.store.sure(one) && l.bank.store.balance(one) == f.has(6_001, one) }
+        // What stands in the account is in doubt, and only that. Whoever does more with it is in doubt as well.
+        assert l.bank.store.only_stake(place) && !l.bank.store.vague(who(72)) && l.bank.store.balance(who(72)) == SOL + 1
+        // A second run is as sure as the first one.
+        let .Some(hand) = f.over_again()? else { assert false; return }
+        assert hand.at == 6_001 && hand.store.sure(who(2)) && hand.store.sure(who(5)) && !hand.store.firm(who(72))
+        f.open.push(spec_t_tx_with_sig(who(3), [delegates.clone()], who(99), 4))
+        f.costs(who(3), 0)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        assert l.fill.at == 6_002 && l.fill.shaky == 1 && !l.bank.store.only_stake(place) && !l.bank.store.sure(who(3))
+    }
+}
+
 test "whoever votes by a transaction, or does something else with the account, changes what others may count on" {
     for votes in [true, false] {
         let (f, l) = with_voter([word(0xb7, 0, 0, 0, 0), LEAVE])?
@@ -503,11 +551,11 @@ test "a try says nothing if a sum that was certain comes out as another, or one 
     let o = Outcome { refusal: .None, units: 10, events: [], holdings: [], doubt: false, origin: ORIGIN_EMPTY, log: [] }
     // It has 1,000 now, ten more than before. In the try it had 495.
     for one in [(505u64, true), (504, false), (1_000, true)] {
-        let (hung, even): (Vec<Key>, Vec<Key>) = ([], [])
+        let (hung, even, staked): (Vec<Key>, Vec<Key>, Vec<Key>) = ([], [], [])
         let p = Tried { refusal: .None, before: [Stake { key: who(43), lamports: SOL, coins: 495 }], stands: [left_with(one.0)] }
-        assert p.like(o, l.bank.store, loose, mut hung, mut even) == one.1 && hung.len() == 0 && even.len() == (if one.0 == 1_000 { 1 } else { 0 })
+        assert p.like(o, l.bank.store, loose, mut hung, mut even, mut staked) == one.1 && hung.len() == 0 && even.len() == (if one.0 == 1_000 { 1 } else { 0 })
         // Nobody was in doubt about it before.
-        assert p.like(o, l.bank.store, [], mut hung, mut even) == (one.0 == 1_000)
+        assert p.like(o, l.bank.store, [], mut hung, mut even, mut staked) == (one.0 == 1_000) && staked.len() == 0
     }
 }
 
