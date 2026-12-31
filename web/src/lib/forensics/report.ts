@@ -29,7 +29,7 @@ export function newOnes({ bubbles, launch }: Picture): { wallets: string[]; held
 export function bundledOf({ groups, searched }: Picture): { wallets: number; took: number; held: number } | null {
   const proven = groups.filter((group) => group.proven);
   const all = (of: (group: Group) => number) => proven.reduce((sum, group) => sum + of(group), 0);
-  return proven.length || searched ? { wallets: all(({ wallets }) => wallets.length), took: all(({ took }) => took), held: all(({ held }) => held) } : null;
+  return proven.length || searched ? { wallets: all(({ buyers }) => buyers), took: all(({ took }) => took), held: all(({ held }) => held) } : null;
 }
 
 /** Whoever bought within so many slots of the coin's own one was there before anybody could have seen it. The engine counts them the same way. */

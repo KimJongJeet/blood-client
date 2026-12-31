@@ -52,8 +52,9 @@ export type Group = {
   wallets: string[];
   /** The creator is one of them. */
   maker: boolean;
-  /** Bought together, in percent of the supply, and what was paid for that. */
+  /** Bought together, in percent of the supply, by how many of them, and what was paid for that. */
   took: number;
+  buyers: number;
   /** All that they ever bought. */
   bought: number | null;
   tookFor: number;
@@ -175,7 +176,8 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
   };
 
   // Bought together: every transaction is a knot with its buyers around it, and a bundle holds its transactions.
-  const together: Bought[] = books.groups.filter(({ kind, of }) => (kind === "tx" || kind === "bundle") && of > 1);
+  const people = (buys: Bought["buys"]) => new Set(buys.map(({ wallet }) => wallet).filter(isPerson)).size;
+  const together: Bought[] = books.groups.filter(({ kind, buys }) => (kind === "tx" || kind === "bundle") && people(buys) > 1);
   const done = new Set<string>();
   for (const group of together.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "bundle" ? -1 : 1))) {
     const buyers = new Map<number, typeof group.buys>();
@@ -330,6 +332,7 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
       wallets: wallets.sort((a, b) => (took.get(b) ?? 0) - (took.get(a) ?? 0) || (heldBy(b) ?? 0) - (heldBy(a) ?? 0) || peakOf(b) - peakOf(a) || (a < b ? -1 : 1)),
       maker: books.maker !== null && inside.has(books.maker),
       took: sum(wallets, (one) => took.get(one)),
+      buyers: wallets.filter((one) => took.has(one)).length,
       bought: sure(them, (one) => (one?.bought == null ? null : percent(one.bought))),
       tookFor: sum(mine, ({ tie: kind, sol }) => (kind === "tx" || kind === "bundle" ? sol : 0)),
       sent: mostSent(mine.filter(({ tie: kind }) => kind === "coins"), books.maker),

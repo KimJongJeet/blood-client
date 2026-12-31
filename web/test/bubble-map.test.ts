@@ -177,6 +177,17 @@ test("a coin of which more lies on exchanges than in pools is traded there", () 
   assert.equal(standingOf(see({}, [has(1, 5_000)])).listed, false);
 });
 
+test("a bundle in which only one is a person proves nothing about anybody", () => {
+  const bundle = together("bundle", 1, [1, 2], [[1, 60_000, 2, 0], [2, 40_000, 1, 1]]);
+  const transfers = [{ from: W(1), to: W(3), coins: 20_000, times: 1, at: LAUNCH + 60, signature: TX(8) }];
+  const holders = [has(1, 40_000), has(3, 20_000)];
+  const pool = see({ groups: [bundle], transfers }, [...holders, has(2, 40_000, { kind: "pool", name: "Pool" })]);
+  assert.deepEqual([pool.verdict, pool.groups.map(({ proven, buyers, took, ties }) => [proven, buyers, took, ties])], [null, [[false, 0, 0, ["coins"]]]]);
+  // One that only got coins has bundled nothing itself.
+  const [group] = see({ groups: [bundle], transfers }, holders).groups;
+  assert.deepEqual([group.wallets.length, group.buyers, line(group)], [3, 2, "2 wallets bundled 10%"]);
+});
+
 test("what nobody knows of a wallet is a dash and never 0 %", () => {
   const group = together("tx", 1, [1], [[1, 60_000, 2, 0], [2, 40_000, 1, 0], [3, 10_000, 1, 0]]);
   // The books of the third are whole, and by them it has nothing left.
@@ -191,21 +202,37 @@ test("what nobody knows of a wallet is a dash and never 0 %", () => {
 test("the sentence says how much was bundled, by how many, for how much, and what is left of it", () => {
   const groups = [together("tx", 1, [1], [[1, 80_000, 3, 0], [2, 40_000, 1, 0]])];
   const says = (picture: Picture) => Object.values(verdict(picture, "SOL")).join(" ").replace(/\s/g, " ").trim();
-  const sold = [trader(1, { bought: 80_000, sold: 80_000 }), trader(2, { bought: 40_000, sold: 40_000 })];
+  const sold = [trader(1, { bought: 80_000, sold: 80_000, sells: 2, got: 5 }), trader(2, { bought: 40_000, sold: 40_000, sells: 1, got: 2 })];
   assert.equal(says(see({ groups, wallets: sold }, [has(9, 5_000)])), "2 wallets bundled 12% at launch for 4 SOL. They have sold all of it.");
-  assert.equal(says(see({ groups }, [has(1, 31_000)])), "2 wallets bundled 12% at launch for 4 SOL. They still hold 3.10%.");
+  // Whoever has moved all of it to another wallet has sold nothing, and of whom nobody asked nobody says so.
+  const moved = [trader(1, { bought: 80_000, gave: 80_000 }), sold[1]];
+  const move = [{ from: W(1), to: W(3), coins: 80_000, times: 1, at: LAUNCH + 60, signature: TX(8) }];
+  assert.equal(says(see({ groups, wallets: moved, transfers: move }, [has(3, 80_000)])), "2 wallets bundled 12% at launch for 4 SOL. They hold none of it now. 8.00% lies with 1 wallet they sent coins to.");
+  assert.equal(says(see({ groups }, [has(9, 5_000)])), "2 wallets bundled 12% at launch for 4 SOL.");
+  assert.equal(says(see({ groups, wallets: sold }, [has(1, 150_000)])), "2 wallets bundled 12% at launch for 4 SOL. They hold 15% now.");
+  assert.equal(says(see({ groups }, [has(1, 31_000), has(2, 0)])), "2 wallets bundled 12% at launch for 4 SOL. They still hold 3.10%.");
+  assert.equal(says(see({ groups }, [has(1, 31_000)])), "2 wallets bundled 12% at launch for 4 SOL. They still hold at least 3.10%.");
   const transfers = [{ from: W(1), to: W(3), coins: 20_000, times: 1, at: LAUNCH + 60, signature: TX(8) }];
-  assert.equal(says(see({ groups, transfers }, [has(1, 31_000), has(3, 20_000)])), "2 wallets bundled 12% at launch for 4 SOL. They still hold 3.10%. Another 2.00% lies with 1 wallet they sent coins to.");
-  // A minute later it is no launch any more, and nobody claims anything about a launch that was not watched.
-  const later = [together("tx", 1, [1], [[1, 80_000, 3, 0], [2, 40_000, 1, 0]], { slot: BORN + 150, at: LAUNCH + 60 })];
-  assert.equal(says(see({ groups: later }, [has(1, 31_000)])), "Nobody bundled the launch. 2 wallets in 1 group belong together. They hold 3.10%.");
+  assert.equal(says(see({ groups, transfers }, [has(1, 31_000), has(3, 20_000), has(2, 0)])), "2 wallets bundled 12% at launch for 4 SOL. They still hold 3.10%. Another 2.00% lies with 1 wallet they sent coins to.");
+  // A minute later it is no launch any more, but a bundle all the same. Only next to a crumb the good news comes first.
+  const minute = { slot: BORN + 150, at: LAUNCH + 60 };
+  const later = [together("tx", 1, [1], [[1, 80_000, 3, 0], [2, 40_000, 1, 0]], minute)];
+  const crumb = [together("tx", 1, [1], [[1, 6_000, 0.3, 0], [2, 3_000, 0.1, 0]], minute)];
+  const both = [...groups, together("bundle", 2, [2, 3], [[4, 20_000, 1, 0], [5, 10_000, 1, 1]], minute)];
+  const four = [has(1, 31_000), has(2, 0), has(4, 9_000), has(5, 0)];
+  assert.equal(says(see({ groups: later }, four)), "2 wallets bundled 12% 60 s after the launch for 4 SOL. They still hold 3.10%.");
+  assert.equal(says(see({ groups: crumb }, [has(1, 2_000), has(2, 0)])), "Nobody bundled the launch. 2 wallets in 1 group belong together. They hold 0.20%.");
+  assert.equal(says(see({ groups: both }, four)), "2 wallets bundled 12% at launch for 4 SOL. They still hold 3.10%. Later 2 wallets bundled 3.00%.");
+  const beside = { transfers: [{ ...move[0], from: W(6), to: W(7), coins: 30_000 }] };
+  assert.equal(says(see({ groups: later, ...beside }, [...four, has(7, 30_000)])), "2 wallets bundled 12% 60 s after the launch for 4 SOL. They still hold 3.10%. 2 more wallets in 1 group belong together. They hold 3.00%.");
+  // Nobody claims anything about a launch that was not watched.
   assert.equal(says(see({ launch: null, seen: {} }, [has(1, 31_000)])), "No tie between its holders is known.");
   // Nor about one that was watched, but not searched for bundles: who came when is known, and whether they bundled is not.
   const old = { seen: { tx: 1, bundle: 0, slot: 1 }, wallets: [trader(1, { firstSlot: BORN + 1 })] };
   const [blind, tied] = [see(old, [has(1, 31_000)]), see({ ...old, groups: later }, [has(1, 31_000)])];
-  assert.deepEqual([blind, tied].map(says), ["No tie between its holders is known.", "2 wallets in 1 group belong together. They hold 3.10%."]);
+  assert.deepEqual([blind, tied].map(says), ["No tie between its holders is known.", "2 wallets bundled 12% 60 s after the launch for 4 SOL. They still hold at least 3.10%."]);
   assert.deepEqual([blind.watched, blind.searched, standingOf(blind).snipers], [true, false, 3.1]);
-  assert.equal(says(see({ ...old, groups }, [has(1, 31_000)])), "2 wallets bundled 12% at launch for 4 SOL. They still hold 3.10%.");
+  assert.equal(says(see({ ...old, groups }, four)), "2 wallets bundled 12% at launch for 4 SOL. They still hold 3.10%.");
 
   // A creator that sent its coins to many is no bundle, and that these belong together nobody can know: only what it did.
   const many = (from: string, n: number) => Array.from({ length: n }, (_, i) => ({ from, to: W(100 + i), coins: 20_000, times: 1, at: LAUNCH + 60, signature: TX(100 + i) }));
