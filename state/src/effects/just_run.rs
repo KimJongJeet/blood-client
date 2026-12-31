@@ -8,7 +8,7 @@
 use super::frame::Frame;
 use super::window::{names_tokens, paid, whole, NO_DECIMALS};
 use super::Effect;
-use crate::db::{ChainBlock, StateDb};
+use crate::db::{is_non_mutable_reserved_key, ChainBlock, StateDb};
 use crate::exact::{Key, EVERY_SLOT_SYSVARS};
 use crate::rpc::transactions::balances_after;
 use crate::rpc::units::decimals_of;
@@ -52,7 +52,11 @@ impl JustRun {
             return Ok(None);
         };
         let paid_without = db.exact.runtime.load();
-        let is_paid_without = |key: &Key| paid_without.contains(key) && !EVERY_SLOT_SYSVARS.contains(key);
+        // A vote account that nobody has set up yet names the system program as its validator, and most transactions name
+        // that one as well. The chain never pays it anything.
+        let is_paid_without = |key: &Key| {
+            paid_without.contains(key) && !EVERY_SLOT_SYSVARS.contains(key) && !is_non_mutable_reserved_key(key)
+        };
         let mut told: HashMap<[u8; 64], Effect<'_>> = frame.txs.into_iter().collect();
         let mut ran = Vec::with_capacity(told.len());
         for tx in txs {

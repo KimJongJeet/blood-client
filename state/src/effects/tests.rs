@@ -1061,6 +1061,8 @@ fn what_the_engine_says_at_once_counts_if_it_is_sure_and_if_it_can_be_true() {
     // The chain pays somebody without a transaction, like a validator for his blocks.
     assert_eq!(told_at_once(&[LOOKER, MINT], |_| ()), [1]);
     assert_eq!(told_at_once(&[LOOKER, FRIEND], |_| ()), [0; 0]);
+    // But never the system program, though a vote account that is not set up yet names it as its validator.
+    assert_eq!(told_at_once(&[SYSTEM_PROGRAM_ID], |_| ()), [0, 1]);
     // It writes the clock as well, but there is nothing to gain for it.
     let clock = EVERY_SLOT_SYSVARS[0];
     let reads_the_clock = |txs: &mut Vec<Tx>| {
