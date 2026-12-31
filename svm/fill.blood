@@ -1340,12 +1340,17 @@ fn Market.amount_of(mut m: Market, mint: Key, who: Key) -> u64 {
     m.coins[place].wallets[at.to_u64()].amount
 }
 
+/// The coin whose curve or pool this account belongs to, or `NO_PLACE`.
+fn Live.coin_in(mut l: Live, one: Key) -> u64 {
+    if l.market.place_by(l.bank.store, one) is .Some(own) { if holds(l.market.coins[own].parts, one) { return own } }
+    l.market.led_by(one)
+}
+
 /// A transaction that nobody could run may have changed what these coins cost. Until the chain has told, they are waiting.
 fn Live.hold_off(mut l: Live, keys: [Key], writes: [bool]) {
     for i in 0..keys.len() {
         if !writes[i] || l.bank.store.firm(keys[i]) { continue }
-        let place = l.market.led_by(keys[i])
-        if l.market.place_by(l.bank.store, keys[i]) is .Some(own) { if holds(l.market.coins[own].parts, keys[i]) { place = own } }
+        let place = l.coin_in(keys[i])
         if place == NO_PLACE || !l.market.coins[place].followed || l.market.coins[place].open_at > 0 { continue }
         l.market.coins[place].open_at = l.market.now
         l.market.coins[place].open_slot = l.market.slot
@@ -1464,8 +1469,9 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     if l.fill.deaf { return }
     if !known && !l.fill.frozen { l.hold_off(keys, writes) }
     if o.refusal is .Some {
-        // Only if it failed on the chain as well. Of the others nobody hears anything.
+        // Only if it failed on the chain as well. Of the others nobody hears anything, unless they turn out to have gone through there.
         if known && certain { l.sign_off(seal, keys, writes, false, true) }
+        if !known && !l.fill.frozen { l.leave_failed(seal, keys, writes) }
         return
     }
     l.count.passed += 1

@@ -3,6 +3,9 @@
 /// A transaction that names an account in doubt runs with what we think is in there, and what it tells is written down at once: most of it is right. But
 /// some of these have failed on the chain, and then nobody has traded anything. A minute later the state server knows how every transaction of the block
 /// has ended. So it is asked about them then, and whatever the books have from one that has failed is taken back.
+///
+/// The other way round it is the same: one that has failed here may have gone through on the chain, and then the books lack what it has traded. Nobody tells
+/// what that was, so there is a hole at that second in the coins that it could have traded.
 namespace svm
 
 /// How a transaction has ended, as far as the state server knows.
@@ -24,8 +27,9 @@ pub const OPEN_LAST: u64 = 600
 pub const OPEN_LIST_MOST: u64 = 64_000_000
 
 /// Such a transaction: its first signature, its slot, the coins whose books know of it, what it has cost, and the pools of other venues in which it has
-/// traded, with the time and how many dollars that were.
-struct OpenTx { seal: [u8; 64], slot: u64, coins: Vec<Key>, fee: u64 = 0, pools: Vec<(Key, u64, f64)> = [] }
+/// traded, with the time and how many dollars that were. `failed`: it did not go through here, at second `at`, and the coins are those that it could have
+/// traded.
+struct OpenTx { seal: [u8; 64], slot: u64, coins: Vec<Key>, fee: u64 = 0, pools: Vec<(Key, u64, f64)> = [], failed: bool = false, at: u64 = 0 }
 
 /// Some that are asked about together, once the server has a snapshot that is younger than slot `after`.
 struct OpenBatch { after: u64, txs: Vec<OpenTx> }
@@ -44,6 +48,21 @@ fn Live.leave_open(mut l: Live, seal: [u8; 64]) {
     if coins.is_empty() && l.market.notes.pools.is_empty() { return }
     let fee = if last > 0 { l.market.notes.steps[last - 1].fee } else { 0 }
     l.open_up(OpenTx { seal, slot: l.market.slot, coins: move coins, fee, pools: l.market.notes.pools.clone() })
+}
+
+/// The last transaction has failed here, and nobody knows whether it did so on the chain. The coins are those whose curve or pool it may write to: whoever buys
+/// and sells the same number of them leaves those as they were, so afterwards nobody sees by them that something is missing (`Market.lacks`).
+fn Live.leave_failed(mut l: Live, seal: [u8; 64], keys: [Key], writes: [bool]) {
+    let coins: Vec<Key> = []
+    for i in 0..keys.len() {
+        if !writes[i] { continue }
+        let place = l.coin_in(keys[i])
+        if place == NO_PLACE || !l.market.coins[place].followed { continue }
+        let mint = l.market.coins[place].mint
+        if !holds(coins, mint) { coins.push(mint) }
+    }
+    if coins.is_empty() { return }
+    l.open_up(OpenTx { seal, slot: l.market.slot, coins: move coins, failed: true, at: l.market.now })
 }
 
 /// Remembers a transaction until the server knows how it has ended.
@@ -128,6 +147,10 @@ fn Live.take_ends(mut l: Live, ends: [u8]) {
             if tx.slot + OPEN_OVER > l.fill.newest { left.push(move tx) } else { l.fill.never += 1 }
             continue
         }
+        if tx.failed {
+            if end == END_PASSED { for mint in tx.coins { l.market.may_lack(mint, tx.at) } }
+            continue
+        }
         l.market.explorer.settle(tx.seal, end == END_PASSED)
         if end == END_PASSED { l.fill.held += 1; continue }
         l.fill.untrue += 1
@@ -144,6 +167,21 @@ fn Fill.open_text(f: Fill) -> str {
     let waiting: u64 = if f.asking is .Some(b) { b.txs.len() } else { 0 }
     for one in f.open { waiting += one.txs.len() }
     ",\"openTxs\":$waiting,\"openTrue\":${f.held},\"openFalse\":${f.untrue},\"takenBack\":${f.taken_back},\"openNever\":${f.never}"
+}
+
+/// Somebody may have traded this coin at second `at` of whom the books do not know. What it cost then is in its candles, if those reach back so far.
+priv fn Market.may_lack(mut m: Market, mint: Key, at: u64) {
+    let .Some(place) = m.place_of(mint) else { return }
+    for had in m.coins[place].holes { if had.from.to_u64() <= at && had.to.to_u64() > at { return } }
+    let (price, pool): (f32, f32) = (0.0, 0.0)
+    let k = m.coins[place].seconds.len()
+    while k > 0 {
+        k -= 1
+        let bar = m.coins[place].seconds[k]
+        if bar.at.to_u64() <= at { price = bar.close; pool = bar.pool; break }
+    }
+    m.lacked += 1
+    m.coins[place].add_hole(CoinHole { from: at.to_u32(), to: (at + 1).to_u32(), price, pool })
 }
 
 /// The transaction has failed on the chain: whatever the books of a coin have from it is taken back. Gives how many trades that were. How many coins

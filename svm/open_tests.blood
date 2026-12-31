@@ -175,6 +175,41 @@ test "a trade that went through here in doubt is taken back when the chain says 
     assert l.market.coins[place].traded == 3 && l.fill.held == 2 && l.fill.untrue == 2 && l.fill.open.is_empty() && l.fill.asking is .None
 }
 
+test "a transaction that has failed here in doubt and gone through on the chain leaves a hole in the coins that it could have traded" {
+    let (f, l) = begun()?
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    // Coins 50, 51 and 52, each in a pool of its own.
+    for i in 0u8..3 {
+        met_in_pool(mut l.market, mut f.others, 60 + 4 * i, who(50 + i), 0.004, 100)
+        l.market.coins[l.market.find(who(50 + i)) ?? NO_PLACE].whole = true
+        l.bank.store.spoil(who(2))
+        // It fails wherever it runs. But nobody knows what the wallet has that pays for it, so it may be us who are wrong.
+        let named: Vec<(Key, bool, bool)> = [(who(2), true, true), (who(60 + 4 * i), false, true), (who(61 + 4 * i), false, true), (who(62 + 4 * i), false, true)]
+        f.open.push(spec_t_tx_with_sig(who(2), [Step { program: SYSTEM, accounts: move named, data: [2, 0, 0, 0] }], who(99), 150 + i))
+        f.costs(who(2), 0)
+        l.receive(f.shut())
+        f.serves(mut l, true)
+    }
+    let at = l.market.now
+    assert l.fill.at == 104 && l.fill.shaky_failed == 3
+    // The pools stand as they did, so the doubt about them ends without a trace.
+    f.younger(mut l, 105, 80)
+    assert l.market.lacked == 0
+    for c in l.market.coins { assert c.whole && c.holes.is_empty() && c.open_at == 0 }
+    // The coins cost something else by now.
+    for i in 0..l.market.coins.len() { l.market.coins[i].price = 0.5 }
+    f.ends = [(150, END_PASSED), (151, END_FAILED)]
+    f.younger(mut l, 106, 81)
+    let (first, second, third): (view Coin, view Coin, view Coin) = (l.market.coins[l.market.find(who(50)) ?? 0], l.market.coins[l.market.find(who(51)) ?? 0], l.market.coins[l.market.find(who(52)) ?? 0])
+    assert !first.whole && first.holes.len() == 1 && first.holes[0].from.to_u64() == at && first.holes[0].to.to_u64() == at + 1
+    assert near(first.holes[0].price.to_f64(), first.seconds[0].close.to_f64()) && first.holes[0].price < 0.1 && l.market.lacked == 1
+    // One that has failed there as well has traded nothing, and of the last one nobody knows it yet.
+    assert second.whole && second.holes.is_empty() && third.whole && third.holes.is_empty() && l.fill.open.len() == 1 && l.fill.open[0].txs.len() == 1
+    // In the books there was nothing of them that could be right or wrong.
+    assert l.fill.held + l.fill.untrue + l.fill.taken_back == 0 && !l.market.explorer.vouched([150; 64]) && !l.market.explorer.vouched([151; 64])
+}
+
 test "nobody forgets such a transaction while the server is away, or when the engine has to begin again" {
     let (f, l, place) = provide { std.sys.Host } { bought_in_doubt()? }
     f.at = 103

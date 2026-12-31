@@ -202,7 +202,8 @@ pub struct Market {
     gaps: u64 = 0
     gap_from: u64 = 0
     gap_to: u64 = 0
-    /// How many times a doubt about a coin has ended with figures other than ours (`Market.lacks`).
+    /// How many times a doubt about a coin has ended with figures other than ours (`Market.lacks`), or something went through that had failed here
+    /// (`Market.may_lack`).
     lacked: u64 = 0
     /// How many coins have left because the chain has never had them.
     unmade: u64 = 0
