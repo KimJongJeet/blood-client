@@ -86,7 +86,7 @@ test "a small trade in a stranger's pool does not say what a coin costs" {
     assert l.market.venue_liq_usd(l.market.venues.pools[0]) < 0.001
 }
 
-test "a trade elsewhere counts at the price of the coin and for no more than was paid" {
+test "a trade elsewhere counts for what was paid, but for no more than a little above the price of the coin" {
     let (l, mint, place) = grown_coin()
     let had = l.market.coins[place].traded
     // A pool of 5 SOL where the coin costs ten times as much: 0.0425 SOL for 10,000 coins, which are worth a tenth of that.
@@ -96,7 +96,7 @@ test "a trade elsewhere counts at the price of the coin and for no more than was
     assert l.market.coins[place].traded == had + 2 && near(l.market.coins[place].price, PRICE_GROWN) && l.market.coins[place].lead == SYSTEM
     let trades = l.market.coins[place].trades.clone()
     let (dear, cheap) = (trades[trades.len() - 2], trades[trades.len() - 1])
-    assert near(dear.money.to_f64(), 0.004_25) && near(cheap.money.to_f64(), 0.000_425)
+    assert near(dear.money.to_f64(), 0.004_25 * 1.1) && near(cheap.money.to_f64(), 0.000_425)
     assert near(dear.price.to_f64(), PRICE_GROWN) && near(cheap.price.to_f64(), PRICE_GROWN)
     // 85 SOL lie where its price comes from, and ten more in the two others.
     assert cells(l, mint).len() == 33 && near(figure(cells(l, mint)[7]), 8_500.0) && near(figure(cells(l, mint)[32]), 9_500.0)
@@ -106,20 +106,24 @@ test "the deepest pool makes the price once its money has stayed for a minute" {
     let (l, mint, place) = grown_coin()
     let (dear, root) = (PRICE_GROWN * 1.5, root_of(PRICE_GROWN * 1.5))
     let start = l.market.now
-    // 500 SOL, but nobody knows for how long.
-    l.side_swap(60, mint, root, true, (1_000_000_000, 637_500), (100_000_000_000_000, 500 * SOL))
+    // More than ten times what is in its own pool, but nobody knows for how long.
+    l.side_swap(60, mint, root, true, (1_000_000_000, 637_500), (100_000_000_000_000, 1_000 * SOL))
     l.market.now = start + 59
-    l.side_swap(60, mint, root, true, (1_000_000_000, 637_500), (100_000_000_000_000, 500 * SOL))
+    l.side_swap(60, mint, root, true, (1_000_000_000, 637_500), (100_000_000_000_000, 1_000 * SOL))
     assert near(l.market.coins[place].price, PRICE_GROWN) && l.market.coins[place].lead == SYSTEM
     l.market.now = start + 60
-    l.side_swap(60, mint, root, true, (1_000_000_000, 637_500), (100_000_000_000_000, 500 * SOL))
+    l.side_swap(60, mint, root, true, (1_000_000_000, 637_500), (100_000_000_000_000, 1_000 * SOL))
     assert near(l.market.coins[place].price, dear) && l.market.coins[place].lead == who(60)
-    assert near(figure(cells(l, mint)[7]), 50_000.0) && near(figure(cells(l, mint)[32]), 58_500.0)
-    // A trade in its own pool counts at that price from now on, and does not move it.
+    assert near(figure(cells(l, mint)[7]), 100_000.0) && near(figure(cells(l, mint)[32]), 108_500.0)
+    // A trade in its own pool counts at that price from now on, and does not move it. It says what was paid all the same, less or more.
     l.market.now += 1
     l.own_swap(place, true, SOL, 2_300_000_000_000, (197_700_000_000_000, 86 * SOL))
     let c: view Coin = l.market.coins[place]
     assert near(c.price, dear) && near(c.inside, 86.0) && near(c.trades[c.trades.len() - 1].money.to_f64(), 1.0) && near(c.trades[c.trades.len() - 1].price.to_f64(), dear)
+    l.own_swap(place, true, 2 * SOL, 2_300_000_000_000, (195_400_000_000_000, 88 * SOL))
+    let c: view Coin = l.market.coins[place]
+    assert near(c.price, dear) && near(c.trades[c.trades.len() - 1].money.to_f64(), 2.0)
+    l.own_swap(place, false, 2 * SOL, 2_300_000_000_000, (197_700_000_000_000, 86 * SOL))
 
     // Somebody takes the money out of it: the coin costs what its own pool says, at once.
     l.market.now += 1
@@ -127,6 +131,34 @@ test "the deepest pool makes the price once its money has stayed for a minute" {
     l.market.hear_venues(l.bank.store, [who(9), METEORA_DAMM, who(60)], [], [5; 64])
     assert l.market.coins[place].lead == SYSTEM && near(l.market.coins[place].price, 86.0 / 197_700_000.0)
     assert near(figure(cells(l, mint)[7]), 8_600.0) && near(figure(cells(l, mint)[32]), 8_700.0)
+}
+
+test "a coin's own pool keeps the price as long as there is real money in it, next to a deeper one as well" {
+    let (l, mint, place) = grown_coin()
+    // Somewhere else lies five times as much, and the coin costs a little more there.
+    let there = PRICE_GROWN * 1.04
+    for _ in 0..4 {
+        l.side_swap(60, mint, root_of(there), true, (1_000_000_000, 442_000), (100_000_000_000_000, 500 * SOL))
+        let c: view Coin = l.market.coins[place]
+        assert c.lead == SYSTEM && near(c.price, PRICE_GROWN) && near(c.trades[c.trades.len() - 1].money.to_f64(), 0.000_442)
+        l.market.now += 40
+        l.market.slot += 100
+    }
+    // Every trade in its own pool moves the price.
+    l.own_swap(place, true, SOL, 2_300_000_000_000, (197_700_000_000_000, 86 * SOL))
+    assert near(l.market.coins[place].price, 86.0 / 197_700_000.0) && near(figure(cells(l, mint)[7]), 8_600.0)
+    // The other one takes over when it holds more than ten times as much, or when next to nothing is left in the coin's own, and gives it back later than it
+    // took it. In SOL: what lies elsewhere, what lies in its own pool, and whether that one makes the price.
+    for one in [
+        (500u64, 46u64, true), (500, 45, false), (500, 54, false), (500, 56, true), (500, 47, true), (20, 5, true), (20, 4, false), (20, 9, false), (20, 10, true),
+    ] {
+        let (elsewhere, inside, own) = one
+        l.market.now += 1
+        l.own_swap(place, false, SOL, 2_300_000_000_000, (200_000_000_000_000, inside * SOL))
+        l.side_swap(60, mint, root_of(there), true, (1_000_000_000, 442_000), (100_000_000_000_000, elsewhere * SOL))
+        let c: view Coin = l.market.coins[place]
+        assert (c.lead == SYSTEM) == own && near(c.price, if own { inside.to_f64() / 200_000_000.0 } else { there })
+    }
 }
 
 test "money that comes and goes does not make a pool a deep one" {
@@ -283,29 +315,29 @@ test "it is the depth of a pool that lets it lead, not the money in it, and a fi
     let (l, mint, place) = grown_coin()
     let start = l.market.now
     let root = root_of(PRICE_GROWN * 1.5)
-    for (at, n, lamports) in [(start, 60u8, 500 * SOL), (start, 70, 90 * SOL), (start + 60, 60, 500 * SOL), (start + 60, 70, 90 * SOL)] {
+    for (at, n, lamports) in [(start, 60u8, 5_000 * SOL), (start, 70, 1_000 * SOL), (start + 60, 60, 5_000 * SOL), (start + 60, 70, 1_000 * SOL)] {
         l.market.now = at
         l.side_swap(n, mint, root, true, (1_000_000_000, 637_500), (100_000_000_000_000, lamports))
     }
     assert l.market.coins[place].lead == who(60)
     let (wide, close) = (l.market.venues.find_pool(who(60)) ?? NO_PLACE, l.market.venues.find_pool(who(70)) ?? NO_PLACE)
-    assert near(l.market.venues.pools[wide].deep, 500.0) && near(l.market.venues.pools[close].deep, 90.0)
+    assert near(l.market.venues.pools[wide].deep, 5_000.0) && near(l.market.venues.pools[close].deep, 1_000.0)
     // Most of what is in the first one lies far away from the price of now.
     let p = l.market.venues.pools[wide].clone()
     let now = l.market.now
     assert l.market.venues.upsert(who(60), p.kind, p.base, p.quote, p.vault_base, p.vault_quote, p.base_small, p.quote_small, p.made, now, p.price, p.liq_usd, p.base_reserve, p.quote_reserve, 20.0) == wide
     l.market.follow(l.bank.store, wide)
-    assert l.market.coins[place].lead == who(70) && near(l.market.venues.pools[wide].quote_reserve, 500.0)
+    assert l.market.coins[place].lead == who(70) && near(l.market.venues.pools[wide].quote_reserve, 5_000.0)
 
     let snap = l.market.snapshot()
     let .Some(again) = Market.restore(snap, std.crypto.SipKey.from_bytes([9; 16])) else { assert false; return }
     assert again.venues.pools.len() == 2 && near(again.venues.pools[wide].deep, 20.0) && near(again.venues.pools[wide].depth(again.now), 20.0)
-    assert near(again.venues.pools[wide].quote_reserve, 500.0) && near(again.venues.pools[close].depth(again.now), 90.0)
+    assert near(again.venues.pools[wide].quote_reserve, 5_000.0) && near(again.venues.pools[close].depth(again.now), 1_000.0)
     assert std.bytes.eq(again.snapshot(), snap)
     // An older engine only knew pools that are as deep as they are full.
     let .Some(old) = Market.restore(snapshot_v7(l.market), std.crypto.SipKey.from_bytes([9; 16])) else { assert false; return }
-    assert old.venues.pools.len() == 2 && near(old.venues.pools[wide].deep, 500.0) && near(old.venues.pools[wide].depth(old.now), 500.0)
-    assert old.venues.pools[close].hours.len() == l.market.venues.pools[close].hours.len() && near(old.venues.pools[close].deep, 90.0)
+    assert old.venues.pools.len() == 2 && near(old.venues.pools[wide].deep, 5_000.0) && near(old.venues.pools[wide].depth(old.now), 5_000.0)
+    assert old.venues.pools[close].hours.len() == l.market.venues.pools[close].hours.len() && near(old.venues.pools[close].deep, 1_000.0)
     // Nor does a file say anything that is no number.
     for bits in [std.f64.NAN.to_bits(), (-1.0f64).to_bits()] {
         let bad = snap.view_of().to_vec()
@@ -444,7 +476,7 @@ priv fn no_pool(mut store: Store, mint: Key) {
 test "a coin whose own pool is empty costs what the deepest pool elsewhere says, after a start as well" {
     let (dear, root) = (PRICE_GROWN * 1.5, root_of(PRICE_GROWN * 1.5))
     // More than its own pool had, or less.
-    for money in [500 * SOL, 40 * SOL] {
+    for money in [1_000 * SOL, 40 * SOL] {
         let (l, mint, place) = grown_coin()
         for _ in 0..2 {
             l.side_swap(60, mint, root, true, (1_000_000_000, 637_500), (100_000_000_000_000, money))

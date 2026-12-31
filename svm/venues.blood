@@ -34,6 +34,11 @@ pub const LEAD_USD: f64 = 1_000.0
 priv const LEAD_KEEP_USD: f64 = 500.0
 /// How many times more than the one that has made it so far.
 priv const LEAD_MORE: f64 = 1.1
+/// How many times more than the coin's own pool. People trade in that one, its price moves with every trade, and it is right as long as there is real money
+/// in it. A deep pool elsewhere where somebody trades once in ten minutes would let the chart stand still.
+priv const LEAD_OWN: f64 = 10.0
+/// How far above the price of the coin a trade in another pool may pay before it counts for less: fees and what the trade itself moves are in that.
+priv const LEAD_NEAR: f64 = 1.1
 /// For how many seconds the money has to have been there. Who puts it in and takes it out again at once has risked nothing.
 priv const LEAD_AFTER: u64 = 60
 /// What a SOL counts for in dollars while nobody has said what it costs.
