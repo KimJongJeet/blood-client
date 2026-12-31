@@ -117,6 +117,7 @@ pub(crate) fn put_effects(db: &StateDb, slot: u64, effects: &[Effect<'_>], count
     let blockhash = db.chain_block(slot).unwrap().unwrap().blockhash;
     let judged = Judged { slot, blockhash, counts: counts.to_vec(), body };
     db.put_effects((slot - 1, slot), &[judged]).unwrap();
+    db.set_judged(slot);
 }
 
 #[test]

@@ -1214,6 +1214,9 @@ mod tests {
         let early = call(&engine, "getTransaction", finalized.clone()).await;
         assert_eq!(early["result"], Value::Null);
         engine.set_votor_finalized_slot(SLOT);
+        let not_told = call(&engine, "getTransaction", finalized.clone()).await;
+        assert_eq!(not_told["result"], Value::Null, "nobody has told yet how it ended");
+        db.update_tx_verified_status(&decode_signature(&signature).unwrap(), None).unwrap();
         let final_now = call(&engine, "getTransaction", finalized).await;
         assert_eq!(final_now["result"]["slot"], SLOT);
         for wrong in [json!([]), json!(["abc"]), json!([5])] {
