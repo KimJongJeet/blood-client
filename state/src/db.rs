@@ -1214,6 +1214,9 @@ fn column_family_options(
             ring.set_max_table_files_size(LEAVES_BYTES);
             opts.set_compaction_style(DBCompactionStyle::Fifo);
             opts.set_fifo_compaction_options(&ring);
+            // Hundreds of files are how it should be. RocksDB would take them for a merge that is behind, from the eighth
+            // on and for ever.
+            opts.set_level_zero_file_num_compaction_trigger(i32::MAX / 2);
             opts
         }
         CF_PROGRAM_ACCOUNTS | CF_MINT_HOLDERS | CF_FIELDS => {
@@ -2925,10 +2928,9 @@ impl StateDb {
             wopts.set_sync(false);
             self.db.write_opt(batch, &wopts)?;
         } else {
-            let mut wopts = WriteOptions::default();
-            // Blocks go first when RocksDB has to slow writers down.
-            wopts.set_low_pri(matches!(source, RowSource::Layer { .. }));
-            self.db.write_opt(batch, &wopts)?;
+            // Not even a layer has a low priority: that is one megabyte a second as soon as any family is behind with its
+            // merges, and then the exact slot falls behind the chain for minutes.
+            self.db.write(batch)?;
             if !prestate_captures.is_empty() {
                 let mut ring = self.prestate_ring.write();
                 for (slot, pk, prev) in prestate_captures {
@@ -9176,6 +9178,51 @@ mod tests {
         drop(older);
         let db = StateDb::open(dir.path(), 8).unwrap();
         assert_eq!((files(&db).len(), db.get_block_shred_leaves(110).unwrap()), (0, None));
+    }
+
+    #[test]
+    fn many_files_of_shred_leaves_do_not_look_like_a_merge_that_is_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 8).unwrap();
+        for slot in 100..140 {
+            db.put_block_shred_leaves(slot, &[7; 100]).unwrap();
+            db.db.flush_cf(&db.cf(CF_LEAVES).unwrap()).unwrap();
+        }
+        let files = db.db.live_files().unwrap();
+        assert_eq!(files.iter().filter(|file| file.column_family_name == CF_LEAVES).count(), 40);
+        drop(db);
+        let said = std::fs::read_to_string(dir.path().join("LOG")).unwrap();
+        assert!(said.contains(CF_LEAVES) && !said.contains("Increasing compaction threads"));
+    }
+
+    #[test]
+    fn a_layer_does_not_wait_until_the_files_of_something_else_are_merged() {
+        use rand::SeedableRng;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 8).unwrap();
+        // A family that never gets its files merged.
+        let mut options = Options::default();
+        options.set_level_zero_file_num_compaction_trigger(2);
+        options.set_disable_auto_compactions(true);
+        db.db.create_cf("behind", &options).unwrap();
+        for n in 0..10u8 {
+            let cf = db.db.cf_handle("behind").unwrap();
+            db.db.put_cf(&cf, [n], [n]).unwrap();
+            db.db.flush_cf(&cf).unwrap();
+        }
+        let mut random = rand::rngs::StdRng::seed_from_u64(1);
+        let accounts: Vec<([u8; 32], StoredAccount)> = (0..100u8)
+            .map(|n| {
+                let mut data = vec![0; 100_000];
+                random.fill_bytes(&mut data);
+                ([n; 32], crate::exact::tests::account(0, 1, &data))
+            })
+            .collect();
+        let report = db.apply_layer(crate::exact_tests::layer(80, 200, &accounts), false).unwrap();
+        // Ten megabytes, which would be ten seconds.
+        assert!(report.written < Duration::from_secs(5), "{:?}", report.written);
+        assert_eq!(db.exact_slot(), 200);
     }
 
     #[test]
