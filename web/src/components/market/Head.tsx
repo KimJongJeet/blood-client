@@ -26,7 +26,7 @@ import { elsewhere } from "@/lib/block";
 import type { Picture } from "@/lib/forensics/judge";
 import { bundledOf, LIMITS } from "@/lib/forensics/report";
 import { usePicture } from "@/lib/forensics/use";
-import { isGone, part, rest, verdict, wallets } from "@/lib/forensics/words";
+import { isGone, part, rest, UNSEEN, verdict, wallets } from "@/lib/forensics/words";
 import { plain, short } from "@/lib/format";
 import { highNow, nameOf } from "@/lib/high";
 import type { Market } from "@/lib/market";
@@ -62,17 +62,21 @@ function formatTax(pct: number): string {
   return `${Number(pct.toFixed(2))}%`;
 }
 
-/** What the wallets that belong together have, in a word and a number, or the risk while nobody knows that. */
+/** What the wallets that belong together have, in a word and a number, or the risk while nobody knows that. Only what somebody has looked at
+ *  gets the green shield. */
 function togetherOf(picture: Picture | null, score: number | null): { name: string; value: string | null; ink: string; good: boolean; says: string } {
-  const ink = (share: number, [orange, red]: readonly [number, number]) => (share >= red ? "text-down" : share >= orange ? "text-accent" : isGone(share) ? "text-up" : "text-bone");
+  const clean = (share: number) => picture?.searched === true && isGone(share);
+  const ink = (share: number, [orange, red]: readonly [number, number]) => (share >= red ? "text-down" : share >= orange ? "text-accent" : clean(share) ? "text-up" : "text-bone");
   const found = picture && bundledOf(picture);
-  if (found?.wallets) return { name: `Bundled ${part(found.took)}`, value: `holds ${rest(found.held)}`, ink: ink(found.held, LIMITS.left), good: isGone(found.held), says: `${wallets(found.wallets)} bundled ${part(found.took)} and hold ${rest(found.held)} now. Open the bubble map` };
+  if (found?.wallets) return { name: `Bundled ${part(found.took)}`, value: `holds ${rest(found.held)}`, ink: ink(found.held, LIMITS.left), good: clean(found.held), says: `${wallets(found.wallets)} bundled ${part(found.took)} and hold ${rest(found.held)} now. Open the bubble map` };
   if (picture?.groups.length) {
     const held = picture.groups.reduce((sum, group) => sum + group.held, 0);
-    return { name: "Linked hold", value: rest(held), ink: ink(held, LIMITS.linked), good: isGone(held), says: `${Object.values(verdict(picture, "SOL")).join(" ")} Open the bubble map` };
+    return { name: "Linked hold", value: rest(held), ink: ink(held, LIMITS.linked), good: clean(held), says: `${Object.values(verdict(picture, "SOL")).join(" ")} Open the bubble map` };
   }
   if (found) return { name: "Bundled", value: "0%", ink: "text-up", good: true, says: "Nobody bundled the launch. Open the bubble map" };
-  return { name: "Risk", value: score === null ? null : `${Math.round(score)}/100`, ink: score === null ? "text-white/35" : ink(score, [31, 61]), good: score !== null && score <= 30, says: "Open the bubble map" };
+  const risky = score !== null && score > 30;
+  if (picture && !risky) return { name: "Bundled", value: "not seen", ink: "text-white/55", good: false, says: `${UNSEEN}, so a bundle in the launch would not show. Open the bubble map` };
+  return { name: "Risk", value: score === null ? null : `${Math.round(score)}/100`, ink: score === null ? "text-white/35" : risky ? ink(score, [31, 61]) : "text-bone", good: false, says: "Open the bubble map" };
 }
 
 /** High-density Blood trading terminal header strip with identity, protocol marks, telemetry KPIs, and ATH drawdown. */

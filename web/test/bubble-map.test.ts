@@ -226,11 +226,12 @@ test("the sentence says how much was bundled, by how many, for how much, and wha
   const beside = { transfers: [{ ...move[0], from: W(6), to: W(7), coins: 30_000 }] };
   assert.equal(says(see({ groups: later, ...beside }, [...four, has(7, 30_000)])), "2 wallets bundled 12% 60 s after the launch for 4 SOL. They still hold 3.10%. 2 more wallets in 1 group belong together. They hold 3.00%.");
   // Nobody claims anything about a launch that was not watched.
-  assert.equal(says(see({ launch: null, seen: {} }, [has(1, 31_000)])), "No tie between its holders is known.");
+  const unseen = "The launch was not seen, so a bundle in it would not show.";
+  assert.equal(says(see({ launch: null, seen: {} }, [has(1, 31_000)])), `No tie between its holders is known. ${unseen}`);
   // Nor about one that was watched, but not searched for bundles: who came when is known, and whether they bundled is not.
   const old = { seen: { tx: 1, bundle: 0, slot: 1 }, wallets: [trader(1, { firstSlot: BORN + 1 })] };
   const [blind, tied] = [see(old, [has(1, 31_000)]), see({ ...old, groups: later }, [has(1, 31_000)])];
-  assert.deepEqual([blind, tied].map(says), ["No tie between its holders is known.", "2 wallets bundled 12% 60 s after the launch for 4 SOL. They still hold at least 3.10%."]);
+  assert.deepEqual([blind, tied].map(says), [`No tie between its holders is known. ${unseen}`, "2 wallets bundled 12% 60 s after the launch for 4 SOL. They still hold at least 3.10%. The launch itself was not seen."]);
   assert.deepEqual([blind.watched, blind.searched, standingOf(blind).snipers], [true, false, 3.1]);
   assert.equal(says(see({ ...old, groups }, four)), "2 wallets bundled 12% at launch for 4 SOL. They still hold 3.10%.");
 

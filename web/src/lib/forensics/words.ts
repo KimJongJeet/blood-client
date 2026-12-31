@@ -20,6 +20,8 @@ export const isGone = (share: number | null) => share !== null && share < 0.005;
 /** Pools, locks and pump.fun's agent have all of the coin. */
 export const isEmpty = ({ bubbles, places }: Picture) => !bubbles.length && places.reduce((sum, { share }) => sum + share, 0) > 99.9;
 export const EMPTY = "Nobody holds it right now";
+/** Why a figure about the launch is missing. */
+export const UNSEEN = "Our engine was not there when this coin launched";
 /** What is left of a coin. */
 export const rest = (share: number | null) => part(isGone(share) ? 0 : share);
 
@@ -188,7 +190,7 @@ function left({ bubbles }: Picture, held: number, took: number, passed = false):
   return least ? "" : !passed && them.every(({ sells, got }) => sells || got) ? "They have sold all of it." : "They hold none of it now.";
 }
 
-/** The first thing that a trader wants to know, and what else there is to say. */
+/** The first thing that a trader wants to know, and what else there is to say. A launch that nobody has seen never sounds like a clean one. */
 export function verdict(picture: Picture, symbol: string): { bold: string; rest: string } {
   const { verdict: found, groups, launch, searched } = picture;
   const [later, hints] = [groups.filter((one) => one.proven && !one.launch), groups.filter(({ proven }) => !proven)];
@@ -217,8 +219,8 @@ export function verdict(picture: Picture, symbol: string): { bold: string; rest:
     const time = later.length === 1 ? when(later[0].at, launch) : launch ? "after the launch" : "";
     const paid = total(later, (one) => one.tookFor);
     const more = hints.length ? `${total(hints, (one) => one.wallets.length)} more wallets in ${hints.length} ${hints.length === 1 ? "group" : "groups"} belong together. They hold ${rest(held - now)}.` : "";
-    return { bold: `${say(bundled, time, paid ? `for ${sums(paid, symbol)}` : "")}.`, rest: say(left(picture, now, took), more) };
+    return { bold: `${say(bundled, time, paid ? `for ${sums(paid, symbol)}` : "")}.`, rest: say(left(picture, now, took), more, searched ? "" : "The launch itself was not seen.") };
   }
   const says = people ? `${wallets(people)} in ${groups.length} ${groups.length === 1 ? "group" : "groups"} belong together. They hold ${rest(held)}.` : "";
-  return searched ? { bold: "Nobody bundled the launch.", rest: says } : { bold: says || "No tie between its holders is known.", rest: "" };
+  return searched ? { bold: "Nobody bundled the launch.", rest: says } : { bold: says || "No tie between its holders is known.", rest: "The launch was not seen, so a bundle in it would not show." };
 }

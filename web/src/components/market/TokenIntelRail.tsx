@@ -7,7 +7,7 @@ import type { Group, Picture } from "@/lib/forensics/judge";
 import { whoIs } from "@/lib/forensics/known";
 import { bundledOf, LIMITS, newOnes, standingOf } from "@/lib/forensics/report";
 import { usePicture } from "@/lib/forensics/use";
-import { EMPTY, how, isEmpty, isGone, line, part, rest, wallets } from "@/lib/forensics/words";
+import { EMPTY, how, isEmpty, isGone, line, part, rest, UNSEEN, wallets } from "@/lib/forensics/words";
 import { hasLeft } from "@/lib/left-curve";
 import type { Market } from "@/lib/market";
 import { percent } from "@/lib/money";
@@ -20,6 +20,8 @@ import { Waiting } from "./forensics/Waiting";
 import { Net } from "./Net";
 import type { Place } from "./pool";
 
+/** Keeps a line where nothing stands yet. */
+const TIGHT = "\u00a0";
 /** At this share of the liquidity it counts as locked. */
 const LOCKED = 80;
 
@@ -81,6 +83,9 @@ function Intel({ mint, market, place, safety, onMap }: Omit<Props, "symbol">) {
               Nobody bundled the launch
             </li>
           )}
+          {picture && !picture.searched && !picture.verdict && !isEmpty(picture) && (
+            <li title={UNSEEN} className="flex min-h-[22px] items-center text-white/65">Launch not seen. A bundle in it would not show.</li>
+          )}
         </ul>
         {(clean.length > 0 || tax !== null) && (
           <p className="shrink-0 truncate pt-1 text-[12px] leading-tight text-white/65 [@container_(height<282px)]:hidden [@container_(358px<=height<424px)]:hidden">
@@ -106,19 +111,20 @@ function Intel({ mint, market, place, safety, onMap }: Omit<Props, "symbol">) {
             {score === null ? <span className="font-normal text-white/45">-</span> : <>{Math.round(score)} <span className="font-normal text-white/65">/ 100</span></>}
           </span>
         </div>
-        {safety && score !== null && <Weighs risks={safety.risks} />}
+        {safety && score !== null && <Weighs risks={safety.risks} seen={picture && picture.searched} />}
         {(!market || market.launchpad !== null || market.curve !== null || market.bonded !== null) && <CurveTube mint={mint} market={market} place={place} />}
       </div>
     </div>
   );
 }
 
-/** What the number is made of, the heaviest first. The pointer on one of them says how much it is. */
-const Weighs = ({ risks }: { risks: SafetyReport["risks"] }) => (
+/** What the number is made of, the heaviest first. The pointer on one of them says how much it is. `seen`: somebody has looked at the launch, null
+ *  while nobody knows that. */
+const Weighs = ({ risks, seen }: { risks: SafetyReport["risks"]; seen: boolean | null }) => (
   <p className="truncate text-[12px] leading-[14px] text-white/85">
     {risks.length ? risks.slice(0, 3).map(({ name, says }, i) => (
       <span key={name} title={says}>{i > 0 && <span className="mx-1 text-white/40">·</span>}{name}</span>
-    )) : <span className="text-white/65">Nothing found against it</span>}
+    )) : <span className="text-white/65">{seen === null ? TIGHT : seen ? "Nothing found against it" : "Nothing found, but the launch was not seen"}</span>}
   </p>
 );
 
@@ -150,6 +156,7 @@ function Figures({ market, safety, picture }: { market: Market | null; safety: S
   // Where nobody looked for bundles, finding no group does not mean that there is none.
   const linked = groups.length || picture?.searched ? groups.reduce((sum, { held }) => sum + held, 0) : null;
   const fresh = picture && newOnes(picture);
+  const blank = picture ? "not seen" : "-";
   return (
     <dl className="grid shrink-0 grid-cols-3 gap-px bg-white/10">
       <Figure name="Top 10" value={part(top)} ink={tone(top, LIMITS.top10)} says="What the ten largest holders have, without pools and locks" />
@@ -166,12 +173,12 @@ function Figures({ market, safety, picture }: { market: Market | null; safety: S
         name="Bundled"
         value={part(bundled?.took)}
         ink={bundled ? (bundled.wallets ? "text-white" : "text-up") : "text-white/35"}
-        more={bundled ? (bundled.wallets ? `holds ${rest(bundled.held)}` : "nobody") : "-"}
+        more={bundled ? (bundled.wallets ? `holds ${rest(bundled.held)}` : "nobody") : blank}
         moreInk={bundled?.wallets ? tone(bundled.held, LIMITS.left) : undefined}
-        says={bundled?.wallets ? `${wallets(bundled.wallets)} bundled ${part(bundled.took)}, and this is what they hold now` : "Bought in one transaction or in one bundle"}
+        says={bundled?.wallets ? `${wallets(bundled.wallets)} bundled ${part(bundled.took)}, and this is what they hold now` : bundled || !picture ? "Bought in one transaction or in one bundle" : `${UNSEEN}, so a bundle in the launch would not show`}
       />
-      <Figure name="Linked" value={rest(linked)} ink={tone(linked, LIMITS.linked)} more={linked === null ? "-" : `${groups.length} ${groups.length === 1 ? "group" : "groups"}`} says="What all wallets hold that belong together" />
-      <Figure name="New wallets" value={rest(fresh?.held ?? null)} ink={tone(fresh?.held ?? null, LIMITS.fresh)} more={fresh ? wallets(fresh.wallets.length) : "-"} says="Holders that got their first SOL less than a day before they bought" />
+      <Figure name="Linked" value={rest(linked)} ink={isGone(linked) && !picture?.searched ? "text-white" : tone(linked, LIMITS.linked)} more={linked === null ? blank : `${groups.length} ${groups.length === 1 ? "group" : "groups"}`} says={linked === null && picture ? `${UNSEEN}, so nobody can say who belongs together` : "What all wallets hold that belong together"} />
+      <Figure name="New wallets" value={rest(fresh?.held ?? null)} ink={tone(fresh?.held ?? null, LIMITS.fresh)} more={fresh ? wallets(fresh.wallets.length) : blank} says={fresh || !picture ? "Holders that got their first SOL less than a day before they bought" : "Nobody has seen who gave its holders their first SOL"} />
     </dl>
   );
 }
@@ -180,7 +187,7 @@ const Figure = ({ name, value, ink, more, moreInk = "text-white/65", says }: { n
   <div title={says} className="flex min-w-0 flex-col items-center bg-panel px-2 py-1 text-center">
     <dt className="max-w-full truncate text-[12px] leading-none text-white/65">{name}</dt>
     <dd className={`mt-0.5 text-[13.5px] font-semibold leading-tight tabular-nums ${ink}`}>{value}</dd>
-    {more !== undefined && <dd className={`mt-0.5 w-full truncate text-[12px] leading-none tabular-nums ${more === "-" ? "text-white/40" : moreInk}`}>{more}</dd>}
+    {more !== undefined && <dd className={`mt-0.5 w-full truncate text-[12px] leading-none tabular-nums ${more === "-" || more === "not seen" ? "text-white/45" : moreInk}`}>{more}</dd>}
   </div>
 );
 
