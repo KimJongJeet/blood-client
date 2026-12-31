@@ -1267,8 +1267,14 @@ async fn the_engine_is_asked_for_every_block() {
     assert_eq!(db.first_word(&block, 0), Some(None));
     let mut takes_back = raw(106);
     takes_back[8..16].copy_from_slice(&105u64.to_le_bytes());
-    told.lock().extend([(106, takes_back), (107, raw(107))]);
+    told.lock().insert(106, takes_back);
+    // Until it says so no more, nobody believes it what is in an account.
+    while !db.is_engine_wrong() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    told.lock().insert(107, raw(107));
     wait_for(107).await;
+    assert!(!db.is_engine_wrong());
     assert_eq!(waiting.lock().keys().copied().collect::<Vec<_>>(), [101, 102, 104, 107]);
     assert_eq!(db.first_word(&block, 0), None);
     // After a long pause the old ones are of no use any more.

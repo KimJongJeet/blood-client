@@ -200,6 +200,22 @@ async fn without_a_sure_word_of_the_engine_the_answer_is_the_one_of_x() {
 }
 
 #[tokio::test]
+async fn an_engine_that_was_found_wrong_is_not_asked() {
+    let mock = Arc::new(Mock::default());
+    let (engine, db, _dir) = build_engine(mock.start().await, "");
+    snapshot(&db, X, &[(ALICE, wallet(5))]);
+    block(&db, X + 1, X, &[ALICE]);
+    mock.execute(X + 1, &[(ALICE, Some(wallet(9)))]);
+    assert_eq!((balance(&engine, ALICE, "confirmed").await, mock.questions()), ((X + 1, 9), vec![1]));
+
+    // What it has said before does not count either.
+    db.set_engine_wrong(true);
+    assert_eq!((balance(&engine, ALICE, "confirmed").await, mock.questions()), ((X, 5), vec![]));
+    db.set_engine_wrong(false);
+    assert_eq!(balance(&engine, ALICE, "confirmed").await, (X + 1, 9));
+}
+
+#[tokio::test]
 async fn the_accounts_of_an_answer_are_all_from_one_slot() {
     let mock = Arc::new(Mock::default());
     let (engine, db, _dir) = build_engine(mock.start().await, "");

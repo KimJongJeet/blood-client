@@ -1794,6 +1794,8 @@ pub struct StateDb {
     told: results::Told,
     /// Up to this slot it is settled what the transactions did, see `effects.rs`.
     judged: AtomicU64,
+    /// Whether the accounts of the engine count for nothing at the moment, see `effects.rs`.
+    engine_wrong: AtomicBool,
     /// What the engine says of the newest blocks before that, see `effects/first_word.rs`.
     first_words: effects::FirstWords,
     hot_accounts: HotAccountCache,
@@ -1985,6 +1987,7 @@ impl StateDb {
             chain,
             told,
             judged: AtomicU64::new(0),
+            engine_wrong: AtomicBool::new(false),
             first_words: Default::default(),
             hot_accounts: HotAccountCache::new_with_budget_mb(hot_cache_mb),
             alt_cache: AltTableCache::new(),

@@ -4,7 +4,9 @@
 //! for it, and a balance was the one from before the last trade. The engine has executed the blocks after X. It says of
 //! each account whether it is sure of it, and only then its word counts here. On 31 December 2026 it was held against
 //! four layers: all 289,884 accounts that transactions had written were the same. What the runtime writes without a
-//! transaction it does not see, so such accounts are never taken from it, see `ExactAccount::written`.
+//! transaction it does not see, so such accounts are never taken from it, see `ExactAccount::written`. Three hours later
+//! it was wrong for eight minutes, about thousands of accounts. It finds that out by itself within a minute, and until it
+//! is over nothing is taken from it, see `is_engine_wrong`.
 //!
 //! An answer has one slot at which all of its accounts are right. With the commitment `finalized` that slot is a
 //! finalized one, so an account that was written after it cannot be told like this: the answer stays the one of X.
@@ -112,7 +114,7 @@ impl Now {
     /// The accounts of `keys` at the newest slot at which all of them are known, if a block after X has written one of
     /// them. `None`: the answer of the database stands.
     pub(super) async fn accounts(self: &Arc<Self>, db: &Arc<StateDb>, keys: &[Key], at: ReadAt) -> Option<ExactAccounts> {
-        if self.node_url.is_empty() {
+        if self.node_url.is_empty() || db.is_engine_wrong() {
             return None;
         }
         let began = Instant::now();

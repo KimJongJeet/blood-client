@@ -43,7 +43,7 @@ impl RpcEngine {
     /// is slow or behind.
     pub(super) async fn newer_accounts(&self, program: Key) -> HashMap<Key, Now> {
         let called = self.db.called_since_exact(&program);
-        if called.is_empty() || self.node_url.is_empty() {
+        if called.is_empty() || self.node_url.is_empty() || self.db.is_engine_wrong() {
             return HashMap::new();
         }
         let end = Instant::now() + WAIT;

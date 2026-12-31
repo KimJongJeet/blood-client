@@ -91,6 +91,7 @@ pub(super) async fn keep_asking(
             match answer {
                 Ok(Some((told, raw))) => {
                     let Head { slot, wrong_from } = told.head;
+                    db.set_engine_wrong(wrong_from > 0);
                     if wrong_from > 0 {
                         db.take_back(wrong_from..=slot);
                     }

@@ -1526,8 +1526,8 @@ fn spawn_ordered_block_committer(
                     let report = prepared.report;
 
                     // The slot, the block and its signatures are out already. What the block has written
-                    // the engine may know. If it has too much to do, that comes with the next layer.
-                    if !prepared.watched.is_empty() {
+                    // the engine may know. If it has too much to do, or is wrong, that comes with the next layer.
+                    if !prepared.watched.is_empty() && !db.is_engine_wrong() {
                         if let Ok(permit) = Arc::clone(&watched_svm_sem).try_acquire_owned() {
                             let client = watched_svm_client.clone();
                             let (url, key) = (accounts_url.clone(), send_key.clone());

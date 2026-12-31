@@ -246,6 +246,16 @@ impl StateDb {
         self.judged.fetch_max(slot, Ordering::AcqRel);
     }
 
+    /// Whether nobody may believe the engine at the moment what is in an account, however sure it is of it: a second run
+    /// from a snapshot of the chain has come to other accounts, or there was none since it began anew.
+    pub fn is_engine_wrong(&self) -> bool {
+        self.engine_wrong.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_engine_wrong(&self, is_wrong: bool) {
+        self.engine_wrong.store(is_wrong, Ordering::Release);
+    }
+
     /// The stored transactions of a block in their order, with their results as far as those are known. `None` if one is
     /// missing.
     pub fn txs_with_results(&self, slot: u64) -> Result<Option<Vec<StoredTx>>> {
