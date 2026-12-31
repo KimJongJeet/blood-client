@@ -152,8 +152,9 @@ export function SvmAndState() {
           widths="minmax(0,1.3fr) minmax(0,1fr)"
           rows={[
             ["No block since X could have written it", "Its value, exact at C"],
-            ["A block since X could have written it", "The value of the snapshot, exact at X"],
-            ["Several at once, and one of them could have changed", "All of them as they were at X"],
+            ["A block since X could have written it, and our engine is sure of it", "Its value after the newest block. With finalized only if that block is 32 slots old"],
+            ["A block since X could have written it, and our engine is not sure", "The value of the snapshot, exact at X"],
+            ["Several at once", "All of them as they were at one slot"],
             ["A list: the accounts of a program, the holders of a coin", "The list as it was at X"],
             ["Not known, or X lies more than 1,500 slots back", <>The error <C>-32016</C></>],
           ]}

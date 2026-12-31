@@ -123,7 +123,7 @@ export async function BloodRpcApi() {
           rows={rows([
             ["Slots, blocks, a blockhash", "now. With `finalized` 32 slots back"],
             ["An account that nobody wrote", "now"],
-            ["An account that was just written", "at `context.slot`, up to a minute back"],
+            ["An account that was just written", "now with `confirmed` or `processed`, out of our own engine. With `finalized` at `context.slot`, up to a minute back"],
             ["Holders, accounts of a wallet or of a program", "at `context.slot`, up to a minute back"],
             ["How a transaction ended", "about a minute after its block, when two validators have told the same"],
             ["Its balances, calls and logs", "a minute or two after its block, if what our engine saw fits the chain. That is so for more than 99 of 100 transactions"],
@@ -233,7 +233,7 @@ export async function BloodRpcApi() {
             ["`slotSubscribe`, `rootSubscribe`", "Every new slot, every new root."],
             ["`blockSubscribe`", "Every new block, or those that name an address."],
             ["`signatureSubscribe`", "How a transaction ended, once. With `processed` about a second behind the block."],
-            ["`accountSubscribe`, `programSubscribe`", "An account when a new snapshot has another value for it. Up to eight filters."],
+            ["`accountSubscribe`, `programSubscribe`", "An account as soon as our engine has executed the block that wrote it, a new one too. With `finalized` when a new snapshot has another value for it. Up to eight filters."],
             ["`logsSubscribe`", "What the transactions log, all or those that name an address. With `processed` about a second behind the block, otherwise when two validators agree."],
             ["`bloodStateSubscribe`", "Slot, blockhash, fees and the state of our node in one message."],
           ])}
