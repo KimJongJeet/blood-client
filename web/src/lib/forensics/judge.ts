@@ -1,4 +1,4 @@
-import { type Bought, type Books, type Funding, type Trader } from "./books.ts";
+import { type Bought, type Books, type Funding, isListed, type Trader } from "./books.ts";
 import { whoIs } from "./known.ts";
 import { handedOn, ofOneSize } from "./spread.ts";
 import { type Stranger, STRANGE } from "./strangers.ts";
@@ -506,19 +506,23 @@ function peaksOf(books: Books): Map<string, number> {
 
 /** The most coins that these wallets had together at once, by what they traded. Where the list of trades begins later than the coin this is the
  *  least that it can have been: who is known as a whole had by then what it had bought and not sold, and everybody once had one purchase of its own. */
-function mostOf({ moves, traders }: Books, them: ReadonlySet<string>): number {
+function mostOf(books: Books, them: ReadonlySet<string>): number {
+  const { moves, traders } = books;
   const mine = moves.filter(({ who }) => them.has(traders[who]?.wallet));
   const now = new Map<number, number>();
-  for (const { who, coins } of mine) now.set(who, (now.get(who) ?? 0) + coins);
   let [all, most] = [0, 0];
-  for (const [who, { wallet, buys, bought, sold, part }] of traders.entries()) {
-    if (!them.has(wallet)) continue;
-    const had = part ? 0 : Math.max((bought ?? 0) - (sold ?? 0) - (now.get(who) ?? 0), 0);
-    now.set(who, had);
-    all += had;
-    most = Math.max(most, buys ? (bought ?? 0) / buys : 0);
+  if (!isListed(books)) {
+    const later = new Map<number, number>();
+    for (const { who, coins } of mine) later.set(who, (later.get(who) ?? 0) + coins);
+    for (const [who, { wallet, buys, bought, sold, part }] of traders.entries()) {
+      if (!them.has(wallet)) continue;
+      const had = part ? 0 : Math.max((bought ?? 0) - (sold ?? 0) - (later.get(who) ?? 0), 0);
+      now.set(who, had);
+      all += had;
+      most = Math.max(most, buys ? (bought ?? 0) / buys : 0);
+    }
+    most = Math.max(most, all);
   }
-  most = Math.max(most, all);
   for (const { who, coins } of mine) {
     const had = now.get(who) ?? 0;
     const has = Math.max(had + coins, 0);

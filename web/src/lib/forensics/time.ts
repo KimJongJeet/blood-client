@@ -1,3 +1,4 @@
+import { isListed } from "./books.ts";
 import type { Picture } from "./judge.ts";
 import { long } from "./words.ts";
 
@@ -6,9 +7,6 @@ import { long } from "./words.ts";
 type Step = readonly [at: number, wallet: string, share: number];
 /** `from` and `to` are the first and the last moment that is known, and `start` is what they had at the first one. `whole`: that was the launch. */
 export type Past = { from: number; to: number; whole: boolean; start: ReadonlyMap<string, number>; steps: readonly Step[] };
-
-/** Whether every trade since the first one is in the list. If not, the most that somebody had is at least what the list says. */
-export const isListed = ({ launch, movesSince }: Pick<Picture, "launch" | "movesSince">) => launch !== null && movesSince !== null && movesSince <= launch.at + 1;
 
 /** Null if too little is known of it. */
 export function pastOf({ moves, movesSince, movesUntil, launch, bubbles, links, at }: Picture): Past | null {

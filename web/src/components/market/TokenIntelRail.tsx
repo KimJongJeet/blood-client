@@ -3,9 +3,9 @@
 import { ArrowUpRight, CheckCircle } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { elsewhere } from "@/lib/block";
+import { isListed } from "@/lib/forensics/books";
 import type { Group, Picture, Stake } from "@/lib/forensics/judge";
 import { bundledOf, LIMITS, newOnes, standingOf } from "@/lib/forensics/report";
-import { isListed } from "@/lib/forensics/time";
 import { usePicture } from "@/lib/forensics/use";
 import { EMPTY, isEmpty, isGone, line, part, rest, tells, UNSEEN, wallets } from "@/lib/forensics/words";
 import { hasLeft } from "@/lib/left-curve";

@@ -83,6 +83,9 @@ export type Books = {
   movesUntil: number | null;
 };
 
+/** Whether every trade since the first one is in the list. If not, the most that somebody had is at least what the list says. */
+export const isListed = ({ launch, movesSince }: { launch: { at: number } | null; movesSince: number | null }) => launch !== null && movesSince !== null && movesSince <= launch.at + 1;
+
 const MANY = 1e24;
 const SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
 const signature = (v: unknown) => (typeof v === "string" && SIGNATURE.test(v) ? v : null);

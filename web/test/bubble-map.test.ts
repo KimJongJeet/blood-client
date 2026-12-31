@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PublicKey } from "@solana/web3.js";
-import { type Books, readBooks } from "../src/lib/forensics/books.ts";
+import { type Books, isListed, readBooks } from "../src/lib/forensics/books.ts";
 import { AT_ONCE, type Holding, judge, type Picture } from "../src/lib/forensics/judge.ts";
 import { besides, fit, keep, lay, type Map2D, radius } from "../src/lib/forensics/lay.ts";
 import { holdingOf } from "../src/lib/forensics/holdings.ts";
 import { MAYHEM_AGENT, MAYHEM_NAME, whoIs } from "../src/lib/forensics/known.ts";
 import { asReport, bundledOf, isNew, newOnes, standingOf } from "../src/lib/forensics/report.ts";
 import type { Stranger } from "../src/lib/forensics/strangers.ts";
-import { bandsOf, isListed, momentAt, momentSays, pastOf, placeAt, sharesAt } from "../src/lib/forensics/time.ts";
+import { bandsOf, momentAt, momentSays, pastOf, placeAt, sharesAt } from "../src/lib/forensics/time.ts";
 import { didSays, how, isEmpty, line, part, rest, tell, verdict, why } from "../src/lib/forensics/words.ts";
 import { KNOWN_FUNDERS } from "../src/lib/forensics-read.ts";
 import { hasLeft } from "../src/lib/left-curve.ts";
