@@ -349,7 +349,7 @@ Plain JSON over HTTP/1.1, `GET` for everything but `/send` ([`web.blood`](../nod
 | `/blockhash/<hash>` | when asked for | Whether that one is still good |
 | `/schedule` | when asked for | The leaders of the turns ahead |
 | `/physics`, `/physics/<slot>` | when asked for | How the last 64 slots came in, set by set |
-| `/finality` | when asked for | The newest block that is final: `slot`, `blockId`, the `stake` that voted for it, `of` how much, in how many `rounds`, and `checkUs`, how long the check of the votes took |
+| `/finality` | when asked for | The newest block for which the node has checked the votes that make it final: `slot`, `blockId`, the `stake` that voted for it, `of` how much, in how many `rounds`, and `checkUs`, how long the check of the votes took |
 | `/alpenglow` | when asked for | How many validators' keys and how much stake it knows, and what [`rotor.blood`](../node/rotor.blood) reckons |
 | `/ws` | as it happens | A WebSocket with `slotSubscribe`, `blocksSubscribe` and `signatureSubscribe`, which needs the engine ([how a transaction ended](#how-a-transaction-ended)) |
 | `/market/…` | when asked for | What the engine in [`svm/`](../svm) knows. The node hands the question on. 503 without an engine |

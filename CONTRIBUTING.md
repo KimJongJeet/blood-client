@@ -51,8 +51,9 @@ A change must not break these:
 
 ## What is welcome now
 
-- **A bank hash of our own.** The engine in [`svm/`](svm) runs every transaction, but it holds only the accounts that blocks have named since it began. What is missing is the sum over every account of Solana, and what a block changes without a transaction: the leader's fees, the clock. Held against the chain's, that hash would make every account exact at the newest block, and tell at once which transactions failed. This is the largest piece, and most of what is missing waits for it.
-- **Alpenglow's certificates.** [`votor.blood`](node/votor.blood) can check one, and it knows the stakes and the keys of the validators. Nothing brings it the certificates of the live network yet.
+- **Alpenglow's certificates, sooner.** The node checks the votes that a leader writes into his block for an older one ([`finality.blood`](node/finality.blood)). The validators send each other certificates before that, and nothing takes those in yet.
 - **Other platforms.** So far the node is built and run on Linux on x86-64. Blood itself also supports Linux on arm64 and macOS on Apple silicon.
+
+A program that runs every block in full and gets the chain's bank hash is there already, only its source is not: [how far it is](README.md#every-block-in-full). So please do not begin another one.
 
 These are large, so open an issue first and say which part you want to start with. A security problem does not belong in an issue: [SECURITY.md](SECURITY.md) says where to send it.
