@@ -3776,9 +3776,6 @@ pub fn LiveResultsLearner.run_round(
             },
             .Found { result } => {
                 archives_fetched += 1u64
-                for ni in 0u64..news_slots.len() {
-                    l.record_asked_by(news_slots[ni], offer.host)
-                }
 
                 // Opportunistically anchor bank height from the same archive stream if needed!
                 if result.bank_header is .Some(bh) {
@@ -3815,9 +3812,17 @@ pub fn LiveResultsLearner.run_round(
                     }
                 }
 
-                // Peer whose status cache omits signatures is left alone for `leave_for_ns`.
-                if named_txs * 2u64 < asked_txs && news_slots.len() > LIVE_RESULTS_FEW_BLOCKS {
+                // Some validators keep only the hashes of the messages in their status caches, no signatures, and write "fine" next to
+                // every one of them, the failed ones too. Such a one is left alone for `leave_for_ns`, and having asked it uses up none
+                // of the `LIVE_RESULTS_MOST_ASKED` questions of a block: six of them once did, and nobody else was asked any more.
+                let names_nobody = named_txs * 2u64 < asked_txs && news_slots.len() > LIVE_RESULTS_FEW_BLOCKS
+                if names_nobody {
                     l.leave_host(offer.host, std.sys.Clock.now())
+                }
+                for ni in 0u64..news_slots.len() {
+                    if !names_nobody || matched_slots.contains(news_slots[ni]) {
+                        l.record_asked_by(news_slots[ni], offer.host)
+                    }
                 }
 
                 if !matched.is_empty() {

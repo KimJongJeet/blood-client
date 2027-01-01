@@ -924,6 +924,81 @@ test "live_results: status_cache early stop, 1-peer insufficient, twin rejected,
     }
 }
 
+/// Some validators keep only the hashes of the messages in their status caches, no signatures. Nothing of ours is named there, and
+/// whoever was asked for nothing must not use up the questions a block has: on 31 December six of them did, and a third of the
+/// windows lost the balances of most of their transactions.
+test "live_results: validators whose cache names nobody do not use up a block's questions" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Stdio.Null } {
+    let dir = lr_test_temp_dir("mute_peers")
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    let SLOT: u64 = 100_000u64
+    let BASE: u64 = 99_000u64
+    let hist = match try history.HistoryStore.open(std.path.join(dir, "hist"), 0u64) {
+        .Ok(h) => move h,
+        .Err(_) => { assert false; history.HistoryStore.empty(dir) },
+    }
+    assert (try hist.note_bank_anchor(SLOT, 90_000u64, 1_000_000u64)).is_ok()
+
+    let ours: Vec<(u64, Vec<(codec.Signature, Option<Vec<u8>>)>)> = []
+    let strange: Vec<(u64, Vec<(codec.Signature, Option<Vec<u8>>)>)> = []
+    for s in (SLOT + 1u64)..=(SLOT + 220u64) {
+        lr_test_put_block(mut hist, s, s - 1u64, 2u32, 2u32)
+        ours.push((s, [
+            (lr_test_sig(s, 0u32), Option.None),
+            (lr_test_sig(s, 1u32), Option.Some(LR_TEST_CUSTOM_1.to_vec())),
+        ]))
+        strange.push((s, [(lr_test_sig(s, 901u32), Option.None), (lr_test_sig(s, 902u32), Option.None)]))
+    }
+    let mute = lr_test_build_archive(SLOT + 221u64, 90_221u64, 1_000_442u64, lr_test_build_status_cache(strange.view_of(), 0u64).view_of(), 1_024u64, 1_024u64)
+    let good = lr_test_build_archive(SLOT + 220u64, 90_220u64, 1_000_440u64, lr_test_build_status_cache(ours.view_of(), 4u64).view_of(), 1_024u64, 1_024u64)
+
+    // More of them than a block has questions. Their archives are newer, so they are read first.
+    let peers: Vec<LrMockPeerHandle> = []
+    defer peers.drain_with { move p => lr_mock_peer_stop(move p) }
+    for i in 0u64..(LIVE_RESULTS_MOST_ASKED + 1u64) {
+        let ip = "127.0.1.${i + 1u64}"
+        peers.push_linear(lr_mock_peer_start(ip, ip, BASE, SLOT + 221u64, mute.view_of().to_vec(), false, .None, false))
+    }
+    for i in 0u64..2u64 {
+        let ip = "127.0.2.${i + 1u64}"
+        peers.push_linear(lr_mock_peer_start(ip, ip, BASE, SLOT + 220u64, good.view_of().to_vec(), false, .None, false))
+    }
+
+    let cm = lr_test_make_chain_meta(dir, hist)
+    let init_meta = snapshot_chain_meta_view(mut cm)
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+    let chain_lock = std.sync.Shared.new_mutex(move cm)
+    let meta_cell = evloop.PublishedCell.new(move init_meta)
+    let stop_flag = evloop.StopFlag.new()
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move hist_write_lock)
+    defer std.sync.Shared.release_mutex(move chain_lock)
+    defer meta_cell.release()
+    defer stop_flag.release()
+
+    let cfg = ServerConfig.default_with_dir(dir)
+    cfg.node_url = ""
+    cfg.snapshot_peers = []
+    for i in 0u64..peers.len() {
+        cfg.snapshot_peers.push(peers[i].url.clone())
+    }
+    let learner = LiveResultsLearner.open(cfg)
+    let rep = learner.run_round(hist_lock, hist_write_lock, chain_lock, meta_cell, stop_flag)
+    assert rep.archives_fetched == LIVE_RESULTS_MOST_ASKED + 3u64
+    assert rep.settled_slot_after == SLOT + 220u64
+    hist_lock.with_mutex { h =>
+        assert h.get_tx_result(SLOT + 7u64, lres_test_key(1u8, SLOT + 7u64), 0u32) == history.TxResultState.Ok
+        assert h.get_tx_result(SLOT + 220u64, lres_test_key(1u8, SLOT + 220u64), 1u32) == history.TxResultState.Err {
+            err_json: "{\"InstructionError\":[0,{\"Custom\":1}]}",
+        }
+    }
+    // They are left alone afterwards, the two that know us are not.
+    assert learner.left.len() == LIVE_RESULTS_MOST_ASKED + 1u64
+    }
+}
+
 test "live_results: lying peer contradicting status is rejected until 2 distinct peers agree" {
     provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Stdio.Null } {
     let dir = lr_test_temp_dir("lying_peer")
