@@ -31,7 +31,7 @@ const AMM = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 const FEES = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
 const MAYHEM = "MAyhSmzXzV1pTf7LsNkrNwkWKTo4ougAJ1PPg47MD4e"
 const SYSTEM = "11111111111111111111111111111111"
-const TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 const PURSES = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
 const LOADER = "BPFLoaderUpgradeab1e11111111111111111111111"
@@ -41,7 +41,7 @@ const NATIVE = "NativeLoader1111111111111111111111111111111"
 
 /** Programs that have to be there, whether the blocks show them or not. */
 const PROGRAMS = [
-  PUMP, AMM, FEES, MAYHEM, TOKEN, TOKEN_2022, PURSES,
+  PUMP, AMM, FEES, MAYHEM, TOKEN_PROGRAM, TOKEN_2022, PURSES,
   "AddressLookupTab1e1111111111111111111111111",
   "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
   "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo",
@@ -111,9 +111,9 @@ function coinParts(mint) {
   const pool = address(AMM, "pool", Buffer.from([0, 0]), from58(address(PUMP, "pool-authority", m)), m, from58(WRAPPED))
   const agent = address(MAYHEM, "sol-vault")
   return [
-    mint, curve, purse(curve, mint, TOKEN_2022), purse(curve, mint, TOKEN),
+    mint, curve, purse(curve, mint, TOKEN_2022), purse(curve, mint, TOKEN_PROGRAM),
     address(MAYHEM, "mayhem-state", m), purse(agent, mint, TOKEN_2022),
-    pool, purse(pool, mint, TOKEN_2022), purse(pool, mint, TOKEN), purse(pool, WRAPPED, TOKEN),
+    pool, purse(pool, mint, TOKEN_2022), purse(pool, mint, TOKEN_PROGRAM), purse(pool, WRAPPED, TOKEN_PROGRAM),
   ]
 }
 
@@ -251,7 +251,7 @@ async function look(blocks, apart) {
 const starts = (account, hex) => account.data.subarray(0, 8).toString("hex") === hex
 const isCurve = (a) => a.owner === PUMP && starts(a, "17b7f83760d8ac60")
 const isPool = (a) => a.owner === AMM && starts(a, "f19a6d0411b16dbc") && a.data.length >= 243
-const isToken = (a) => a.owner === TOKEN || a.owner === TOKEN_2022
+const isToken = (a) => a.owner === TOKEN_PROGRAM || a.owner === TOKEN_2022
 const isMint = (a) => isToken(a) && (a.data.length === 82 || a.data[165] === 1)
 
 function writeSeed(path, accounts) {
@@ -296,7 +296,7 @@ async function main() {
   const config = read.get(address(AMM, "global_config"))
   if (config && config.data.length >= 899) {
     const owners = [57, 643].flatMap((at) => Array.from({ length: 8 }, (_, i) => at + 32 * i)).concat(Array.from({ length: 8 }, (_, i) => 385 + (i ? 1 + 32 * i : 0)))
-    const purses = owners.map((at) => to58(config.data.subarray(at, at + 32))).filter((o) => o !== SYSTEM).flatMap((o) => [o, purse(o, WRAPPED, TOKEN)])
+    const purses = owners.map((at) => to58(config.data.subarray(at, at + 32))).filter((o) => o !== SYSTEM).flatMap((o) => [o, purse(o, WRAPPED, TOKEN_PROGRAM)])
     await fetchAccounts(purses, read)
     for (const k of purses) needed.add(k)
   }

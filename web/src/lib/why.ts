@@ -4,7 +4,7 @@ import { FAULTS } from "./curve.ts";
 
 /** Those of SOL and of the tokens, which all others call. */
 const SYSTEM = "11111111111111111111111111111111";
-const TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 const PROGRAM = "PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm";
 /** Pump.fun's two programs: the one with the curves, and PumpSwap with the pools behind them. */
@@ -89,7 +89,7 @@ const WORDS: Record<string, Record<number, string>> = {
   [PROGRAM]: FAULTS,
   [PUMP]: ON_CURVE,
   [PUMP_SWAP]: IN_POOL,
-  ...Object.fromEntries([SYSTEM, TOKEN, TOKEN_2022].map((program) => [program, INSIDE])),
+  ...Object.fromEntries([SYSTEM, TOKEN_PROGRAM, TOKEN_2022].map((program) => [program, INSIDE])),
 };
 
 /** What went wrong, as the chain says it, with the programs that the transaction calls, in its order. */

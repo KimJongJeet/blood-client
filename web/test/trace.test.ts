@@ -25,7 +25,7 @@ const { callAt, parseRun, startsOf, stepsOf } = await import("../src/lib/machine
 const { look, seek } = await import("../src/components/trace/seek.ts");
 
 const ATA = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
-const TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 const SYSTEM = "11111111111111111111111111111111";
 const POOL = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
@@ -37,12 +37,12 @@ type Node = { program: string; cu_consumed: number; err: unknown; logs: string[]
 const node = (program: string, cu_consumed: number, says: string | null = null, children: Node[] = [], err: unknown = null): Node => ({ program, cu_consumed, err, logs: says ? [`Program log: ${says}`] : [], children });
 /** A sale on PumpSwap of 2026-12-30, as our node ran it again. */
 const SALE = [
-  node(ATA, 20_913, "CreateIdempotent", [node(TOKEN, 179), node(SYSTEM, 150), node(TOKEN, 37), node(TOKEN, 229)]),
-  node(POOL, 84_069, "Instruction: Sell", [node(FEES, 5_691, "Instruction: GetFees"), node(TOKEN, 112), ...Array.from({ length: 3 }, () => node(TOKEN_2022, 2_977, "Instruction: TransferChecked")), node(POOL, 2_140)]),
-  node(TOKEN, 118),
+  node(ATA, 20_913, "CreateIdempotent", [node(TOKEN_PROGRAM, 179), node(SYSTEM, 150), node(TOKEN_PROGRAM, 37), node(TOKEN_PROGRAM, 229)]),
+  node(POOL, 84_069, "Instruction: Sell", [node(FEES, 5_691, "Instruction: GetFees"), node(TOKEN_PROGRAM, 112), ...Array.from({ length: 3 }, () => node(TOKEN_2022, 2_977, "Instruction: TransferChecked")), node(POOL, 2_140)]),
+  node(TOKEN_PROGRAM, 118),
 ];
 const top = (program: string, type: string | null = null) => ({ program, programName: null, type, accounts: [] });
-const KEPT = { ok: true, err: null, units: 105_099, fee: 5_000, logs: [], instructions: [top(ATA, "createIdempotent"), top(POOL), top(TOKEN, "closeAccount")] } as unknown as ExplorerTxDetailData;
+const KEPT = { ok: true, err: null, units: 105_099, fee: 5_000, logs: [], instructions: [top(ATA, "createIdempotent"), top(POOL), top(TOKEN_PROGRAM, "closeAccount")] } as unknown as ExplorerTxDetailData;
 const RUN = { ok: true, err: null, units_consumed: 105_100, total_steps: 60_000, stateMode: "tip_replay", cpi_tree: SALE, logs: ["Program log: Instruction: Sell"] };
 
 test("the calls stand in the order in which they ran, each with its caller, its name and what it did", () => {
@@ -65,7 +65,7 @@ test("what an instruction did is said in plain words", () => {
 
 test("the lines of a transaction give the same calls, with a failure where it was", () => {
   const calls = callsFromLogs([
-    `Program ${ATA} invoke [1]`, "Program log: CreateIdempotent", `Program ${TOKEN} invoke [2]`, `Program ${TOKEN} consumed 179 of 90000 compute units`, `Program ${TOKEN} success`, `Program ${ATA} consumed 5000 of 100000 compute units`, `Program ${ATA} success`,
+    `Program ${ATA} invoke [1]`, "Program log: CreateIdempotent", `Program ${TOKEN_PROGRAM} invoke [2]`, `Program ${TOKEN_PROGRAM} consumed 179 of 90000 compute units`, `Program ${TOKEN_PROGRAM} success`, `Program ${ATA} consumed 5000 of 100000 compute units`, `Program ${ATA} success`,
     `Program ${PUMP} invoke [1]`, "Program log: Instruction: Buy", `Program ${SYSTEM} invoke [2]`, `Program ${SYSTEM} success`, `Program ${PUMP} consumed 66225 of 95000 compute units`, `Program ${PUMP} failed: custom program error: 0x179a`,
   ]);
   assert.deepEqual(calls.map(({ name, did, units, deep, parent, failed }) => [name, did, units, deep, parent, failed]), [
@@ -98,9 +98,9 @@ test("a failed transaction says why, if that is known, and which call it was", (
   assert.deepEqual([known?.reason, known?.calls.map(({ failed }) => failed)], ["The price moved.", [false, true, false]]);
   // The number of the pools says nothing when another program gives it.
   const err = { InstructionError: [1, { Custom: 6004 }] };
-  assert.equal(reasonOf(err, [`Program ${TOKEN} failed: custom program error: 0x1774`, `Program ${POOL} failed: custom program error: 0x1774`], [ATA, POOL]), "SPL Token refused it.");
+  assert.equal(reasonOf(err, [`Program ${TOKEN_PROGRAM} failed: custom program error: 0x1774`, `Program ${POOL} failed: custom program error: 0x1774`], [ATA, POOL]), "SPL Token refused it.");
   assert.equal(reasonOf(err, [`Program ${POOL} failed: custom program error: 0x1774`]), "The price moved.");
-  assert.equal(reasonOf({ InstructionError: [0, { Custom: 1 }] }, ["Program log: Error: insufficient funds", `Program ${TOKEN} failed: custom program error: 0x1`]), "There was not enough in the wallet.");
+  assert.equal(reasonOf({ InstructionError: [0, { Custom: 1 }] }, ["Program log: Error: insufficient funds", `Program ${TOKEN_PROGRAM} failed: custom program error: 0x1`]), "There was not enough in the wallet.");
   assert.equal(reasonOf({ InstructionError: [0, { Custom: 49_678 }] }), null, "nobody knows");
 });
 
@@ -109,7 +109,7 @@ test("what did the same one after the other stands together, but no failure and 
   const rows = together(calls);
   assert.deepEqual(rows.filter(({ times }) => times > 1).map(({ name, times, units }) => [name, times, units]), [["SPL Token", 2, 266], ["Token-2022", 3, 8_931]]);
   assert.equal(rows.reduce((sum, { times }) => sum + times, 0), calls.length);
-  assert.equal(together(callsOf([node(TOKEN, 100), node(TOKEN, 90, null, [], { Custom: 1 })])).length, 2);
+  assert.equal(together(callsOf([node(TOKEN_PROGRAM, 100), node(TOKEN_PROGRAM, 90, null, [], { Custom: 1 })])).length, 2);
 });
 
 test("the chambers never get too narrow or too deep, and no work is lost", () => {
@@ -122,7 +122,7 @@ test("the chambers never get too narrow or too deep, and no work is lost", () =>
     assert.equal(rooms.reduce((sum, one) => sum + one.own, 0), work);
     assert.deepEqual(rooms.flatMap((one) => one.calls).sort((a, b) => a - b), calls.map((_, i) => i));
   }
-  const failing = callsOf([node(TOKEN, 5), node(TOKEN, 6), node(TOKEN, 7, null, [], { Custom: 1 })]);
+  const failing = callsOf([node(TOKEN_PROGRAM, 5), node(TOKEN_PROGRAM, 6), node(TOKEN_PROGRAM, 7, null, [], { Custom: 1 })]);
   assert.deepEqual(chambers(failing, 1, 4).map(({ failed, calls: inside }) => [failed, inside.length]), [[false, 2], [true, 1]]);
 });
 
@@ -140,7 +140,7 @@ test("the drop comes to the chambers in order, and to none behind the one where 
   const sale = signs(SALE, true);
   assert.deepEqual(sale.filter(({ name }) => ["Associated Token", "pump.fun Fees", "Token-2022"].includes(name)).map(({ name }) => name), ["Associated Token", "pump.fun Fees", "Token-2022"]);
   assert.ok(sale.every(({ at }, i) => at >= 0 && (!i || at > sale[i - 1].at)), "each one later than the one before it");
-  const broken = signs([node(ATA, 5_000), node(PUMP, 66_225, "Instruction: Buy", [node(SYSTEM, 150)], { Custom: 6042 }), node(TOKEN, 118)], false);
+  const broken = signs([node(ATA, 5_000), node(PUMP, 66_225, "Instruction: Buy", [node(SYSTEM, 150)], { Custom: 6042 }), node(TOKEN_PROGRAM, 118)], false);
   assert.deepEqual(broken.map(({ name, at, failed }) => [name, at >= 0, failed]), [["Associated Token", true, false], ["pump.fun", true, true], ["System Program", true, false], ["SPL Token", false, false]]);
 });
 
@@ -183,15 +183,15 @@ test("a transaction is looked up with its old accounts, with those of now and in
 /** One program that calls another one between its own instructions, and Solana's functions in between: what our node says of it. */
 const TREE = [
   { program: SYSTEM, cu_before: 1_000, children: [] },
-  { program: POOL, cu_before: 850, children: [{ program: TOKEN, cu_before: 700, children: [] }, { program: SYSTEM, cu_before: 640, children: [] }] },
-  { program: TOKEN, cu_before: 485, children: [] },
+  { program: POOL, cu_before: 850, children: [{ program: TOKEN_PROGRAM, cu_before: 700, children: [] }, { program: SYSTEM, cu_before: 640, children: [] }] },
+  { program: TOKEN_PROGRAM, cu_before: 485, children: [] },
 ];
 const part = (kind: string, program: string, depth: number, insns: number, cu_self = insns) => ({ kind, program, depth, insns, cu_self });
-const PARTS = [part("native", SYSTEM, 0, 0, 150), part("entrypoint", POOL, 0, 30), part("syscall", POOL, 1, 0, 100), part("fn", POOL, 1, 25), part("syscall", POOL, 2, 0, 15), part("entrypoint", TOKEN, 3, 40), part("syscall", POOL, 2, 0, 5), part("native", SYSTEM, 3, 0, 150), part("entrypoint", TOKEN, 0, 12)];
+const PARTS = [part("native", SYSTEM, 0, 0, 150), part("entrypoint", POOL, 0, 30), part("syscall", POOL, 1, 0, 100), part("fn", POOL, 1, 25), part("syscall", POOL, 2, 0, 15), part("entrypoint", TOKEN_PROGRAM, 3, 40), part("syscall", POOL, 2, 0, 5), part("native", SYSTEM, 3, 0, 150), part("entrypoint", TOKEN_PROGRAM, 0, 12)];
 
 test("the first instruction of every call is known from the units, without what Solana's functions took", () => {
   // Before the inner one there are 850 - 700 units, of which 100 and 15 are no instructions.
-  assert.deepEqual(startsOf(TREE, PARTS), [null, { n: 0, many: 95, before: 850, program: POOL }, { n: 35, many: 40, before: 700, program: TOKEN }, null, { n: 95, many: 12, before: 485, program: TOKEN }]);
+  assert.deepEqual(startsOf(TREE, PARTS), [null, { n: 0, many: 95, before: 850, program: POOL }, { n: 35, many: 40, before: 700, program: TOKEN_PROGRAM }, null, { n: 95, many: 12, before: 485, program: TOKEN_PROGRAM }]);
   assert.deepEqual(startsOf(TREE, PARTS.slice(1)), [null, null, null, null, null], "two lists that differ say nothing");
   const starts = startsOf(TREE, PARTS);
   assert.deepEqual([0, 34, 35, 74, 75, 94, 95, 106].map((n) => callAt(starts, n)), [1, 1, 2, 2, 1, 1, 4, 4]);
