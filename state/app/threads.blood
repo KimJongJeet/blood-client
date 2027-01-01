@@ -4831,8 +4831,9 @@ priv fn apply_one_layer_offloop(
         for k in doubted { if !gone.contains(k) { is_open.push(k) } }
         words.learn(engine, is_open.view_of(), base_slot)
         for who in ["our engine", "the server beside this one"] {
-            let told = if who == "our engine" { words.all_of(is_open.view_of()) } else { accounts_beside(older, is_open.view_of(), streamed.layer.manifest.slot) }
+            let told = if who == "our engine" { words.told_of(is_open.view_of()) } else { accounts_beside(older, is_open.view_of(), streamed.layer.manifest.slot) }
             let .Some(found) = move told else { continue }
+            let known = found.len()
             let of_the_layer = streamed.layer.batch.changes.len()
             for change in move found { streamed.layer.batch.changes.push(move change) }
             let res = base_sv_ref.with { sv =>
@@ -4846,7 +4847,7 @@ priv fn apply_one_layer_offloop(
                     break
                 },
                 .Err(err) => {
-                    std.sys.Stdio.eprintln("${who} knows the ${is_open.len()} accounts in doubt, but the sum of the layer ${streamed.layer.manifest.slot} does not fit with them: ${accounts_err_msg(err)}")
+                    std.sys.Stdio.eprintln("${who} knows ${known} of the ${is_open.len()} accounts in doubt, but the sum of the layer ${streamed.layer.manifest.slot} does not fit with them: ${accounts_err_msg(err)}")
                     streamed.layer.batch.changes.truncate(of_the_layer)
                 },
             }

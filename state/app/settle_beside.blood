@@ -3,14 +3,15 @@
 // When all peers make their full snapshot at the same slot, nobody has a layer that leads there: what was written in the last blocks before it, and not
 // again since, is in no layer at all. Our engine has run these blocks like all others. The old server reads the whole full snapshot for the sake of these
 // accounts, which takes more than half an hour. What they say is not believed here: it counts only if the sum of all accounts is the chain's own with it.
+//
+// In doubt are also all accounts that the chain may write without naming them, those of the validators: about 13,000, and nearly none of them has changed.
+// The engine does not hold most of them. What it does not know stays as it is stored here, and the sum judges that too.
 namespace state_app
 
 /// The engine takes no more in one question.
 priv const ENGINE_AT_ONCE: u64 = 100
 /// How often it is asked for what it has not told yet, on the same base.
-priv const ENGINE_ROUNDS: u64 = 5
-/// If it does not know half of the first ones, it is not asked for the others.
-priv const ENGINE_FIRST: u64 = 500
+priv const ENGINE_ROUNDS: u64 = 12
 
 priv const BESIDE_AT_ONCE: u64 = 400
 priv const BESIDE_TIMEOUT_MS: u64 = 10_000
@@ -41,22 +42,24 @@ priv fn take_beside(told: codec.JsonValue, wanted: [codec.Key], slot: u64, mut o
     true
 }
 
-/// What our engine says of accounts in doubt, as of the slot where the layers begin. Whatever was not written after it is the same for every layer that does
-/// not list it, so a word stays good until the sum proves all of them. The engine forgets what nobody names for some minutes: it has to be asked soon.
+/// What our engine says of accounts in doubt. It speaks of the moment when it is asked, a minute after the slot of the layer, so the sum of that layer may not
+/// fit: somebody has written to some of them in between. The next layer lists those. All others have not been written since the base, so the words for them stay
+/// good until the sum proves them. The engine forgets what nobody names for some minutes: it has to be asked soon.
 pub struct EngineWords {
     pub base_slot: u64 = 0
     pub rounds: u64 = 0
     pub rows: Map<codec.Key, Option<codec.StoredAccount>> = Map.new()
 }
 
-/// Takes over what an answer of `POST /market/rpc/accounts` has for `wanted`: what the engine is sure of and has not seen written after the base.
+/// Takes over what an answer of `POST /market/rpc/accounts` has for `wanted`: all that the engine is sure of. When it has changed there does not matter,
+/// for that is also the slot at which the engine has asked for an account, and a fee does not move it.
 pub fn EngineWords.take(mut w: EngineWords, told: codec.JsonValue, wanted: [codec.Key]) -> bool {
     let .Some(.Array(rows)) = told.get_field_view("accounts") else { return false }
     if rows.len() != wanted.len() { return false }
     for i in 0u64..rows.len() {
         let is_sure = beside_bool(rows[i], "known") && beside_bool(rows[i], "sure") && !beside_bool(rows[i], "stale") && !beside_bool(rows[i], "truncated")
         let changed = beside_number(rows[i], "changedSlot") ?? 0u64
-        if !is_sure || changed == 0u64 || changed > w.base_slot { continue }
+        if !is_sure || changed == 0u64 { continue }
         let .Some(found) = rows[i].get_field_view("account") else { continue }
         if found is .Null {
             w.rows.insert(wanted[i], .None)
@@ -83,14 +86,8 @@ pub fn EngineWords.learn(
     for i in 0u64..wanted.len() { if !w.rows.contains(wanted[i]) { open.push(wanted[i]) } }
     if open.is_empty() || w.rounds >= ENGINE_ROUNDS || !engine.is_enabled() { return }
     w.rounds += 1u64
-    let before = w.rows.len()
     let at: u64 = 0
     while at < open.len() {
-        // It has forgotten them already.
-        if at >= ENGINE_FIRST && (w.rows.len() - before) * 2u64 < at {
-            w.rounds = ENGINE_ROUNDS
-            return
-        }
         let end = std.num.min(at + ENGINE_AT_ONCE, open.len())
         let .Some(told) = ask_for_accounts(engine, "/market/rpc/accounts", open.view_of()[at..end]) else { return }
         if !w.take(told, open.view_of()[at..end]) { return }
@@ -98,15 +95,14 @@ pub fn EngineWords.learn(
     }
 }
 
-/// All of `wanted`, if the engine has told every one of them.
-pub fn EngineWords.all_of(w: EngineWords, wanted: [codec.Key]) -> Option<Vec<accounts.AccountChange>> {
-    if wanted.is_empty() { return .None }
-    for i in 0u64..wanted.len() { if !w.rows.contains(wanted[i]) { return .None } }
+/// What the engine has told of `wanted`. None if that is nothing.
+pub fn EngineWords.told_of(w: EngineWords, wanted: [codec.Key]) -> Option<Vec<accounts.AccountChange>> {
     let out: Vec<accounts.AccountChange> = Vec.with_capacity(wanted.len())
     for i in 0u64..wanted.len() {
-        let .Some(row) = w.rows.get_view(wanted[i]) else { return .None }
+        let .Some(row) = w.rows.get_view(wanted[i]) else { continue }
         out.push(accounts.AccountChange { key: wanted[i], account: index.clone_opt_account(row) })
     }
+    if out.is_empty() { return .None }
     .Some(move out)
 }
 
@@ -209,18 +205,22 @@ test "beside: accounts count that are right at the exact slot, there or closed" 
     assert closed.len() == 1 && closed[0] == wanted[1]
 }
 
-test "beside: the engine's word counts for what it is sure of and has not seen written since the base, and is kept" {
+test "beside: the engine's word counts for all that it is sure of, and is kept" {
     let wanted: [codec.Key; 4] = [beside_key(1), beside_key(2), beside_key(3), beside_key(4)]
     let words = EngineWords { base_slot: 100 }
-    let told = beside_answer("{\"slot\":150,\"accounts\":[{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":90,\"account\":{\"lamports\":7,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":0,\"dataBase64\":\"\"}},{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":95,\"account\":null},{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":101,\"account\":null},{\"slot\":150,\"known\":false,\"sure\":false,\"stale\":false,\"changedSlot\":0,\"account\":null}]}")?
+    // The third one came to the engine after the base, for somebody asked for it. It has not been written since.
+    let told = beside_answer("{\"slot\":150,\"accounts\":[{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":90,\"account\":{\"lamports\":7,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":0,\"dataBase64\":\"\"}},{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":95,\"account\":null},{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":101,\"account\":{\"lamports\":9,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":0,\"dataBase64\":\"\"}},{\"slot\":150,\"known\":true,\"sure\":false,\"stale\":true,\"changedSlot\":90,\"account\":null}]}")?
     assert words.take(told, wanted)
-    assert words.rows.len() == 2
-    assert words.all_of(wanted) is .None
-    let .Some(both) = words.all_of(wanted[0..2]) else { assert false; return }
-    assert both.len() == 2 && both[1].account is .None
-    let .Some(first) = both[0].account else { assert false; return }
+    assert words.rows.len() == 3
+    // Nobody has written to the fourth one as far as the engine knows: it stays as it is stored here, and the sum says whether that is right.
+    let .Some(found) = words.told_of(wanted) else { assert false; return }
+    assert found.len() == 3 && found[1].account is .None
+    let .Some(first) = found[0].account else { assert false; return }
     assert first.lamports == 7
-    assert words.all_of([]) is .None
+    let .Some(third) = found[2].account else { assert false; return }
+    assert found[2].key == wanted[2] && third.lamports == 9
+    assert words.told_of(wanted[3..4]) is .None
+    assert words.told_of([]) is .None
 }
 
 test "beside: an answer that is not sure of one account, is of a later slot or is short does not count" {
