@@ -15,7 +15,10 @@ grpc.bloodclient.app {
 		protocols tls1.2 tls1.3
 	}
 
-	reverse_proxy unix//run/bloodclient/grpc.sock {
+	reverse_proxy unix//var/lib/blood-db/db/grpc.sock unix//run/bloodclient/grpc.sock {
+		lb_policy first # two databases
+		lb_retries 1 # two databases
+		fail_duration 5s # two databases
 		transport http {
 			versions h2c 2
 			dial_timeout 3s
@@ -33,7 +36,10 @@ shreds.bloodclient.app {
 		protocols tls1.2 tls1.3
 	}
 
-	reverse_proxy unix//run/bloodclient/grpc.sock {
+	reverse_proxy unix//var/lib/blood-db/db/grpc.sock unix//run/bloodclient/grpc.sock {
+		lb_policy first # two databases
+		lb_retries 1 # two databases
+		fail_duration 5s # two databases
 		transport http {
 			versions h2c 2
 			dial_timeout 3s
