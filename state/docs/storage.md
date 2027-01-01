@@ -139,7 +139,9 @@ The node hands out one stream of frames, over shared memory (a ring that only ho
 
 **A layer lists accounts that did not change**, and some that were closed long ago. Values are compared. And an account that is not listed did not necessarily stay as it was: one that was opened after the base and closed again is not listed. Everything that the last layer with the same base listed and the new one does not is closed now.
 
-**Validators have different bases.** One base is followed. A layer with another base leaves accounts in doubt. When a validator makes a new full snapshot, one more of its layers ends exactly at that slot: this link leads from the old base to the new one without a doubt. It is there for some minutes only, so it is fetched as soon as it appears. Sometimes nobody has one.
+**Validators have different bases.** One base is followed. A layer with another base leaves accounts in doubt. When a validator makes a new full snapshot, one more of its layers ends exactly at that slot: this link leads from the old base to the new one without a doubt. It is there for some minutes only, so it is fetched as soon as it appears.
+
+**Every 100,000 blocks nobody has a link,** because all validators make their full snapshot at the same block. 40,000 to 54,000 accounts were written in the last slots before it, and the first layer on it does not say so. Which block it will be is known beforehand, for validators go by its height. 24 blocks later the engine is asked what those accounts hold. An account that is written again before that first layer ends is listed in it, so the answer still stands when the layer comes, and the sum over all accounts proves it.
 
 **Some hosts hand out made-up snapshots.** We found three, with plausible sizes. The hash in the file name has to fit the sum inside, the slot a block of the own chain, and the sum the accounts. Nothing vouches for the status cache: one validator has to tell the same as the engine, or two different ones the same. Some write caches without errors or without signatures, and a transaction that a cache does not name is unknown, not successful.
 
