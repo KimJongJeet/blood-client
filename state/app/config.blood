@@ -4,7 +4,7 @@
 /// `GRPC_BIND`, `SHREDSTREAM_BIND`, `TRUST_PROXY`) so the Blood binary is a 100% drop-in replacement.
 namespace state_app
 
-pub const DEFAULT_STATE_DIR: str = "/data/level3/rocksdb"
+pub const DEFAULT_STATE_DIR: str = "/data/db"
 pub const DEFAULT_STATE_HOST: str = "127.0.0.1"
 pub const DEFAULT_STATE_PORT: u16 = 8090
 pub const DEFAULT_NODE_URL: str = "http://127.0.0.1:8080"

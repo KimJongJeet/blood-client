@@ -41,7 +41,7 @@ test "env: all 25 server env vars valid active, RocksDB notices, shared-node not
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("STATE_HOST", "127.0.0.1")
         std.sys.Env.Test.set("STATE_PORT", "8090")
-        std.sys.Env.Test.set("STATE_DIR", "/data/level3/blood-state")
+        std.sys.Env.Test.set("STATE_DIR", "/data/blood-state")
         std.sys.Env.Test.set("STATE_CACHE_MB", "4096")
         std.sys.Env.Test.set("STATE_HOT_CACHE_MB", "6144")
         std.sys.Env.Test.set("STATE_DIRECT_READS", "true")
@@ -68,7 +68,7 @@ test "env: all 25 server env vars valid active, RocksDB notices, shared-node not
         let cfg = ServerConfig.from_env()
         assert cfg.host == "127.0.0.1"
         assert cfg.port == 8090u16
-        assert cfg.state_dir == "/data/level3/blood-state"
+        assert cfg.state_dir == "/data/blood-state"
         assert cfg.state_cache_mb == 4096u64
         assert cfg.state_hot_cache_mb == 6144u64
         assert cfg.state_direct_reads
