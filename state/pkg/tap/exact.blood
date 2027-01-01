@@ -1387,6 +1387,11 @@ priv fn exact_touched_between(e: ExactState, from_slot: u64, to_slot: u64) -> Ma
     out
 }
 
+/// Every account that may have been written in `(from_slot, to_slot]`: those that the blocks name, and those that the chain writes without naming them.
+pub fn ExactState.written_between(e: ExactState, from_slot: u64, to_slot: u64) -> Vec<codec.Key> {
+    exact_touched_between(e, from_slot, to_slot).keys_view().to_vec()
+}
+
 priv fn push_step_bounded(mut e: ExactState, step: Step) {
     if e.steps.len() >= MAX_STEPS {
         // Keep the first layer of each base (for `fits`) plus the newest half (for `fate`).

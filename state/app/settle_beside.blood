@@ -6,12 +6,21 @@
 //
 // In doubt are also all accounts that the chain may write without naming them, those of the validators: about 13,000, and nearly none of them has changed.
 // The engine does not hold most of them. What it does not know stays as it is stored here, and the sum judges that too.
+//
+// It is asked twice. Where validators make a full snapshot is known beforehand, for they go by the height of the block, and the first layer on it comes about
+// a thousand slots later. Whoever asks right behind that block gets what stands for that layer: if one of the accounts is written again before it ends, it lists
+// him. Whoever asks when the layer is there hears of things that have happened after it, and has to wait for the next one.
 namespace state_app
 
 /// The engine takes no more in one question.
 priv const ENGINE_AT_ONCE: u64 = 100
 /// How often it is asked for what it has not told yet, on the same base.
 priv const ENGINE_ROUNDS: u64 = 12
+
+/// Validators make a full snapshot at blocks whose height is a multiple of some number. This one divides all that we have met.
+priv const FULL_EVERY_BLOCKS: u64 = 25_000
+/// So many blocks later the engine has run it, and its parents too.
+priv const FULL_ASK_AFTER: u64 = 24
 
 priv const BESIDE_AT_ONCE: u64 = 400
 priv const BESIDE_TIMEOUT_MS: u64 = 10_000
@@ -48,6 +57,8 @@ priv fn take_beside(told: codec.JsonValue, wanted: [codec.Key], slot: u64, mut o
 pub struct EngineWords {
     pub base_slot: u64 = 0
     pub rounds: u64 = 0
+    /// The newest slot of which the engine has spoken.
+    pub told_at: u64 = 0
     pub rows: Map<codec.Key, Option<codec.StoredAccount>> = Map.new()
 }
 
@@ -56,6 +67,7 @@ pub struct EngineWords {
 pub fn EngineWords.take(mut w: EngineWords, told: codec.JsonValue, wanted: [codec.Key]) -> bool {
     let .Some(.Array(rows)) = told.get_field_view("accounts") else { return false }
     if rows.len() != wanted.len() { return false }
+    w.told_at = std.num.max(w.told_at, beside_number(told, "slot") ?? 0u64)
     for i in 0u64..rows.len() {
         let is_sure = beside_bool(rows[i], "known") && beside_bool(rows[i], "sure") && !beside_bool(rows[i], "stale") && !beside_bool(rows[i], "truncated")
         let changed = beside_number(rows[i], "changedSlot") ?? 0u64
@@ -70,33 +82,46 @@ pub fn EngineWords.take(mut w: EngineWords, told: codec.JsonValue, wanted: [code
     true
 }
 
-/// Asks the engine for those of `wanted` that it has not told yet.
+/// Asks the engine for those of `wanted` that it has not told yet. Whether it knew any of them.
 pub fn EngineWords.learn(
     mut w: EngineWords,
     engine: rpc_chain.HistoryOlderClient,
     wanted: [codec.Key],
     base_slot: u64,
-) needs { std.sys.Net, std.sys.Poll } {
-    if w.base_slot != base_slot {
-        w.base_slot = base_slot
-        w.rounds = 0u64
-        w.rows = Map.new()
-    }
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if w.base_slot != base_slot { w = EngineWords { base_slot } }
     let open: Vec<codec.Key> = []
     for i in 0u64..wanted.len() { if !w.rows.contains(wanted[i]) { open.push(wanted[i]) } }
-    if open.is_empty() || w.rounds >= ENGINE_ROUNDS || !engine.is_enabled() { return }
+    if open.is_empty() || w.rounds >= ENGINE_ROUNDS || !engine.is_enabled() { return false }
     w.rounds += 1u64
+    let before = w.rows.len()
     let at: u64 = 0
     while at < open.len() {
         let end = std.num.min(at + ENGINE_AT_ONCE, open.len())
-        let .Some(told) = ask_for_accounts(engine, "/market/rpc/accounts", open.view_of()[at..end]) else { return }
-        if !w.take(told, open.view_of()[at..end]) { return }
+        let .Some(told) = ask_for_accounts(engine, "/market/rpc/accounts", open.view_of()[at..end]) else { break }
+        if !w.take(told, open.view_of()[at..end]) { break }
         at = end
     }
+    w.rows.len() > before
 }
 
-/// What the engine has told of `wanted`. None if that is nothing.
-pub fn EngineWords.told_of(w: EngineWords, wanted: [codec.Key]) -> Option<Vec<accounts.AccountChange>> {
+/// The sum of the layer `slot` does not fit with the words. If they are all older than it, one of them is wrong, and the engine is asked anew.
+pub fn EngineWords.has_failed(mut w: EngineWords, slot: u64) {
+    if w.told_at <= slot { w.rows = Map.new() }
+}
+
+/// The newest block at which validators may have made a full snapshot, out of `recent`, the newest block first.
+priv fn full_may_begin_at(recent: [RecentBlockSummary]) -> Option<u64> {
+    for i in 0u64..recent.len() {
+        let height = recent[i].block_height
+        if i >= FULL_ASK_AFTER && height > 0u64 && height % FULL_EVERY_BLOCKS == 0u64 { return .Some(recent[i].slot) }
+    }
+    .None
+}
+
+/// What the engine has told of `wanted` for the layers on `base_slot`. None if that is nothing.
+pub fn EngineWords.told_of(w: EngineWords, wanted: [codec.Key], base_slot: u64) -> Option<Vec<accounts.AccountChange>> {
+    if w.base_slot != base_slot { return .None }
     let out: Vec<accounts.AccountChange> = Vec.with_capacity(wanted.len())
     for i in 0u64..wanted.len() {
         let .Some(row) = w.rows.get_view(wanted[i]) else { continue }
@@ -213,14 +238,39 @@ test "beside: the engine's word counts for all that it is sure of, and is kept" 
     assert words.take(told, wanted)
     assert words.rows.len() == 3
     // Nobody has written to the fourth one as far as the engine knows: it stays as it is stored here, and the sum says whether that is right.
-    let .Some(found) = words.told_of(wanted) else { assert false; return }
+    let .Some(found) = words.told_of(wanted, 100) else { assert false; return }
     assert found.len() == 3 && found[1].account is .None
     let .Some(first) = found[0].account else { assert false; return }
     assert first.lamports == 7
     let .Some(third) = found[2].account else { assert false; return }
     assert found[2].key == wanted[2] && third.lamports == 9
-    assert words.told_of(wanted[3..4]) is .None
-    assert words.told_of([]) is .None
+    assert words.told_of(wanted[3..4], 100) is .None
+    assert words.told_of([], 100) is .None
+    assert words.told_of(wanted, 99) is .None
+
+    // The engine has spoken of slot 150. An account may have been written after the layer 140, so there the words may still be right.
+    assert words.told_at == 150
+    words.has_failed(140)
+    assert words.rows.len() == 3
+    words.has_failed(150)
+    assert words.rows.is_empty()
+}
+
+test "beside: a full snapshot may begin at a block whose height is a multiple of 25,000, and the engine is asked some blocks later" {
+    let recent: Vec<RecentBlockSummary> = []
+    let height: u64 = 466_400_030
+    // Two slots for a block: the newest one is 488,401,500.
+    for i in 0u64..60u64 {
+        recent.push(RecentBlockSummary { slot: 488_401_500 - i * 2, parent_slot: 0, blockhash: codec.Key.zero(), block_height: height - i, block_time: .None, tx_count: 0, cum_tx_count: .None })
+    }
+    assert full_may_begin_at(recent.view_of()) == .Some(488_401_440)
+    // Ten blocks after it is too early.
+    assert full_may_begin_at(recent.view_of()[20..60]) is .None
+    assert full_may_begin_at(recent.view_of()[0..30]) is .None
+    assert full_may_begin_at([]) is .None
+    // Of these blocks nobody knows the height.
+    for i in 0u64..recent.len() { recent[i].block_height = 0 }
+    assert full_may_begin_at(recent.view_of()) is .None
 }
 
 test "beside: an answer that is not sure of one account, is of a later slot or is short does not count" {

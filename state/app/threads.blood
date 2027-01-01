@@ -4829,9 +4829,14 @@ priv fn apply_one_layer_offloop(
     if has_sum && !doubted.is_empty() {
         let is_open: Vec<codec.Key> = []
         for k in doubted { if !gone.contains(k) { is_open.push(k) } }
-        words.learn(engine, is_open.view_of(), base_slot)
-        for who in ["our engine", "the server beside this one"] {
-            let told = if who == "our engine" { words.told_of(is_open.view_of()) } else { accounts_beside(older, is_open.view_of(), streamed.layer.manifest.slot) }
+        for who in ["our engine", "our engine, asked again,", "the server beside this one"] {
+            let told: Option<Vec<accounts.AccountChange>> = if who == "the server beside this one" {
+                accounts_beside(older, is_open.view_of(), streamed.layer.manifest.slot)
+            } else if who == "our engine" || words.learn(engine, is_open.view_of(), base_slot) {
+                words.told_of(is_open.view_of(), base_slot)
+            } else {
+                .None
+            }
             let .Some(found) = move told else { continue }
             let known = found.len()
             let of_the_layer = streamed.layer.batch.changes.len()
@@ -4849,6 +4854,7 @@ priv fn apply_one_layer_offloop(
                 .Err(err) => {
                     std.sys.Stdio.eprintln("${who} knows ${known} of the ${is_open.len()} accounts in doubt, but the sum of the layer ${streamed.layer.manifest.slot} does not fit with them: ${accounts_err_msg(err)}")
                     streamed.layer.batch.changes.truncate(of_the_layer)
+                    if who != "the server beside this one" { words.has_failed(streamed.layer.manifest.slot) }
                 },
             }
         }
@@ -5258,9 +5264,22 @@ priv fn layer_worker_entry(move arg: LayerWorkerArg) -> u64 needs { std.sys.Fs, 
     let failed_paths: Map<str, u64> = Map.new()
     let engine = rpc_chain.HistoryOlderClient.with_timeout_ms(now.node_url, BESIDE_TIMEOUT_MS)
     let words = EngineWords {}
+    let asked_ahead: u64 = 0u64
 
     loop {
         if stop_flag.is_stopped() { break }
+        // All validators may change their full snapshot at the same block, and then no file says what was written just before it. The engine knows that now.
+        let view = meta_cell.load()
+        let (full, exact_now) = view.with { mv => (full_may_begin_at(mv.recent_blocks.view_of()) ?? 0u64, mv.exact_slot) }
+        std.sync.Shared.release(move view)
+        if full > asked_ahead && full > exact_now && exact_now > 0u64 {
+            asked_ahead = full
+            let exact = take_exact(chain_lock)
+            let written = exact.written_between(exact_now, full)
+            give_exact_back(chain_lock, move exact)
+            let _ = words.learn(engine, written.view_of(), full)
+            std.sys.Stdio.eprintln("the validators may make a full snapshot at slot ${full}. Our engine knows ${words.rows.len()} of the ${written.len()} accounts that may have been written since ${exact_now}")
+        }
         match rx.recv_timeout(MT_LAYER_WATCH_NS) {
             .Ok(trig) => {
                 let mv_ref = meta_cell.load()
